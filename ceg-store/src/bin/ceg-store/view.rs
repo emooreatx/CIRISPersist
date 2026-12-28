@@ -1,0 +1,526 @@
+//! A store, opened to be looked at.
+use super::{
+    look::{Change, Look},
+    raw::{first, index_format, newer, note, AsIt, Body, Item, Kind, Record, Segment, What, HEADER, SMALL, TIDYING},
+    say::Stop,
+};
+use ceg_store::{
+    index::{Index, MemoryIndex, RedbIndex, Walk, FORMAT},
+    log::{Log, Settings, LOOSE},
+    types::{At, Id, Number, Position, Reading, Rule},
+    Error, Result,
+};
+use fs4::fs_std::FileExt;
+use std::{
+    cell::{Ref, RefCell},
+    collections::{HashMap, HashSet},
+    fs,
+    io::{self, Write},
+    mem::ManuallyDrop,
+    panic::{catch_unwind, set_hook, take_hook, AssertUnwindSafe},
+    path::Path,
+    sync::Arc,
+};
+
+/// The tool does not know what a statement means.
+pub struct NoRule;
+
+impl Rule for NoRule {
+    fn version(&self) -> u64 {
+        0
+    }
+    fn read(&self, _: &[u8]) -> Reading {
+        Reading::default()
+    }
+}
+
+/// The index as it lies.
+pub enum Found {
+    /// There is no file, or an empty one: a store that threw its index away leaves that.
+    Missing,
+    /// It is sound as far as its head, and of a format this tool does not know.
+    OtherFormat(u8),
+    /// There is one, and it does not open.
+    Unusable,
+    /// It opens, and is not of this log, or the log has lost its end.
+    OfAnotherLog,
+    /// Never dropped: its engine would write once more, and on a file that was written wrong, under a right checksum, it
+    /// may panic there twice, which ends the process.
+    There(RefCell<ManuallyDrop<RedbIndex<Look>>>),
+}
+
+pub struct View {
+    pub look: Look,
+    pub index: Found,
+    /// What the index covers and the version of its rule, if it opens.
+    pub covers: (Position, Position, u64),
+    pub log: Log<Look>,
+    /// What the next open of the store would do to the log's files.
+    pub changes: Vec<(String, Change)>,
+    /// What is damaged so that the log did not open with it.
+    pub trouble: Option<Error>,
+    /// The logs of which nothing can be read, and the file of each that is named for it. A store refuses to open
+    /// then. Here they are begun anew, in memory, and the rest is shown.
+    pub lost: Vec<(Kind, String)>,
+    /// There is no lock file, so nobody can be kept out.
+    unlocked: bool,
+    /// Held as long as the process lives.
+    _lock: Option<fs::File>,
+}
+
+/// What was erased.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    /// The row, with all voices it had then.
+    Row,
+    /// This one voice.
+    Itself,
+}
+
+/// One statement of the log.
+pub struct Statement {
+    pub number: Number,
+    pub first_held: u64,
+    pub statement: Id,
+    pub row: Id,
+    pub record: Record,
+    /// The log says that it was erased after it came.
+    pub erased: Option<By>,
+}
+
+impl Statement {
+    pub fn is_erased(&self) -> bool {
+        self.erased.is_some() || matches!(self.record.body, Body::Erased { .. })
+    }
+
+    /// An erasure was not finished: the text, or a part of it, is still in the file.
+    pub fn text_left(&self) -> bool {
+        match self.record.body {
+            Body::Erased { left, .. } => left,
+            _ => self.erased.is_some(),
+        }
+    }
+
+    /// Its state in words, and whether it was erased by itself while the others of its row stayed.
+    pub fn state_and_how(&self) -> String {
+        let how = if self.erased == Some(By::Itself) { ", this voice by itself" } else { "" };
+        format!("{}{how}", self.state())
+    }
+
+    pub fn state(&self) -> &'static str {
+        match self.record.body {
+            _ if self.is_erased() => "erased",
+            Body::Damaged => "damaged",
+            _ => "held",
+        }
+    }
+}
+
+/// Every statement of the log, in order of arrival.
+#[derive(Default)]
+pub struct Statements {
+    pub all: Vec<Statement>,
+    /// Places in which no record can be read.
+    pub unreadable: usize,
+}
+
+/// Run something of the index's engine. Its documentation says that it may panic on a file that was altered;
+/// the checksums under it leave little of that, and the tool should go on without the index then.
+pub fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let hook = take_hook();
+    set_hook(Box::new(|_| {}));
+    let done = catch_unwind(AssertUnwindSafe(f));
+    set_hook(hook);
+    done.unwrap_or_else(|_| Err(Error::Io(io::Error::other("the index's engine gave up on this file"))))
+}
+
+/// Keep every store out, but no other of these tools, while this one looks. `None`: there is no lock file. It is
+/// not made, for that would change the folder.
+fn lock(folder: &Path) -> Result<Option<fs::File>> {
+    let file = match fs::File::open(folder.join("lock")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        f => f?,
+    };
+    match FileExt::try_lock_shared(&file)? {
+        true => Ok(Some(file)),
+        false => Err(Error::Locked),
+    }
+}
+
+/// What says that there is a store in a folder.
+#[derive(PartialEq, Eq)]
+enum Signs {
+    /// A file of a log, or one of the small files that say something about one.
+    Files,
+    /// A file named `index`, which others have too: it must say that it is a store's.
+    OnlyIndex,
+    None,
+}
+
+fn signs(folder: &Path) -> io::Result<Signs> {
+    let mut signs = Signs::None;
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let small = SMALL.iter().any(|s| s.0 == name) && entry.metadata()?.len() > 0;
+        if small || name.starts_with("log-0") || name.starts_with("own-0") {
+            return Ok(Signs::Files);
+        }
+        if name == "index" {
+            signs = Signs::OnlyIndex;
+        }
+    }
+    Ok(signs)
+}
+
+/// A log of a newer format. This tool cannot know what is damaged in it, so it says nothing else. A store asks this only
+/// of the newest segment, which has the highest format of all; that one may be damaged, or lost.
+fn refuse_newer(folder: &Path) -> std::result::Result<(), Stop> {
+    let look = Look::new(folder);
+    for entry in fs::read_dir(folder).map_err(Error::Io)? {
+        let name = entry.map_err(Error::Io)?.file_name().to_string_lossy().into_owned();
+        if Segment::of_name(&name).is_some() {
+            if let Some(format) = newer(&look, &name)? {
+                return Err(Stop::Newer { file: name, format });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What is done with each segment: its number, and the segment with the salt of its checksums.
+type Each<'a> = &'a mut dyn FnMut(u32, Option<(&Segment, u64)>) -> std::result::Result<(), Stop>;
+
+impl View {
+    pub fn open(folder: &Path) -> std::result::Result<View, Stop> {
+        let no_store = || Stop::Store(Error::Invalid("there is no store in this folder"));
+        let signs = signs(folder).map_err(Error::Io)?;
+        if signs == Signs::None {
+            return Err(no_store());
+        }
+        let lock = lock(folder)?;
+        refuse_newer(folder)?;
+        // the index writes to its own file and the log to its own: each has a layer of its own
+        let files = Look::new(folder);
+        let there = files.on_disk("index").map_err(Error::Io)?.map(|f| f.metadata()).transpose().map_err(Error::Io)?;
+        let mut covers = Default::default();
+        let format = index_format(&files)?.filter(|f| *f != FORMAT);
+        let mut index = match there {
+            Some(_) if format.is_some() => format.map_or(Found::Unusable, Found::OtherFormat),
+            Some(m) if m.len() > 0 => match guarded(|| RedbIndex::open(files.clone())) {
+                // it was deleted to begin a new one
+                Ok(_) if files.is_deleted("index") || !is_whole(&files) => Found::Unusable,
+                Ok(index) => {
+                    covers = index.covers();
+                    Found::There(RefCell::new(ManuallyDrop::new(index)))
+                }
+                Err(_) => Found::Unusable,
+            },
+            _ => Found::Missing,
+        };
+
+        if signs == Signs::OnlyIndex && covers == Default::default() {
+            return Err(no_store());
+        }
+
+        let open = |covers, begin_lost_anew| {
+            let look = Look::new(folder);
+            let settings = Settings { begin_lost_anew, ..Settings::default() };
+            Log::open(Arc::new(look.clone()), settings, covers).map(|(log, opening)| (look, log, opening))
+        };
+        let (mut opened, mut trouble, mut refused) = (open((covers.0, covers.1), false), None, false);
+        if matches!(opened, Err(Error::Damaged { .. })) {
+            // The store would not open. What it is told to go on without is begun anew in memory only. If that is
+            // not enough, there is more to see without what the index says of the log's end
+            refused = true;
+            let mut again = open((covers.0, covers.1), true);
+            let without = again.is_err() && covers != Default::default();
+            if without {
+                again = open(Default::default(), true);
+            }
+            if again.is_ok() {
+                let first = std::mem::replace(&mut opened, again).err();
+                trouble = first.filter(|_| without);
+            }
+        }
+        let (look, log, opening) = opened?;
+        if matches!(index, Found::There(_)) && (trouble.is_some() || !opening.index_fits) {
+            index = Found::OfAnotherLog;
+        }
+        let changes = look.changes()?;
+        let unlocked = lock.is_none();
+        let mut view = View { look, index, covers, log, changes, trouble, lost: vec![], unlocked, _lock: lock };
+        if refused {
+            for kind in [Kind::Statements, Kind::Own] {
+                view.lost.extend(view.lost_file(kind)?.map(|file| (kind, file)));
+            }
+        }
+        Ok(view)
+    }
+
+    /// If neither a header nor a record of this log can be read on the disk: its last file, or the one it would have.
+    /// The log has removed those files by now, in memory, so this looks past it.
+    fn lost_file(&self, kind: Kind) -> std::result::Result<Option<String>, Stop> {
+        let disk = Look::new(self.look.root());
+        let (own, other) = (Self::files_in(&disk, &disk, kind)?, Self::files_in(&disk, &disk, kind.other())?);
+        let mut salt = 0;
+        for (n, _) in &other {
+            let header = Segment::read(&disk, kind.other(), *n, AsIt::Lies)?.and_then(|s| s.header());
+            salt = header.map_or(salt, |h| h.salt.rotate_left(32));
+        }
+        for (n, _) in &own {
+            let Some(s) = Segment::read(&disk, kind, *n, AsIt::Lies)? else { continue };
+            if s.header().is_some() || s.items(salt).any(|i| matches!(i, Item::Record(_))) {
+                return Ok(None);
+            }
+        }
+        let end = Segment::names(kind, first(&disk, kind)?)[0].clone();
+        Ok(Some(own.last().map_or(end, |f| f.1.clone())))
+    }
+
+    /// The segments of a log that have a file on the disk, in order.
+    pub fn files(&self, kind: Kind) -> Result<Vec<(u32, String)>> {
+        Self::files_in(&Look::new(self.look.root()), &self.look, kind)
+    }
+
+    /// The same without those that were removed in `look`.
+    fn files_in(disk: &Look, look: &Look, kind: Kind) -> Result<Vec<(u32, String)>> {
+        let mut all = vec![];
+        for entry in fs::read_dir(disk.root())? {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            let Some((_, n)) = Segment::of_name(&name).filter(|s| s.0 == kind) else { continue };
+            if Segment::is_one(disk, &name, kind, n)? && !look.is_deleted(&name) {
+                all.push((n, name));
+            }
+        }
+        all.sort();
+        Ok(all)
+    }
+
+    /// Segments behind the end of their log. The log cannot list its files: it looks for the next few numbers, and
+    /// at its note of the newest one. So it does not see what is behind a wide gap if that note is lost.
+    pub fn beyond(&self) -> Result<Vec<(Kind, String)>> {
+        let mut all = vec![];
+        for kind in [Kind::Statements, Kind::Own] {
+            let files = self.files(kind)?.into_iter().filter(|f| f.0 > self.end(kind).segment);
+            all.extend(files.map(|(_, name)| (kind, name)));
+        }
+        Ok(all)
+    }
+
+    pub fn is_lost(&self, kind: Kind) -> bool {
+        self.lost.iter().any(|l| l.0 == kind)
+    }
+
+    /// The index, if it can be asked.
+    pub fn index(&self) -> Option<Ref<'_, ManuallyDrop<RedbIndex<Look>>>> {
+        match &self.index {
+            Found::There(index) => Some(index.borrow()),
+            _ => None,
+        }
+    }
+
+    /// The segments of statements, or of own facts, with the salt of their checksums. `None` in
+    /// the place of one that is not there. Only one is in memory at a time.
+    pub fn segments(&self, kind: Kind, as_it: AsIt, each: Each) -> std::result::Result<(), Stop> {
+        let end = self.end(kind);
+        let read = |n| Segment::read(&self.look, kind, n, as_it);
+        // Each segment says the salt, and it is the same in all: one with a damaged header takes another's. If none
+        // says it the other log may: both are begun with one salt, turned in one of them
+        let mut any = None;
+        for n in first(&self.look, kind)?..=end.segment {
+            let segment = read(n)?;
+            if any.is_none() && segment.as_ref().is_some_and(|s| s.header().is_none()) {
+                any = Some(match self.salt(kind, as_it)? {
+                    Some(salt) => salt,
+                    None => self.salt(kind.other(), as_it)?.unwrap_or(0).rotate_left(32),
+                });
+            }
+            let salt = segment.as_ref().and_then(Segment::header).map(|h| h.salt).or(any).unwrap_or(0);
+            each(n, segment.as_ref().map(|s| (s, salt)))?;
+        }
+        Ok(())
+    }
+
+    /// The salt of a log, as its last sound header says it.
+    fn salt(&self, kind: Kind, as_it: AsIt) -> Result<Option<u64>> {
+        for n in (1..=self.end(kind).segment).rev() {
+            if let Some(h) = Segment::read(&self.look, kind, n, as_it)?.and_then(|s| s.header()) {
+                return Ok(Some(h.salt));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Where the last whole commit ends.
+    pub fn end(&self, kind: Kind) -> Position {
+        match kind {
+            Kind::Statements => self.log.covers().0,
+            Kind::Own => self.log.covers().1,
+        }
+    }
+
+    /// Whether this is before the end of the last whole commit.
+    pub fn is_confirmed(&self, kind: Kind, segment: u32, offset: u32) -> bool {
+        Position { segment, offset } < self.end(kind)
+    }
+
+    pub fn statements(&self) -> std::result::Result<Statements, Stop> {
+        let mut found = Statements::default();
+        // for each row that was erased: how many statements there were at its last erasure
+        let mut erasures: HashMap<Id, usize> = HashMap::new();
+        let mut voices: HashSet<Number> = HashSet::new();
+        self.segments(Kind::Statements, AsIt::Lies, &mut |n, segment| {
+            let Some((segment, salt)) = segment else {
+                // the last one may never have been finished: then it has no record
+                found.unreadable += usize::from(self.is_confirmed(Kind::Statements, n, HEADER));
+                return Ok(());
+            };
+            for item in segment.items(salt) {
+                let record = match item {
+                    Item::Record(r) if self.is_confirmed(Kind::Statements, n, r.at.offset) => r,
+                    Item::Garbage { from, .. } if self.is_confirmed(Kind::Statements, n, from) => {
+                        found.unreadable += 1;
+                        continue;
+                    }
+                    _ => break,
+                };
+                match record.what {
+                    What::Statement { number, first_held, statement, row } => {
+                        found.all.push(Statement { number, first_held, statement, row, record, erased: None });
+                    }
+                    What::Erase { row } => _ = erasures.insert(row, found.all.len()),
+                    What::EraseVoice { number, .. } => _ = voices.insert(number),
+                    _ => {}
+                }
+            }
+            Ok(())
+        })?;
+        for (i, s) in found.all.iter_mut().enumerate() {
+            let with_its_row = erasures.get(&s.row).is_some_and(|n| i < *n).then_some(By::Row);
+            s.erased = with_its_row.or(voices.contains(&s.number).then_some(By::Itself));
+        }
+        Ok(found)
+    }
+
+    /// The text of a statement, from the log. `None`: it is erased, or it is damaged.
+    pub fn text(&self, s: &Statement) -> Result<Option<Vec<u8>>> {
+        if s.state() != "held" {
+            return Ok(None);
+        }
+        match self.log.statement(s.record.at, &s.statement) {
+            Ok(it) => Ok(it.bytes),
+            Err(Error::Damaged { .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// This device's own facts and the pieces, by the log: where each record is.
+    pub fn facts(&self) -> Result<MemoryIndex> {
+        let mut facts = MemoryIndex::new();
+        let from = (self.log.covers().0, Position::default());
+        self.log.walk(from, &NoRule, &mut |c| facts.add(&c))?;
+        Ok(facts)
+    }
+
+    /// The files of bytes that no record names, neither as a piece nor as one that has to go, by their hash, with their
+    /// lengths. The log looks for them itself.
+    pub fn unrecorded(&self, facts: &MemoryIndex) -> Result<Vec<(Id, u64)>> {
+        let mut files = self.log.unrecorded_pieces(&|space, key| facts.fact(space, key))?.unwrap_or_default();
+        files.sort();
+        Ok(files)
+    }
+
+    /// What the reader has to know: that the store was not closed, and what is not as the store would show it.
+    pub fn notes(&self, facts: Option<&MemoryIndex>, out: &mut dyn Write) -> std::result::Result<(), Stop> {
+        if self.unlocked {
+            writeln!(out, "note: there is no lock file, so no store can be kept out while this looks")?;
+        }
+        if let Some(e) = &self.trouble {
+            writeln!(out, "note: a store would not open here: {e}")?;
+        }
+        match &self.index {
+            Found::Missing => writeln!(out, "note: there is no index. The next open makes it from the log")?,
+            Found::OtherFormat(f) if *f < FORMAT => {
+                let what = "the index was not checked, and is not used here; the next open makes a new one";
+                writeln!(out, "note: the index has format {f}, and this tool knows {FORMAT}: {what}")?;
+            }
+            Found::OtherFormat(f) => {
+                let what = "the index was not checked, and is not used here. A newer tool can read it; a store \
+                            opened by a program as old as this one throws it away";
+                writeln!(out, "note: the index has format {f}, and this tool knows {FORMAT}: {what}")?;
+            }
+            Found::Unusable => writeln!(out, "note: the index does not open. The next open makes a new one")?,
+            Found::OfAnotherLog => {
+                writeln!(out, "note: the index does not fit this log, and is not used here")?;
+            }
+            Found::There(_) if (self.covers.0, self.covers.1) != self.log.covers() => {
+                writeln!(out, "note: the store was not closed: its index ends before the log does")?;
+            }
+            Found::There(_) => {}
+        }
+        // damage, or a power cut while it was written. The open does without, and writes it again
+        if note(&self.look, TIDYING)?.is_some_and(|n| n.sound.len() < 2) {
+            writeln!(out, "note: tidying has not two sound copies, as a power cut may leave it")?;
+        }
+        let beyond = self.beyond()?;
+        if !beyond.is_empty() {
+            let n = beyond.len();
+            writeln!(out, "note: {n} files of segments lie behind the end of their log, and are not shown. See check")?;
+        }
+        let mut loose = 0;
+        if let Some(facts) = facts {
+            facts.facts(LOOSE, &[], &mut |_, _| {
+                loose += 1;
+                Walk::On
+            })?;
+        }
+        if self.changes.is_empty() && loose == 0 {
+            return Ok(());
+        }
+        let (log, own) = (first(&self.look, Kind::Statements)?, first(&self.look, Kind::Own)?);
+        let is_before =
+            |name: &str| Segment::of_name(name).is_some_and(|(kind, n)| n < if kind == Kind::Own { own } else { log });
+        match self.lost.is_empty() {
+            true => {
+                writeln!(
+                    out,
+                    "note: this store needs recovery and is shown as it lies. The next open of the store would"
+                )?;
+            }
+            false => {
+                writeln!(out, "note: the next open refuses this store. Told to go on without what is lost, it would")?;
+            }
+        }
+        for (name, change) in &self.changes {
+            match change {
+                Change::Made => writeln!(out, "  make {name}")?,
+                Change::Removed if is_before(name) => writeln!(out, "  remove {name}: its log begins behind it")?,
+                Change::Removed if name.starts_with("log-") => {
+                    writeln!(out, "  remove {name}: a tidying was interrupted, and the segment's other file counts")?;
+                }
+                Change::Removed => writeln!(out, "  remove {name}")?,
+                Change::Cut { to, from } => {
+                    let n = from - to;
+                    writeln!(out, "  cut {n} bytes off {name} at {to}: they follow the last whole commit")?;
+                }
+                Change::Written { at } => writeln!(out, "  write in {name} from {at} on")?,
+            }
+        }
+        if loose > 0 {
+            writeln!(out, "  remove {loose} files of pieces that were not finished, or not removed")?;
+        }
+        Ok(())
+    }
+}
+
+/// An index spoils its file when it reads something wrong while it opens.
+fn is_whole(files: &Look) -> bool {
+    !matches!(files.changes(), Ok(c) if c.iter().any(|(_, c)| matches!(c, Change::Cut { to: 0, .. })))
+}
+
+/// A record's file and place in words.
+pub fn place(segment: &str, at: At) -> String {
+    format!("{segment} at {}, {} bytes", at.offset, at.len)
+}
