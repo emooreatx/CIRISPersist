@@ -401,6 +401,18 @@ tests, clippy; 36 minutes on a slow runner. Part C's test prints there: on std's
 beside 3 readers waited 3 ms each time and 41 ms at the most, with the gate 0.9 ms and 12 ms. So Windows
 shows the same in small. The Macs had no runner at first; the Intel one is running.
 
+**The fork's run of 43e746a5, macOS on Intel** (2026-12-28): green, 206 of 206 tests, 13 of 13 of the
+mistake tests, clippy; 46 minutes. `macos-15` on arm64 got no runner again. So this commit is green on
+Windows and on the Intel Mac. **Part C's cause is confirmed on a real Mac:** on std's bare `RwLock` a writer
+beside 1 reader waited 16 ms each time and 391 ms at the most, beside 3 readers 35 ms and 238 ms; with the
+gate 0.66 ms and 7 ms, and 0.83 ms and 8 ms. The file `index_threads` took 50.7 s there (514 and 670 s in
+its old form). One thing to know: `readers_that_never_stop_get_the_models_answers` was stopped by its own
+limit of 25 s there, at 324 and 347 of 400 steps, and passed. With the gate an add waited 53 to 57 ms each
+time behind three readers that each read everything for 40 to 100 ms: fair turns behind long reads, by the
+fork session's reading. Part C has the numbers and says so if it reads them otherwise. The store's old
+locks, on the same Mac: a put waited 0.37 s and a tidying 1.4 s at the longest beside readers. No kill
+landed in the middle of a commit there either (12 and 22 kills).
+
 **Part E's tests are merged** (2026-12-28; `tests/proof_*`, additions to `src/sim/`, `PROOF.md`): 190 tests
 of all parts together here in 9 min 20 s, and 13 more with `--features mistakes` (`store_mistakes`,
 `proof_mistakes`). PROOF.md says what is shown of each of the issue's six boxes and what is not. Its first
@@ -552,8 +564,11 @@ round, short (about 5,000 disks for each of 23 kinds of work, on step1 at 027278
   writes in memory, so it may say the word); the log's own locks (the last point of B7); from reading
   only, with the first 9 or more segments of statements lost an open without the index refuses and one
   with it does not; and an erased row whose record nobody can name any more (its head is damaged and the
-  index was made again) stays in the file until the segment is tidied: after one wrong bit at 9 of 110
-  places and after one wrong sector at 29 of 65 in part E's count. The open tells of that damage.
+  index was made again) stays in the file: after one wrong bit at 9 of 110 places and after one wrong
+  sector at 29 of 65 in part E's count. The open tells of that damage. **It stays for good today** (part
+  E, tested after B7, 60 of 60 texts): `Store::tidy` says Damaged and leaves such a segment, and the last
+  segment cannot be tidied at all. An earlier line here said "until the segment is tidied"; that was
+  wrong. It breaks the promise that an erased text is in no file. To part B as B10.
 - **Part E's harness after B7** (merged with it): after every look at a disk the store must take a put,
   a new fact, a fact replaced, a piece and an erasure in each segment, and open again with them there;
   "does not open" means only that, with "a call fails" and "false damage" beside it; "killed, opened, then
@@ -585,14 +600,23 @@ round, short (about 5,000 disks for each of 23 kinds of work, on step1 at 027278
   beside the new store: an open of 1,000,000 rows after a close, after a kill and after a power cut, the
   memory, the size on the disk, puts and reads a second, and what each adds to a binary built for size. Its
   program is to be in `ceg-store/measure-today/` on a branch of its own.
-- **The contract of `Files` has a sentence more, from part A (A2, not merged yet):** a file that `open`
-  gives has a safe name, whoever made it. `SystemFiles` did not keep that in two places (a second thread
-  could be given a file before its name was safe; on Windows a file that was found was never synced).
-  Part A's repairs held one lock during every sync and, on Windows, synced every file a process first
-  opens and remembered its path, so a node that serves many pieces would sync each once and keep every
-  path. Sent back (A3): only who finds the very name that is being made waits; on Windows only a found
-  file that is opened to be written is synced, on the assumption already made there that a sync of the
-  file makes its name safe.
+- **The contract of `Files` has a sentence more, from part A (A3, merged 2026-12-28):** a file that `open`
+  gives has a safe name, whoever made it. `SystemFiles` did not keep that in two places: a second thread
+  could be given a file before its name was safe, and on Windows a file that was found was never synced.
+  The first repair (A2) held one lock during every sync and was sent back. As merged: a name that is being
+  made is marked, and only who finds that very name waits; no lock is held during a sync. On a host that
+  cannot sync a folder (Windows) a file is synced when made, a found file once in a process when it is
+  opened with `create`, and a found file that is only read is given as it is. The contract says so, for
+  such hosts only.
+  - Measured by part A (ext4; two threads read 5,000 pieces while a third makes and syncs new ones):
+    432,000 reads a second before A2, 198,000 to 227,000 with A2's lock, 394,000 to 433,000 now.
+  - Tested by part A: 17 breaks of the code, 16 caught, and the 17th was no mistake. A copy of the whole
+    suite in which every simulated disk is of the new kind (`SimFiles::names_by_file()`): no loss.
+  - Read only: that the Windows rule loses nothing confirmed. It rests on the assumption that a sync of a
+    file makes its name safe there. Nothing of A3 has run on macOS or Windows yet.
+  - Checked by the lead on Linux after the merge: 245 passed, 0 failed, 14 ignored; the planted mistakes
+    found; clippy, fmt and docs clean. **Box 6: 903,464 bytes** (892,048 before A3), so 145,112 are left
+    under 1 MB, and wave 4 will take some of them.
 - **Keeping the news of what an open found: not now.** Part B tried it: a fact in a space of the log's own
   for each piece of news, 1,088 bytes, about 150 bytes and one sync at an open that found something. It
   needs a call that says "seen", a reserved space, and changes in the store and the tool, and a power cut
@@ -613,15 +637,301 @@ round, short (about 5,000 disks for each of 23 kinds of work, on step1 at 027278
 - A short run of the whole store on `SystemFiles`, for every system the fork runs; a real process killed.
 - What the code claims and no test shows (the list above): each gets a test, or the code claims less.
 
-## Steps 2 to 5
+### Part E's round after B7, and what goes to part B after B8
 
-They start from the tag `v63.8.0` once it is out, and after Postgres has left (#1390). `src/ask` is left
-alone until step 3.
+On 978b678e, short round (about 5,000 disks for each of 23 kinds of work): clean. Of 11,903 disks that keep
+no syncs, 15 do not open (262 before B7) and none fails at a later call (58 before). All 15 open with
+`begin_lost_anew`, tell what is lost, take every kind of change, and open again without the word.
+
+- **B10, erased text that no erasure reaches.** See above. Two ways are put to part B: bytes that a walk
+  reaches by no record are written over with zeros when the walk finds them; or `tidy` learns to give up
+  damage, the last segment becomes tidyable, and an erasure tidies a segment with known damage before it
+  answers. The lead leans to the first, since it needs nothing from the caller.
+- **B11, a sync that failed, and then the process ends.** The next open syncs `own-first` and that
+  succeeds, but on Linux a sync after a failed one does not write what the failed one left. After a power
+  cut the file is empty and the open tells of damage that is none (19 of 14,074 disks; nothing lost). It
+  has to be written again and then synced. Part B reads every place where an open makes something safe by
+  a sync alone and says for each whether it can lose what was confirmed.
+- **B12.** With `begin_lost_anew` and the same salt given in the settings, old records are read again
+  behind the new log and a put is refused.
+- Not done by part E: the breakages of the code were not run again on B7 and D3. They come with the full
+  runs.
+
+### What step 2 needs from the store (wave 4, begun 2026-12-28)
+
+The part "rows" of step 2 read every way today's Persist keeps and finds a statement
+(`design/ceg-store/step2/ROWS.md`, branch `ceg-store/s2-rows`). Every list Persist answers is in order of a
+hash, and some are paged; the store's lists are in order of arrival. So the store grows before its format
+is final, which is the gain of starting step 2 early. **The full proof runs of step 1 wait for this.**
+
+| what | why | who |
+|---|---|---|
+| a key with an order the rule gives: `Reading` gets pairs of a key and bytes to sort by; a page under several such keys, after given bytes | three reads of a person's rows are paged by row id (12 ms a page at 20,000 rows without it, growing with the square); the names of a family in order | C5, then D4 |
+| `erase_voice(statement)`: the text of one voice | Persist deletes single voices of a bundle while the others stay; a fact that hides one would leave its text in a file | C5 (`Commit`), B9 (the log), D4 (the door) |
+| `statements_from`: statement ids in order of hash | the pages of `edition2_statement_ids_since` | C5, D4 |
+| `newest`: the entry with the highest number | the next first-held time; a cursor's place in the feed | C5, D4 |
+| `proofs` by the rules' version, and several set in one commit | `voice_proofs` wants all of one version at start | C5, D4 |
+| `put` says which statements were new | the trait answers it, and the generation moves only then | D4 |
+| `Put::first_held` is a number the caller gives, not milliseconds | Persist's is in microseconds, and the last digits decide an order | D4 (words), G (the tool prints a date today) |
+
+Order: part C pushes the change to `index::Commit` first; part B builds the log's side after B8; part D
+builds the doors on both. Part E's harness learns the new kinds of work after that, and the tool the new
+record. Box 5 and box 6 still bind and are measured at each merge.
+
+### The tool after B7 (G2) is merged
+
+`list`, `show` and `export` open a store that refuses to open (a lost log), in memory only, with
+`begin_lost_anew`, say on the error output which log is lost, and give what is left. `check` names each lost
+log as damage and checks the rest. The tool no longer blames a sound index for what the log lost, knows the
+salt that one log keeps for the other, and takes a folder with only `own-...`, `own-first` or `tidying` for a
+store.
+
+- Tested by part G: 6,000 hurt disks, 941 of them refused by the store. The tool names a lost log exactly
+  where the store refuses, and where the store tells of damage `check` does too. Nine planted mistakes, each
+  found. The folder is compared byte for byte before and after each command.
+- Checked by the lead on Linux after the merge: 239 passed, 0 failed, 13 ignored; the planted mistakes found;
+  clippy, fmt and docs clean; 892,048 bytes, unchanged.
+- Only read: the tool always says `Synced` for its files, so on a disk that keeps no syncs it can say "lost"
+  where the store would go on. With only `bytes/` left it says "no store in this folder".
+- Open, for after B8: the tool goes by the log's end as the store does. Once B8's note is in, the tool learns
+  it, and `check` can name each segment file beyond the end, since the tool can list the folder.
+
+## Step 2: the statement layer on the store
+
+**Begun on 2026-12-28, at the owner's word ("Start step 2 now"), before the tag `v63.8.0` is out and before
+Postgres has left (#1390).** So step 2 starts from Persist 63.6.2, on the branch `ceg-store/step2`, cut from
+`ceg-store/step1`. When the tag is out, step 2 is moved onto it. Three rules keep that move cheap:
+
+- New code goes into new files. Each line changed in a file that exists is listed in
+  `design/ceg-store/STEP2.md` under "Touched lines", with the reason.
+- **Nothing in `src/ask` changes**, as the issue says. Two store traits have their SQLite and Postgres
+  versions inside `src/ask` (`TreeCacheStore`, `RemovalAckStore`); the new versions live in `src/store/ceg/`.
+- The `Postgres` arm is left as it is. Nothing of step 2 is built or tested with Postgres.
+
+Step 1 goes on beside it on `ceg-store/step1`. The lead merges `step1` into `step2` after each merge there.
+
+### What was read in Persist 63.6.2 before this plan (read, not run)
+
+Three surveys by the lead's read-only agents. The counts are by a script over names, checked by hand in part.
+
+- **The traits a backend has.** `FederationDirectory` (`src/federation/mod.rs:1208`): 246 functions, 207 of
+  them with a body in the trait, and many of those bodies answer "unsupported". `BlobStorage`
+  (`src/federation/blobs.rs:1556`): 101, two with a body. These are the issue's "two store traits". Beside
+  them: `Backend` (`src/store/backend.rs:56`, 23 functions) and about 20 small traits that only this crate
+  can see (`BlobFloorStore`, `BlobWriteStore`, `TreeCacheStore`, `RemovalAckStore`, `ManifestBlobs` and
+  others). SQLite's versions are 24,614 lines in one file.
+- **What is called.** From `src/ask`, `src/present`, `edition2` and the engine: 91 functions of
+  `FederationDirectory`, 21 of `BlobStorage`, 12 of `Backend`. 176 of the first two have no caller at all,
+  which agrees with the issue's 177. This counts direct calls by name. Helpers elsewhere in
+  `src/federation` call some more, and the engine calls functions of the SQLite type that are in no trait
+  (`pinned_blob_bytes`, `set_admission_gate`, `repair_minter_sentinel`). **So the true list comes from
+  running, not from this count** (the shell, below).
+- **How a backend is held.** A closed list of two, `BackendDispatch { Postgres, Sqlite }`
+  (`src/engine.rs:135`), made from an address by `build_backend` (`src/engine.rs:9581`: `sqlite://...`,
+  `sqlite::memory:`, `postgres://...`). `src/ask` takes any type that has the traits and never looks at the
+  list. The list is named on 97 lines of `engine.rs`, 8 of `src/engine/*` (six copies of the macro
+  `on_backend!`) and 132 of `src/ffi/pyo3.rs`.
+- **One function, one commit.** There is no transaction in the traits: each function takes one planned
+  value and commits inside (`put_edition2_statement(&AdmittedRow)`, `put_edition2_genesis` for a bundle,
+  `put_fold_record`, `store_planned_blob`). One admission can be several commits. SQLite runs in WAL with
+  `synchronous=NORMAL`, so a power cut can lose its last commits. The new store syncs each one.
+- **What triggers do.** `edition2_generation` and the list of the last 4,096 changed rows are kept by SQL
+  triggers on the statements' table. No Rust code does it. The new backend has to do it itself.
+- **Tests.** Tests have no one place where they get a store. `"sqlite::memory:"` is written 505 times, in
+  155 files of `tests/` and 16 of `src/`, most often in a copy of a macro `both!` (51 copies). By a static
+  count about 500 tests in `tests/` and 40 in `src/` open a store by an address, and about 300 open SQLite
+  directly and follow no address. No test compares two backends answer by answer; the nearest is
+  `tests/scan_index.rs:283`. A random test over both backends once existed
+  (`src/federation/substrate_machine.rs`) and is gone.
+- **Blobs.** Bytes are in a column of SQLite (`federation_blobs.bytes_inline`), at most 1 MiB each by
+  default; a chunk of a file is 512 KiB. The receiving functions take the bytes whole
+  (`Engine::put_file_bytes`, `put_file_chunk`). The checks of a chunk against its manifest are in
+  `src/ask/chunks.rs` (`put_chunk`), which takes the bytes whole too. `get_blob_range` is in the trait and
+  nothing calls it. Each range read and each `has_blob` is a write there (a counter). An erasure is a
+  `DELETE` with `secure_delete=ON` and a cut WAL. `adopt_blobs` is a name of Edge's port, not of Persist.
+
+### What Edge's session said about its suite (2026-12-28; it measured the first point and read the rest)
+
+- **The suite.** In the root of CIRISEdge: `cargo test --lib --features "transport-reticulum mesh-harness
+  test-anchor" store_port::`. 235 tests, 224 passed and 11 ignored, 267 s after the build, on 4 cores. 211
+  of them go through the adapter over a real Engine. The adapter is driven from other tests too, so the
+  whole proof is the whole library suite, about 15 minutes. Eight tests (`live_receipt_tests`) fail there
+  today for a cause nobody has traced, before and after any of this work.
+- **A build of Persist from a branch.** Edge names Persist by a git tag, with the features `sqlite`,
+  `encrypted-kv`, `host`, and `test-anchor` for tests. A `[patch]` to a path does it. Cargo refuses a patch
+  to the same git source, so a path, or a branch in another repository. The Kernel comes in through Persist.
+  CIRISVerify is pinned at v27.0.0 there: if step 2 moved Persist's CIRISVerify, the signer types would not
+  meet. Step 2 moves no dependency of that kind.
+- **How it chooses a store.** By an address that Persist parses, in nine places: `sqlite:///<path>` and
+  `sqlite::memory:`. With `ceg-under-test` (decision 3) none of the nine has to change.
+- **One place looks at the backend.** `with_backend!` in Edge's `store_port/persist/blobs.rs:481` takes
+  `BackendDispatch::Sqlite` and answers "unavailable" for any other, for four things: `inline_bytes_cap()`,
+  and `ask::blobs::get`, `has`, `cut_if_withdrawn`. **Decided: Persist gets an Engine door for each of the
+  four (part P), so that Edge stops looking at the backend.** They work on SQLite today.
+- **What Edge has when it receives.** The blob's id and its whole length, before the first byte. Records of
+  at most 16,384 bytes in order; a blob of at most 1 MiB + 4096 bytes. A receive belongs to a pull and stays
+  open over a gap of seconds when a stream is cut. An abort is common and has to be cheap. After a power cut
+  Edge begins that blob again from byte 0.
+- **How Edge's adapter keeps a blob today** (its `adopt_blobs(row, items)`, read by Edge's session). It has
+  the row, the blob's id and the bytes. A row whose bytes are kept inline: `put_file_bytes(row, bytes)`. A
+  chunked row: it reads the whole list of chunks (`file_chunks(row, 0, 1 << 20)`) to find every position
+  that names the digest, and calls `put_file_chunk(row, seq, bytes)` for each. A manifest arrives as Edge's
+  own bundle of manifest and head and goes to `put_file_manifest`. To serve, it has the id alone:
+  `ask::blobs::get`, the stored bytes by digest.
+- **The key of a receive, decided from that (2026-12-28):** `begin` takes the row, the blob's id and the
+  declared length. One door for inline bytes and for a chunk. At `finish` Persist hashes what came and
+  refuses bytes that are not the declared id, then finds the place itself: inline, or every position the
+  manifest names the digest at. So the read of the whole chunk list leaves Edge. The manifest does not go
+  through this door; it stays on `put_file_manifest`. The range door is keyed by the blob's id alone and
+  gives that part of what `ask::blobs::get` gives, and nothing where that gives nothing.
+
+### What the lead decided
+
+1. **The new backend lives in the Persist crate**, in the new folder `src/store/ceg/`, behind a new feature
+   `ceg` that is off by default, with `ceg-store` as a dependency by path. It cannot be a crate of its own,
+   because the small traits are visible in this crate only.
+2. **It is a third entry in the list**: `BackendDispatch::Ceg`. Its addresses are `ceg://<folder>` and
+   `ceg::memory:`. `ceg` and `pyo3` are not built together, and a `compile_error!` says so: the Python
+   surface leaves in step 5, and its 132 lines get no third arm.
+3. **Tests are pointed at it in one place.** A second feature, `ceg-under-test`, which is never part of a
+   release, makes `build_backend` open the new store where a test writes an SQLite address. The 155 test
+   files stay as they are, so nothing collides with 63.8.0. The box "every test that takes a store address
+   also runs on this one" is then one command.
+4. **The shell comes first, and it counts.** Before any function is written, the new backend has every
+   function, and each answers the error "not yet: <its name>" and notes the call. The tests that take an
+   address are run on it once. That gives the true list: which functions are reached, and by how many tests
+   each. It also gives the number to watch from the first day: the tests that pass on the new store, of
+   those that take an address.
+5. **One file for each group of functions.** In Rust a trait's version for a type is one block, so eight
+   sessions would collide in it. The shell writes that block once, and each function in it hands over to a
+   function of the same name in its group's own file. After that a part changes its own files only.
+6. **What goes where in the store.**
+   - A statement is one `Put`. A bundle (a genesis) is one `put` of several, so one commit.
+   - What a statement is found by (its family, key, author, address, what it names, its room) is read from
+     its bytes by Persist's `Rule`. That is one file with one owner, the part "rows". Nothing of it is
+     stored a second time. A part that needs one key more asks that owner.
+   - What changes and is not a statement (fold records, tombstones, purge executions, hints, the halt,
+     grants and keys) is a fact of this device: `Store::change`, each kind in a `Space` of its own. The
+     spaces are listed in `src/store/ceg/spaces.rs`, one line for each, kept by the shell's owner.
+   - ~~The generation is the store's own count of commits, and "changed since" is `feed`.~~ **Changed after
+     the map of reads:** SQLite's counter moves for a new voice, a deletion and a merge of receipts, and
+     not for a statement put again nor for a fact. `feed` shows only the first, and a count of commits
+     would move for every fact and every tidying and throw away kept answers each time. So the backend
+     keeps the token and the last 4,096 changed rows in memory. They begin anew at each open, and a reader
+     with an older token is told "cannot say", which today's callers handle.
+   - **The bytes of a held statement can change.** Receipts are in the unsigned header; when a later copy
+     brings new ones SQLite writes the held bytes again and moves the statement in the feed. The store
+     keeps the first bytes. So the merged receipts and the new place are one fact, put together with the
+     log's bytes at a read. An erasure of the row takes that fact away in the same call.
+   - Bytes are pieces: files named by their SHA-256. Small ones may go into the log later, if the four
+     syncs of a small file (0.77 ms against 0.15 ms, measured in step 1) show in a real figure.
+   - An erasure is `Store::erase`, and `remove_piece` for bytes. After it returns the text is in no file.
+   - **Where SQLite writes two kinds in one transaction** (a statement and a fact, or a fact and bytes),
+     the part says so in its report and does not work around it. The store's `put` and `change` are two
+     commits today. The lead then decides between one commit for both in the store, which changes the
+     contract, and an order of writes in which the next call mends every half.
+   - No rule about who may do what goes into `src/store/ceg/`. It translates, and nothing else.
+7. **The same answers, not better ones.** Where SQLite's answer looks wrong, the new backend gives the same
+   one and the part writes the case down. An example: `put_attestation` answers "unsupported" in both
+   backends today, and `edition2/typed.rs:801` calls it.
+8. **The doors for Edge get their agreed shape now, and their inside in step 3.** Receive in steps is
+   `begin` (the row, the blob's id, the declared length), `write` in order, `finish` with today's
+   verdict, `abort`. In step 2 the inside gathers the bytes in memory, at most the declared length and at
+   most today's cap, and hands them whole to today's doors (`put_file_bytes`, `put_file_chunk`) at
+   `finish`, because the checks are in `src/ask`. So nothing is kept before the checks pass, on either
+   backend, and Edge does not change a second time when the inside becomes a writer into a piece. Serve by range is a new door of the engine
+   that never serves what today's read by digest would not. Both are built on SQLite first, in a new file
+   `src/engine/piece_doors.rs`, and run on the new backend when its blobs are in. `put_file_chunk` and
+   `file_chunk` stay beside them.
+9. **Not in step 2:** Postgres; the Python surface; the about 300 tests that open SQLite directly (they are
+   listed with what each one tests, for step 5); anything in `src/ask`; rooms kept ready (step 3); a `Files`
+   for a node built for `wasm32`, which its host would have to give.
+
+### What the map of reads found (part "rows", 2026-12-28), and what was decided on it
+
+- Every list is in order of row id or statement id, except the feed, and `after` is always left out of
+  the page. An erased row answers as if it had never been held. `RowSelector` has 10 kinds; 26 was the
+  number of cases in `tests/scan_index.rs`.
+- A usual statement goes under 4 keys, one about somebody else under 6. No read of step 2 uses the
+  store's `room`. **For step 3:** a row of a "follows" family names no room in its bytes, so a room's rows
+  cannot come from the rule alone.
+- **A damaged record** has no like in SQLite. Decided: the statement is missing in reads that give bytes
+  or heads, a put writes it again (the store does that already, with a new number), and the backend writes
+  one warning line with the statement's id.
+- **`edition2_rows_naming` after `purge_delete_tombstoned_statements`** still answers a deleted row in
+  SQLite, because that function leaves the names. Nothing calls it. Decided: not copied; written down.
+- **SQLite trusts the fields a caller gives; the new store reads the bytes.** A test that puts an object
+  with made-up bytes will differ. Such tests are listed when the count shows them, and decided one by one.
+- For the part "erase": a stub kept as a fact has to be written before the text goes;
+  `purge_drop_tombstoned_row` leaves the fold record today where the two `drop_` functions delete it.
+- For the part "keys": whether offering a genesis again mends the key read model after a power cut
+  between the statements and the facts.
+- Asked of part D: what one commit for statements and facts together would cost, since they are two logs.
+
+### The doors for Edge, first round (part P, 2026-12-28; branch `ceg-store/s2-doors`, not merged yet)
+
+Built on SQLite in `src/engine/piece_doors.rs`, with two touched lines in `src/engine.rs`: a receiver for
+a chunk by its number, one for a file's inline bytes, and a range of a chunk. 16 tests pass (8 in memory,
+8 on a file); 19 breaks of the doors, each caught by a test. After each failure the tables' row counts
+are compared and the files are searched for the bytes.
+
+- **Found:** `get_blob_range` alone would serve the bytes of another file where a chunk's bytes are that
+  file's clear manifest, and `file_chunk` gives nothing there. A test shows it. The door asks the blob's
+  kind first. Nothing calls `get_blob_range` today. The part "blobs" must keep this answer.
+- Decided by part P and kept: two receivers for one blob are allowed, since a refusal would let one
+  stalled sender keep a chunk from everybody; Edge limits their number and their time.
+- **Second round, under way:** the one door Edge calls, keyed by the blob's id; "deferred" at `begin` when
+  no manifest is held, with a time to ask again, as Edge's session asked; "not named" and "already held"
+  at `begin`; the four small doors. Then the merge, and `design/ceg-store/EDGE_DOORS.md` goes to Edge.
+- On SQLite a range read loads the file row and writes a counter each time: 32 of each for 512 KiB read in
+  steps of 16 KiB. Edge can read larger parts.
+
+### The parts
+
+| part | branch | owns | starts |
+|---|---|---|---|
+| S, the shell | `ceg-store/s2-shell` | the feature and the dependency; `src/store/ceg/mod.rs`, the trait blocks, `spaces.rs`; the third arm in `engine.rs` and `src/engine/*`; the addresses; the test switch; the count | now |
+| P, the doors for Edge | `ceg-store/s2-doors` | `src/engine/piece_doors.rs` and its tests, on SQLite | now |
+| rows | `ceg-store/s2-rows` | `rule.rs`; statements in and out; the `edition2_*` reads; heads; the generation | now: the map, `design/ceg-store/step2/ROWS.md`, with what the store's API lacks; the code after S |
+| fold | `ceg-store/s2-fold` | fold records and their reads, the key projection, roster proposals | after S |
+| erase | `ceg-store/s2-erase` | dropping, tombstones and purge, with a look through the files after each | after S |
+| keys | `ceg-store/s2-keys` | keys, people, attestations, grants, the content keys | after S |
+| blobs | `ceg-store/s2-blobs` | `BlobStorage` over pieces, the small blob traits, streams and chunks; then P's doors on it | after S |
+| rest | `ceg-store/s2-rest` | `Backend`'s functions, hints, the halt, seals, receipts, and what the count shows beyond the groups | after S |
+| beside | `ceg-store/s2-beside` | `tests/beside.rs`: random admissions into two stores, every read compared | now, with SQLite on both sides and planted differences; the new store's address when it exists |
+| Edge's suite | `ceg-store/s2-edge` | `StorePort`'s suite run on a build from the branch | when Edge has said how it is run |
+
+Started on 2026-12-28: S, P, rows (its map) and beside (on two SQLite stores). Part P measured a first
+build of the main crate with one test file at 2 min 39 s (feature `sqlite`, no debug information, 4 cores).
+
+The groups are from the count by name. S's count by running may move functions between them. S proposes the
+final split in `design/ceg-store/STEP2.md`, and the lead fixes it before the other parts start.
+
+### Step 2 is done when
+
+- Every test that takes a store address passes on the new store, by the one command, and the list of the
+  tests that take none is written down.
+- 1,000,000 random steps side by side show no difference, and the test has been seen to find a planted
+  difference in each group of reads.
+- `StorePort`'s suite in CIRISEdge passes on it.
+- The doors for Edge: the same bytes in steps get the same verdict as whole; a wrong hash, a wrong length,
+  an `abort`, a drop and a power cut in the middle leave nothing held and nothing loose; a range is the
+  same bytes as that part of the whole; after an erasure the bytes are in no file.
+
+### Where step 2's tests run
+
+Linux, in each session's own machine. The main crate is large, so S measures first how long one build and
+one run of the suite take and how much disk they need, with the features `sqlite,ceg` only. From that the
+lead sets what a part runs before it reports. Whether macOS and Windows run it in the fork is decided after
+that measure. Nothing runs in the organisation's CI.
+
+## Steps 3 to 5
+
+They start when step 2 has passed. `src/ask` is left alone until step 3.
 
 | step | parts that can run at once |
 |---|---|
-| 2. The statement layer on the store | one part for each store trait that `ask`, `present`, `edition2` and `engine` use; one for the side-by-side test against SQLite (1,000,000 steps); one for Edge's `StorePort` suite |
-| 3. Rooms kept ready | first one part that counts what real rooms hold; then the arena, the per-room answers, and the two timings |
+| 3. Rooms kept ready | first one part that counts what real rooms hold; then the arena, the per-room answers, and the two timings; and the inside of Edge's receiving door, as a writer into a piece |
 | 4. Moving a store over | the mover; the comparison before the old file goes; the phone's shape and the small disk |
 | 5. Taking out | the 177 functions with no caller (alone, at any time after the tag); SQLite; the agent's and lens's tables; Python; `federation`, after its callers are counted |
 
