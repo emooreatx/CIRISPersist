@@ -404,8 +404,54 @@ round, short (about 5,000 disks for each of 23 kinds of work, on step1 at 027278
   `own-first`), so a host that does not keep what an open tells has lost the news; nothing in the store
   keeps it. With the index deleted the second open may show more than the first (an index older than the
   file of a tidied segment says "damaged" where a walk finds the row). And about 1 in 10 of these hurt
-  disks does not open at all, the first time and the second: which hurts, and whether a store should
-  refuse there, is asked of part B.
+  disks does not open at all, the first time and the second: the next point.
+- **The disks that do not open, and what the lead decided (2026-12-28).** Part B counted 60,668 hurt disks
+  of small logs in scratch copies of 7967b34c: 6,047 refused to open (10.0 %), 95 % of them with one hurt
+  alone. A small node has one file for each log (segments are 64 MB and 4 MB), so one file's hurt is the
+  whole log's. By cause:
+  - *D, 7 %: a hole in the facts.* **On a disk that keeps syncs one wrong 512-byte sector in the facts
+    keeps the store from opening, on every try, until the index is deleted**, if an unfinished piece is
+    noted there; and without a piece the store opens, but a change of a fact in the hole gives `Invalid`
+    each time until the index is made again. **To be repaired now (B7):** where the old place lies wholly in
+    bytes that are no sound record the log overwrites it and goes on.
+  - *A1, 37 %: records there, but no sound header in any file of that log* (both copies of a header are in
+    the first 4 KB, so one lost 4 KB sector does it). The header has the salt of the checksums; both logs
+    are begun with one salt, so the other log's header has it and a sound record proves it. Tried by part
+    B: 1,135 refusals of the facts became 115, 1,084 of the statements 276; 736 bytes; no change of the
+    format. **To be done now (B7).**
+  - *A2 and B, 55 %: a log whose files are all zeros or gone.* 1,552 of 1,563 with an index that has seen
+    the log, and 1,457 of those open once the index is deleted: **a cache decides whether the node opens**,
+    and without the index the log is begun anew. Going on means: with the statements lost every erasure is
+    forgotten, so the node would take erased rows again from others, and numbers begin at 1 again; with the
+    facts lost what the Kernel keeps there reads as "never was". That is for the caller to decide, not for
+    the store and not for a cache. **To be done now (B7): an open refuses wherever the store can know that a
+    log is lost, with the index or without it, and goes on only when the caller says so in the settings;
+    then it tells what is lost.** Where both logs and the index are gone and nothing else is left, nobody
+    can know: that is a new store.
+  - *C, 1 %: a sound header that is not where it is needed* (nearly always two hurts). Stays as it is.
+  - *E:* the only file of a tidied segment lost with the index kept: the log's walk fails and, from reading
+    only, the store makes its index again. Not run.
+- **One more on a disk that keeps syncs, found by part E, with part B (B7):** an open acts on `own-first`
+  before it is safe. A process is killed after it wrote `own-first` and before it synced it; the next open
+  reads it from the system's cache, cuts the facts segments before it to nothing and does not sync
+  `own-first`; then the power goes, and `own-first` is empty and so are those segments. The open after that
+  tells of damage where none was. No fact was lost on any disk tried (14 of 9,021 disks show it; the ignored
+  test `proof_faults::a_process_killed_while_facts_are_tidied`). Asked of part B for all of the log: an
+  open may not remove or cut anything on the word of a file that this open has not made safe.
+- **Part E's harness asks two things more of every disk now** (merged 2026-12-28, 207 tests together): an
+  open of a disk that was only cut and keeps syncs tells of no damage (seen to fail with the sync of a new
+  segment's header out); and an open is the same the second time, for the whole store, with the index kept
+  and deleted (35 of 11,903 disks that keep no syncs differed before B6, none after). A real process is
+  killed in commits of 4 MB until half of one was cut off: in 150 kills 20 times, every batch whole or not
+  there. Disks that do not open on a970b043: none after cuts alone on a disk that keeps syncs; 320 of
+  11,903 that keep no syncs (263 before B6).
+- **Keeping the news of what an open found: not now.** Part B tried it: a fact in a space of the log's own
+  for each piece of news, 1,088 bytes, about 150 bytes and one sync at an open that found something. It
+  needs a call that says "seen", a reserved space, and changes in the store and the tool, and a power cut
+  between the mending and the news still loses it. With the refusal above the worst case (a log lost whole
+  and begun anew) is no longer mended without the caller's word. What stays told once only: a loss at the
+  end of the log that only the index knew of, and damage in `tidying` and `own-first`, which the open
+  mends with nothing lost.
 - The power-cut simulator over the whole store, for every kind of record, a new segment, tidying and a new
   index: 100,000 cuts each, nothing lost, nothing wrong, no half commit, no erased text. `CUTS=n` in
   `tests/store_cuts.rs` is where to begin; about 330 disks a second on 4 cores.
