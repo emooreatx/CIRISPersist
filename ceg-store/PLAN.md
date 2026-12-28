@@ -371,6 +371,36 @@ prints where its time goes (how often and how long the writer waited, an add alo
 after 25 s for each cache: the file takes 26 s here. Whether this is all of what the Intel Mac shows is a
 guess: the wait fits (0.77 s here, 0.71 s there), the 514 s do not; the fork's next run prints it.
 
+**The store's two locks repaired by part D** (D3, merged 2026-12-28, 214 tests together;
+`src/store/turns.rs`): a count of waiting writers that a reader only looks at, one atomic load, and
+`try_read`; only if a writer is coming or that fails does a reader take the gate and wait there. The test
+`a_reader_that_comes_back_at_once_waits_its_turn` counts the reads that get in during one change, so it is
+the same on a slow system: on the old lock it failed 6 of 6 runs for part D (up to 832 reads during one
+put, the longest put 0.68 s, a tidying 2.2 s); on the new one a put lets 1 read in and takes 2 to 3 ms
+(the lead's run: 2.2 ms, a tidying 89 ms). The lead did not see it fail himself. It is the case with ONE
+reader that fails the old lock here; with three it keeps the limits on Linux. Cost, `store_measure`,
+means of 3 or 4 runs: reads alone with 4 readers 511,000 a second before and 534,000 after; puts beside
+them 1,370 and 1,140 (no clear change: one run of the old was 1,955); with 1 reader 3,070 and 3,590. Part
+C's simple gate halved the puts beside 4 readers, so it was not taken. Beside 4 readers that never pause a
+put still waits about 0.4 ms for a processor: **both were true, short reads cost puts the processor and
+long reads kept them out at the lock.** The size: 887,456 bytes, 640 more. **Only read, not run: macOS and
+iOS**; the fork shows it. **The log has the same fault** in its lock for pieces (`Reader.pieces`: 229 to
+296 reads got in during one removal of a 2 MB piece; the ignored test
+`a_reader_of_bytes_that_comes_back_at_once_waits_its_turn`) and perhaps in `Shared::gate`: with part B, the
+last point of B7.
+
+**The fork's run of a037c241** (2026-12-28): green on macOS (Intel) and Windows, 203 of 203 tests each, 13
+of 13 of the mistake tests, clippy. So part E's two checks of every disk hold there. 50 minutes on the
+Intel Mac, 23 on Windows. A process killed in commits of 4 MB: 26 kills on the Mac and 11 on Windows,
+every batch whole, **and no kill fell inside a commit there, so half a commit after a real kill is seen on
+Linux and in the simulator only**. Beside four readers a put waited 0.43 s and a tidying 1.8 s on the Mac,
+on the old locks.
+
+**The fork's run of 43e746a5, Windows** (2026-12-28): green, 206 of 206 tests, 13 of 13 of the mistake
+tests, clippy; 36 minutes on a slow runner. Part C's test prints there: on std's bare `RwLock` a writer
+beside 3 readers waited 3 ms each time and 41 ms at the most, with the gate 0.9 ms and 12 ms. So Windows
+shows the same in small. The Macs had no runner at first; the Intel one is running.
+
 **Part E's tests are merged** (2026-12-28; `tests/proof_*`, additions to `src/sim/`, `PROOF.md`): 190 tests
 of all parts together here in 9 min 20 s, and 13 more with `--features mistakes` (`store_mistakes`,
 `proof_mistakes`). PROOF.md says what is shown of each of the issue's six boxes and what is not. Its first
@@ -401,7 +431,10 @@ round, short (about 5,000 disks for each of 23 kinds of work, on step1 at 027278
   is no flush at the end of an open. What the index writes for each row: 55 KB at `flush_every` 256, 59 at
   128, 69 at 64, 86 at 32, 111 at 16. **Decided by the lead (2026-12-28): `flush_every` is 64 by default.**
   A program killed on a machine that stays up then opens in about 22 ms at most, for a quarter more written
-  to the index; after a power cut or a restart it is about 105 ms at most, and that is said openly. A host
+  to the index; after a power cut or a restart it is about 105 ms at most, and that is said openly. **The
+  owner accepted that (2026-12-28): about 105 ms for an open after a power cut or a restart is acceptable.**
+  So box 5 reads: under 50 ms after a close, and after a kill on a machine that stays up; about 105 ms at
+  the most after a power cut or a restart, accepted. A host
   that calls `Store::flush` when it has nothing to do leaves few such rows (step 2: Persist's layer). Not
   begun, and only if 105 ms is too slow for somebody: the rows that are not in the index kept in memory over
   redb until the next flush (about 20 to 40 ms cold by part E's estimate; new code in the most delicate
@@ -487,6 +520,79 @@ round, short (about 5,000 disks for each of 23 kinds of work, on step1 at 027278
   killed in commits of 4 MB until half of one was cut off: in 150 kills 20 times, every batch whole or not
   there. Disks that do not open on a970b043: none after cuts alone on a disk that keeps syncs; 320 of
   11,903 that keep no syncs (263 before B6).
+- **B7 is merged** (2026-12-28; 231 tests together with D3 and C4, 13 of 13 of the mistake tests; the
+  size 891,600 bytes; `tests/log_holes.rs`, `log_twice.rs`, `log_lost.rs`). What it did:
+  1. *The hole.* A place that lies wholly in bytes that are no sound record is written over and the log
+     goes on, for facts and for statements, also in a lost file or a lost end. One wrong bit was never
+     enough for the fault; a sector, a lost end or a lost file was. **An erasure of a row in a hole works
+     now.**
+  2. *The salt* from the other log's header, as tried.
+  3. *The refusal.* `log::Settings::begin_lost_anew`, false by default, passed through `store::Settings`
+     (the contract commit cdd2f2f7). That a log was there is known from the index, the other log,
+     `own-first` and `tidying`; not from pieces, for files cannot be listed. 116 of 40,400 hurt disks still
+     answer differently with the index and without: no file of a log is longer than a header there and
+     `own-first` and `tidying` are gone, so only the index knew.
+  4. *An open removes nothing on the word of a file that it has not made safe:* `own-first` is synced
+     first; and one more of the kind, found by reading all of the log: where damage hid whether a tidying
+     was done, the new file was taken and the old one removed without a sync of the new one.
+  5. *The creation.* The sign that a store was once whole is a commit in the statements; before the first
+     commit of facts goes an empty one of statements. A power cut at any moment of a first open leaves a
+     new store. No refusal on disks that keep syncs in `proof_cuts`, `store_cuts`, `log_powercut`. **On
+     disks that keep no syncs 320 of 13,981 did not open before, 15 now**; 6 of the 15 are the new rule
+     (statements there, all files of facts empty).
+  6. *The store that never opened again:* the next number is after all that an open shows and after as
+     many as fit in what cannot be read (about 35.8 million are left out where a lost segment's length is
+     unknown). Numbers can jump after damage; none is given twice.
+  Part B broke its repairs in 27 places and 26 were caught; the other changed nothing that can be seen and
+  is out. Its check opens every disk twice, writes after each open (a put, every fact, an erasure, a
+  piece), and opens a third time: 40,644 disks clean. **Changed by the lead in the merge:** the mistake of
+  no checksum gets 12,000 disks in `store_mistakes`: it shows on 2 or 3 disks of 10,000 only, and with
+  4,000 none was drawn any more. **That check is weak** and should find its mistake surely (asked of part
+  D later). **Open after B7:** the tool exports nothing where a log is lost (part G, G2: it keeps its
+  writes in memory, so it may say the word); the log's own locks (the last point of B7); from reading
+  only, with the first 9 or more segments of statements lost an open without the index refuses and one
+  with it does not; and an erased row whose record nobody can name any more (its head is damaged and the
+  index was made again) stays in the file until the segment is tidied: after one wrong bit at 9 of 110
+  places and after one wrong sector at 29 of 65 in part E's count. The open tells of that damage.
+- **Part E's harness after B7** (merged with it): after every look at a disk the store must take a put,
+  a new fact, a fact replaced, a piece and an erasure in each segment, and open again with them there;
+  "does not open" means only that, with "a call fails" and "false damage" beside it; "killed, opened, then
+  the power goes" is run after every operation of the whole workload (114,720 disks, nothing but
+  `own-first`, which B7 repaired). **Found for the contract of `Files`:** a file that a killed process
+  made must get a safe entry when the next process opens it; `SystemFiles` does that by syncing the folder
+  at the first file opened in it, and nothing said that a file layer must (part A, A2). The real kill is
+  aimed at the write now: here 28 of 150 kills cut a commit in half; where it sees none it prints "NOT
+  SEEN on this system".
+- **The log's own locks** (the last point of B7, merged 2026-12-28): `turns.rs` is at `src/turns.rs` and
+  `Shared::gate` and `Reader.pieces` use it. During a removal of a piece at most 3 reads get in now (229 to
+  296 before). Part B made the gate itself fail on Linux with one reader of a 2 MB fact that comes straight
+  back: up to 387 reads before one change on the old lock, 1 on the new.
+- **Many segments lost in a row, found by part B while checking (older than B7), to be repaired now (B8).**
+  An open cannot list files; it looks for the next number and steps over a gap only if one of the next 8
+  is there. With 8 or more segments in a row lost in the middle and the index gone, the log takes the one
+  before the gap for its end: the sound rows behind it are not shown, **nothing is told**, numbers are
+  given again, and the next new segments run into the old files; a new segment then deletes an old sound
+  file that has its number, and the index refuses the mix. It takes 8 whole files of 64 MB and the index,
+  so no sector does it; a copy or a backup that left files out does. No segment of statements goes by
+  itself (a tidied one stays as a short file), so it is damage and not a fault of tidying. **Decided by
+  the lead: the number of the newest segment is noted outside the segments, for both logs**, written and
+  synced after the new segment's header and before its first commit. That also closes the oldest hole in
+  the list, files gone at the END of the log with the index gone, which an interrupted copy gives. What
+  it cannot close: the end of the last segment cut off with the index gone. A larger gap was not taken:
+  it makes the case rarer and does not end it. The format changes with it, and no store exists yet.
+- **How it compares with today's Persist: not measured yet** (asked by the owner, 2026-12-28). All numbers
+  in this plan are the new store's. A session of its own measures Persist 63.6.2 with SQLite on one machine
+  beside the new store: an open of 1,000,000 rows after a close, after a kill and after a power cut, the
+  memory, the size on the disk, puts and reads a second, and what each adds to a binary built for size. Its
+  program is to be in `ceg-store/measure-today/` on a branch of its own.
+- **The contract of `Files` has a sentence more, from part A (A2, not merged yet):** a file that `open`
+  gives has a safe name, whoever made it. `SystemFiles` did not keep that in two places (a second thread
+  could be given a file before its name was safe; on Windows a file that was found was never synced).
+  Part A's repairs held one lock during every sync and, on Windows, synced every file a process first
+  opens and remembered its path, so a node that serves many pieces would sync each once and keep every
+  path. Sent back (A3): only who finds the very name that is being made waits; on Windows only a found
+  file that is opened to be written is synced, on the assumption already made there that a sync of the
+  file makes its name safe.
 - **Keeping the news of what an open found: not now.** Part B tried it: a fact in a space of the log's own
   for each piece of news, 1,088 bytes, about 150 bytes and one sync at an open that found something. It
   needs a call that says "seen", a reserved space, and changes in the store and the tool, and a power cut

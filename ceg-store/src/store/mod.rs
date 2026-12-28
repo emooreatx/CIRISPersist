@@ -37,6 +37,9 @@
 //! shared. It is done with the log held alone, so no commit can wait for the index meanwhile, behind which new
 //! reads would have to wait too.
 //!
+//! Whoever has to wait for the log's or the index's lock waits its turn (`turns.rs`): a reader that comes back at once
+//! does not go before a change that waits, nor do changes keep a read out. std's `RwLock` alone does not promise that.
+//!
 //! # What a read may see of a change under way
 //!
 //! A read finds things through the index, and the index is told of a commit after the log has synced it. So
@@ -80,6 +83,7 @@ use crate::{
     files::{Durability, File, Files},
     index::{Commit, Index, Walk},
     log::{self, Damage, Log, Reader, LOOSE, PIECES},
+    turns::Turns,
     types::{Id, Position, Rule, Space},
     Error, Result,
 };
@@ -88,7 +92,7 @@ use std::{
     collections::HashSet,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Mutex, PoisonError, RwLockReadGuard, RwLockWriteGuard,
     },
 };
 
@@ -176,10 +180,10 @@ pub struct Store<F: Files, I, R> {
     settings: Settings,
     /// Held by whoever tidies a segment, for all of it.
     tidying: Mutex<()>,
-    log: RwLock<Writer<F>>,
+    log: Turns<Writer<F>>,
     /// Reads the log while it is changed.
     reader: Reader<LogFiles<F>>,
-    index: RwLock<I>,
+    index: Turns<I>,
     stopped: AtomicBool,
     /// The pieces that are being written or removed.
     writing: Arc<Mutex<HashSet<Id>>>,
@@ -263,8 +267,8 @@ impl<F: Files, I: Index, R: Rule> Store<F, I, R> {
             settings,
             tidying: Mutex::default(),
             reader: log.reader(),
-            log: RwLock::new(Writer { log, since: walked.since, flushed: from }),
-            index: RwLock::new(index),
+            log: Turns::new(Writer { log, since: walked.since, flushed: from }),
+            index: Turns::new(index),
             stopped: AtomicBool::new(false),
             writing: Arc::default(),
             #[cfg(feature = "mistakes")]
@@ -351,7 +355,7 @@ impl<F: Files, I: Index, R: Rule> Store<F, I, R> {
 
     /// The index, to ask it. Whoever wants the log too takes the log first.
     fn index(&self) -> RwLockReadGuard<'_, I> {
-        self.index.read().unwrap_or_else(PoisonError::into_inner)
+        self.index.read()
     }
 
     /// An answer of the index. After an error it answers nothing more, and the store stops.
@@ -425,11 +429,19 @@ fn distrust<F: Files>(
     }
     let (mut same, mut mended) = (false, vec![]);
     if let Some(covers) = closed {
-        if let Ok((log, _)) = Log::open(log_files.clone(), settings, covers) {
-            // the log may have gone on after that close, or have lost its end
-            same = log.covers() == covers;
-            // from its end on there is nothing to read: what is left is what opening found
-            mended = log.walk(log.covers(), rule, &mut |_| Ok(()))?;
+        match Log::open(log_files.clone(), settings, covers) {
+            Ok((log, _)) => {
+                // the log may have gone on after that close, or have lost its end
+                same = log.covers() == covers;
+                // from its end on there is nothing to read: what is left is what opening found
+                mended = log.walk(log.covers(), rule, &mut |_| Ok(()))?;
+            }
+            // a log is lost, and this word may be all that says so: the next open is to know it too
+            Err(e @ Error::Damaged { .. }) => {
+                write_closed(files, covers)?;
+                return Err(e);
+            }
+            Err(_) => {}
         }
     }
     // after damage it is not sure either that the index has the places of the files that were kept

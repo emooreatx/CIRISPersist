@@ -7,10 +7,11 @@ use super::{
 };
 use crate::{
     files::{File, Files},
+    turns::Turns,
     types::At,
     Error, Result,
 };
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLockReadGuard, RwLockWriteGuard};
 
 /// So many files are kept open.
 const OPEN: usize = 32;
@@ -46,7 +47,7 @@ pub(super) struct Shared<F: Files> {
     open: Mutex<Vec<Arc<Segment<F::File>>>>,
     /// Held to read by everyone who reads a record, and to write while one is overwritten or a segment
     /// changes its file. Never during a sync.
-    gate: RwLock<()>,
+    gate: Turns<()>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -95,7 +96,7 @@ pub(super) fn find<F: Files>(
 
 impl<F: Files> Shared<F> {
     pub fn new(files: Arc<F>, kind: Kind, salt: u64, ends: Ends, copy: Option<(u32, u32)>) -> Self {
-        let (ends, copy, open, gate) = (Mutex::new(ends), Mutex::new(copy), Mutex::default(), RwLock::default());
+        let (ends, copy, open, gate) = (Mutex::new(ends), Mutex::new(copy), Mutex::default(), Turns::new(()));
         Shared { files, kind, salt, ends, copy, open, gate }
     }
 
@@ -140,7 +141,7 @@ impl<F: Files> Shared<F> {
     }
 
     fn reading(&self) -> RwLockReadGuard<'_, ()> {
-        self.gate.read().unwrap_or_else(PoisonError::into_inner)
+        self.gate.read()
     }
 
     /// Say which file of a segment does not count, or that there is only one. No reader has a
@@ -227,6 +228,134 @@ impl<F: Files> Shared<F> {
 mod tests {
     use super::*;
     use crate::{log::Change, sim::SimFiles};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    /// The first open of all is killed after each step, the next process confirms a fact, and the power goes. The
+    /// fact is there, so the file it is in had a safe name.
+    #[test]
+    fn a_first_open_that_was_killed() {
+        let files = SimFiles::new();
+        let open = |f: &SimFiles, m| {
+            let (log, _) = crate::log::Log::open(Arc::new(f.clone()), Default::default(), Default::default())?;
+            let mut at = m;
+            log.walk(Default::default(), &NoRule, &mut |c| {
+                at =
+                    c.facts.iter().fold(at, |at, f| if let crate::index::Fact::Put(.., p) = f { Some(*p) } else { at });
+                Ok(())
+            })?;
+            Ok::<_, Error>((log, at))
+        };
+        open(&files, None).unwrap();
+        let steps = files.record();
+        for after in 0..=steps.len() {
+            let files = steps.killed(after);
+            let (mut log, _) = open(&files, None).unwrap();
+            log.change(&[Change { space: 1, key: b"a", value: Some(b"b") }], &|_, _| Ok(None)).unwrap();
+            let record = files.record();
+            for variant in 0..8 {
+                let disk = record.disk(record.len(), variant, &mut crate::sim::Rng(variant));
+                let (log, at) = open(&SimFiles::from_disk(disk, false), None).unwrap();
+                assert_eq!(log.fact(at.unwrap(), 1, b"a").unwrap(), b"b", "after {after}, disk {variant}");
+            }
+        }
+    }
+
+    /// A tidying is killed after each step, and a bit is wrong behind the segment, so nobody can say whether the log
+    /// has the word that it is done. The next open takes the new file, and the power goes. The segment is there.
+    #[test]
+    fn a_tidying_that_was_killed_with_damage_behind_it() {
+        let files = SimFiles::new();
+        let settings = crate::log::Settings { statements: 4096, ..Default::default() };
+        let open = |f: &SimFiles| crate::log::Log::open(Arc::new(f.clone()), settings, Default::default());
+        let mut log = open(&files).unwrap().0;
+        let mut at = vec![];
+        for i in 0..12u8 {
+            let put = crate::types::Put { statement: [i; 32], row: [i; 32], first_held: 1, bytes: &[i; 700] };
+            at.push(log.put(&[put], &NoRule).unwrap().entries[0].at);
+        }
+        log.erase(&[0; 32], &at[..1], &NoRule).unwrap();
+        // so that the erasure is not the last commit, for which the open writes to the new file
+        log.put(&[crate::types::Put { statement: [99; 32], row: [99; 32], first_held: 1, bytes: b"x" }], &NoRule)
+            .unwrap();
+        let (from, behind) = (files.record().len(), at[6]);
+        assert!(behind.segment > 1 && behind.segment < log.covers().0.segment);
+        log.tidy(1, log.covers().0).unwrap().unwrap();
+        drop(log);
+        let steps = files.record();
+        for after in from..=steps.len() {
+            let files = steps.killed(after);
+            assert!(files.damage(&format!("log-{:08}", behind.segment), behind.offset.into(), 1));
+            drop(open(&files).unwrap());
+            let record = files.record();
+            for variant in 0..12 {
+                let disk = record.disk(record.len(), variant, &mut crate::sim::Rng(variant));
+                let log = open(&SimFiles::from_disk(disk, false)).unwrap().0;
+                let mut rows = 0;
+                let damage = log
+                    .walk(Default::default(), &NoRule, &mut |c| {
+                        let sound = |e: &&crate::types::Entry| {
+                            log.statement(e.at, &e.statement).is_ok_and(|s| s.bytes.is_some())
+                        };
+                        rows += c.entries.iter().filter(sound).count();
+                        Ok(())
+                    })
+                    .unwrap();
+                // the one bit, and nothing of the segment that was tidied
+                let other = damage.iter().find(|d| d.file.starts_with("log-00000001"));
+                assert!(other.is_none(), "after {after}, disk {variant}: {other:?}");
+                assert!(rows >= 10, "after {after}, disk {variant}: {rows} rows");
+            }
+        }
+    }
+
+    /// Somebody reads one long record again and again and nothing between: a change waits for the read that is under
+    /// way, and not for those that come after it.
+    #[test]
+    fn a_reader_that_comes_back_at_once_waits_its_turn() {
+        let settings = crate::log::Settings { facts: 8 << 20, ..Default::default() };
+        let mut log = crate::log::Log::open(Arc::new(SimFiles::new()), settings, Default::default()).unwrap().0;
+        let c =
+            log.change(&[Change { space: 1, key: b"a", value: Some(&vec![1; 2 << 20]) }], &|_, _| Ok(None)).unwrap();
+        let crate::index::Fact::Put(.., at) = c.facts[0] else { panic!() };
+        let own = log.reader().own;
+        // how many reads got in before one of 1000 changes, at most
+        let most = || {
+            let (done, reads, mut most) = (AtomicBool::new(false), AtomicUsize::new(0), 0);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let begun = std::time::Instant::now();
+                    while !done.load(Relaxed) && begun.elapsed().as_secs() < 20 {
+                        assert!(own.bytes(at).unwrap().is_some());
+                        reads.fetch_add(1, Relaxed);
+                    }
+                });
+                while reads.load(Relaxed) == 0 {
+                    std::thread::yield_now();
+                }
+                for _ in 0..1000 {
+                    let before = reads.load(Relaxed);
+                    drop(own.alone());
+                    most = most.max(reads.load(Relaxed) - before);
+                }
+                done.store(true, Relaxed);
+            });
+            most
+        };
+        // on a busy machine the change may not even have asked for a while, so not each of them counts
+        let all: Vec<_> = (0..5).map(|_| most()).collect();
+        println!("reads before a change, at most: {all:?}");
+        assert!(all.iter().filter(|n| **n < 10).count() > 2, "{all:?}");
+    }
+
+    struct NoRule;
+    impl crate::types::Rule for NoRule {
+        fn version(&self) -> u64 {
+            1
+        }
+        fn read(&self, _: &[u8]) -> crate::types::Reading {
+            Default::default()
+        }
+    }
 
     /// A reader found a fact overwritten, and before it says so the fact's segment is given up.
     #[test]
