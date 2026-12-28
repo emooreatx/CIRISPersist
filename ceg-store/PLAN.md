@@ -335,6 +335,16 @@ stop the longest change was a tidying, 0.73 s on macOS and 0.19 s on Windows. Th
 segments on Windows. Noted and not looked into: the tool's tests take 15 to 59 s on Windows from run to run
 (4 to 5 s on macOS), lost in a few pauses of 7 to 16 s; the guess is the runner starting child processes.
 
+**The fork's runs of 250590ab and 1770b2d0** (2026-12-28): **Windows green both times, with part E's
+`proof_*` tests for the first time**: 187 of 187 and then 199 of 199 tests, 13 of 13 of the two mistake
+tests, clippy. A process really killed there 12 times: 569 commits confirmed, all there, and no kill left
+half a commit, so that says nothing yet about one cut off. **macOS has no result for these**: four times
+the job got no runner and was cancelled with no step run (GitHub's arm64 Macs were all taken; since 09:35
+UTC 3 jobs of 4), and once the lead's own next push cut off one that had a runner. So the `proof_*` tests
+have not run on macOS. Rule since: a job that has a runner is never cut off. The Windows job took 32
+minutes of its 45 on a slow runner (23 on another). The workflow now has a second macOS job on the Intel
+runners, which are another pool, and 75 minutes.
+
 **Part E's tests are merged** (2026-12-28; `tests/proof_*`, additions to `src/sim/`, `PROOF.md`): 190 tests
 of all parts together here in 9 min 20 s, and 13 more with `--features mistakes` (`store_mistakes`,
 `proof_mistakes`). PROOF.md says what is shown of each of the issue's six boxes and what is not. Its first
@@ -380,24 +390,22 @@ round, short (about 5,000 disks for each of 23 kinds of work, on step1 at 027278
   tables of one type, 31 KB; `waiting.retain_in` as a plain loop, 10 KB. **A finding, not changed: half of
   the index's file is free pages** (573 of 1,142 MB in use at 1,000,000 entries); redb has a `compact()`,
   not tried.
-- **One more fault in the log, with part B (B6):** a second open cuts off rows that the first open has shown,
-  and tells of nothing. The last segment lost its header and its commits; the first open tells of it and
-  cuts the file to a header's length; the next open takes that for a segment never begun, so the segment
-  before is "the last", and damage in its last commit is cut off as a torn end, with sound statements in it.
-  Only where syncs are not kept, or with damage from outside, and with the index gone at the second open.
-  The ignored test `proof_best_effort::a_second_open_finds_what_the_first_one_found`. Part B is asked for
-  the general check: an open is the same the second time.
-
-**After step 1's boxes: a door for reading only.** The tool opens the log over files of its own that keep
-every write in memory, and reads the record format a second time. Part G asks for: `Log::look` (never writes,
-and lists what an open would do); the records one by one with their state; `RedbIndex::look` with the reason
-an index did not open; number to names, keys and room in the index; `SystemFiles::read_only` and a shared
-lock that makes no file. And three kinds of damage that the walk does not tell of: the body of an erasure's
-record, one of the two copies of a header, the mark over a whole body. Not begun: none of it is one of the
-issue's boxes, and it would change the log under D2 and E.
-
-What part E proves, each by a test that was seen to fail (the boxes of the issue's step 1):
-
+- **One more fault in the log, repaired by part B (B6, merged 2026-12-28, 205 tests together;
+  `tests/log_twice.rs`):** a second open cut off rows that the first open had shown, and told of nothing.
+  Found by part E from 15 disks of 11,903 that keep no syncs. Two repairs, for both logs: a last segment
+  with more than a header, no sound header and no whole commit is damage and is not cut off, and the log
+  goes on in a new segment; a damaged last commit that only the index knew to be confirmed gets an empty
+  commit behind it, so the log says itself that it was confirmed. The check: every disk that a power cut
+  leaves, with 0 to 3 more hurts, is opened, and opened again with the index kept and with none: the same
+  rows, facts and pieces, nothing cut, the same damage told (about 240,000 disks, part B's run). The size
+  after it: 886,816 bytes. The cost: an open whose index covers all of the log reads the last commit once
+  more. **What the check lets pass, open:** some losses are told once only, by the open that mends them (a
+  log lost whole and begun anew, a loss at the end that only the index knew of, damage in `tidying` and
+  `own-first`), so a host that does not keep what an open tells has lost the news; nothing in the store
+  keeps it. With the index deleted the second open may show more than the first (an index older than the
+  file of a tidied segment says "damaged" where a walk finds the row). And about 1 in 10 of these hurt
+  disks does not open at all, the first time and the second: which hurts, and whether a store should
+  refuse there, is asked of part B.
 - The power-cut simulator over the whole store, for every kind of record, a new segment, tidying and a new
   index: 100,000 cuts each, nothing lost, nothing wrong, no half commit, no erased text. `CUTS=n` in
   `tests/store_cuts.rs` is where to begin; about 330 disks a second on 4 cores.
