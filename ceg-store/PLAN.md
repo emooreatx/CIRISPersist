@@ -329,6 +329,40 @@ the reader now go on until they have met what they are there to show (10 segment
 read again because of a tidying; for pieces 50 whole reads and 20 reads again), and fail after 120 s with
 words that say what was missing.
 
+**The fork's run of 5a73ea60** (2026-12-28): **green on macOS and Windows**, 167 of 167 tests each, the six
+mistakes, clippy. `src/` of step 1 is at that commit. No writer was kept out: with four readers that never
+stop the longest change was a tidying, 0.73 s on macOS and 0.19 s on Windows. The real-file test tidied 12
+segments on Windows. Noted and not looked into: the tool's tests take 15 to 59 s on Windows from run to run
+(4 to 5 s on macOS), lost in a few pauses of 7 to 16 s; the guess is the runner starting child processes.
+
+**Part E's tests are merged** (2026-12-28; `tests/proof_*`, additions to `src/sim/`, `PROOF.md`): 190 tests
+of all parts together here in 9 min 20 s, and 13 more with `--features mistakes` (`store_mistakes`,
+`proof_mistakes`). PROOF.md says what is shown of each of the issue's six boxes and what is not. Its first
+round, short (about 5,000 disks for each of 23 kinds of work, on step1 at 02727840) and an older full one
+(100,000 for each of 20 kinds, on 6bcc2181): nothing wrong. The full round on the last commit takes about
+4 hours and is not run yet.
+
+**What part E found, open:**
+- **A fault in the log, with part B (B5):** a tidied segment that lost its end is told of by nobody; with the
+  index gone too, statements are missing and the opening's damage list is empty. Only on a disk that keeps
+  no syncs, or with damage from outside. The ignored test
+  `proof_best_effort::a_tidied_segment_that_lost_its_end_is_told_of`.
+- **Box 5, an open after a kill.** 1,000,000 rows open in 2.5 to 4.3 ms and 4.8 MB after a close. After a
+  kill each row that is not in the index's file costs 1 ms or more with the system's cache dropped: 82 ms for
+  64 such rows, 256 ms for 255, the most that `flush_every: 256` allows. The target is 50 ms. **The lead's
+  decision until the user says otherwise:** `flush_every` stays 256, since a smaller one writes much more of
+  the index for each row (part C: 69 KB a row at every 64, 334 KB at every one); the host calls `Store::flush`
+  when it has nothing to do or goes to the background, so that a kill finds few such rows (step 2: Persist's
+  layer does it after a second without a change); PROOF.md says that the target is met after a close and
+  what an open costs after a kill. Still to measure: the same with the cache as the killed process left it.
+  Keeping those rows in memory over redb until the next flush would meet the target in every case; it is a
+  second index to keep right, and is not begun.
+- **Box 6, the size.** With `--profile small` the store adds 1,002,808 bytes (979 KiB) to an empty program
+  and 954,264 (931 KiB) to one that already uses files, maps and locks (the lead's run on this commit). So it
+  is under 1 MiB by 45 KB, and over 1,000,000 bytes by 3 KB. redb is about 502 KB of it. Tables for unwinding
+  are about 108 KB; a host that builds the standard library itself with `panic = "abort"` can leave them out.
+- Without the sync of a new segment's header no test fails any more (asked of part B).
+
 **After step 1's boxes: a door for reading only.** The tool opens the log over files of its own that keep
 every write in memory, and reads the record format a second time. Part G asks for: `Log::look` (never writes,
 and lists what an open would do); the records one by one with their state; `RedbIndex::look` with the reason
