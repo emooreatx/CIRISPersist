@@ -118,7 +118,8 @@ Step 1 is done when every box of the issue's step 1 is ticked by a test that has
 
 ### What wave 1 found, for wave 2
 
-Parts A and C are merged (2026-12-28). Their reports say, and parts D and E must use:
+Parts A, B and C are merged into `ceg-store/step1` (2026-12-28): 72 tests together. Their reports say, and
+parts D and E must use:
 
 - **The index stops after any error but `Invalid`.** Every call but `reset` then gives `Stopped`. Open it
   again: it is at its last flush that worked, and the log is read from `covers`. After a failed sync or a
@@ -137,8 +138,39 @@ Parts A and C are merged (2026-12-28). Their reports say, and parts D and E must
   layer makes no call for it there and still says `Synced`); `Error::Full` from a real full disk on macOS
   and Windows; `Durability::BestEffort`; that redb's long repair is refused at open. E either tests each or
   makes the code claim less.
-- Part C's power cuts ran on a small simulated disk of its own. E runs the index on part A's `SimFiles` and
-  harness, with the log.
+- **A gap in the harness** (found by part B): `faults` cuts the power after a fault but never opens the
+  store first and cuts then. The sequence "a failed sync, an open (the bytes can still be read), a power
+  cut, an open" is not made by it. Part B's own `what_an_open_has_shown_stays` covers it for the log; E adds
+  the sequence to the harness, or to the store's tests.
+- **Part B** keeps each row's number in its record (`Entry.number`); the index takes it from there and does
+  not count. After damage the log's `walk` tells again where everything in the tidied segments is, so a move
+  may name a number the index already has there, or does not have: both are harmless.
+- **A commit is to one log:** a statement and an own fact cannot be put in one atomic step. Erasing needs
+  room for its record, so it fails on a completely full disk. `erase` needs the places of all voices of a row.
+- **Compare the index's `covers` with the log after every open**, also after a close in the same process:
+  closing gives no error, and if its sync failed the next open is an empty index.
+- **An old index can come back** after a power cut, whole. It does not look current: a tidying writes its
+  own records in the log, so the position moves and the old index is told what moved. D keeps that true and
+  tests it.
+- **The order at open** (part B): `Log::open(files, settings, the index's positions)`; if `index_fits` is
+  false, reset the index and begin from the default positions; `walk` into the index; then `remove_piece`
+  for each key of the space `LOOSE`. `tidy` and `tidy_facts` take the position the index has FLUSHED.
+  `change`, the piece functions and `tidy_facts` take a function that asks the index where a fact is now.
+- **A piece in steps** is built: `begin_piece`, the writer's `write` and `sync`, `finish_piece`,
+  `give_up_piece`; `put_piece` is these in one call, `read_piece` reads a range. Step 2 puts Edge's blob
+  doors on them. A piece of 4 KB as a file of its own costs 4 file syncs against 1 in the log, and at 1 MiB
+  there is little in it, so step 2 decides below which size a piece lives in the log.
+- **One thing does not fit yet:** if the head of an erasure's own record is damaged and the index is made
+  again, the index says `erased: false` for that row while the log gives no bytes. Part B is repairing it in
+  `walk`. Until then trust the log's `bytes: None` over `Held.erased`.
+- **No test runs redb over `SystemFiles`** on any system: the large index tests are in memory. E adds one.
+- **Where syncs are not kept** (`Durability::BestEffort`) redb can panic after a cut, since old blocks with
+  their old checksums look sound. D's rule there: the index is made again at open unless the store was
+  closed cleanly. A drive that lies about syncs stays outside what is modelled.
+- The harness does not tear a write inside one 512-byte sector. Part C's own disk (`tests/index_cuts.rs`)
+  does, and stays for that.
+- Parts B and C each ran on part A's `SimFiles` and harness by themselves (121,665 and 124,536 disks, every
+  count 0). E runs them together, as the store.
 
 ## Steps 2 to 5
 
