@@ -160,10 +160,18 @@ parts D and E must use:
   `give_up_piece`; `put_piece` is these in one call, `read_piece` reads a range. Step 2 puts Edge's blob
   doors on them. A piece of 4 KB as a file of its own costs 4 file syncs against 1 in the log, and at 1 MiB
   there is little in it, so step 2 decides below which size a piece lives in the log.
-- **One thing does not fit yet:** if the head of an erasure's own record is damaged and the index is made
-  again, the index says `erased: false` for that row while the log gives no bytes. Part B is repairing it in
-  `walk`. Until then trust the log's `bytes: None` over `Held.erased`.
-- **No test runs redb over `SystemFiles`** on any system: the large index tests are in memory. E adds one.
+- **A damaged erasure** (repaired by part B, `tests/log_erased.rs`): when an erasure's own record is damaged,
+  `walk` now tells the index of the erased rows in a commit of its own, also for an index that lags. Three
+  cases are left where an index made again can say `erased: false` while the log gives no bytes: the last
+  commit is an erasure and both its record and its end are damaged; a power cut between cutting off a
+  damaged last erasure and writing it again; a whole lost segment with an erasure in it (no test). In none
+  does text come back. So for D: `Log::statement` giving `bytes: None` is always the truth about a
+  statement, over `Held.erased`.
+- **No test that runs puts the log or redb on `SystemFiles`**, on any system: the large tests are in memory,
+  and only the ignored measurements open real files. E adds a run of the whole store on `SystemFiles`,
+  short enough for every system.
+- **The fork** (2026-12-28, `ceg-store/step1` at 39a86416): 71 of 71 tests pass on macOS and on Windows,
+  in about 3 min 15 s each. The 72nd, a real full disk, is Linux-only.
 - **Where syncs are not kept** (`Durability::BestEffort`) redb can panic after a cut, since old blocks with
   their old checksums look sound. D's rule there: the index is made again at open unless the store was
   closed cleanly. A drive that lies about syncs stays outside what is modelled.
@@ -171,6 +179,36 @@ parts D and E must use:
   does, and stays for that.
 - Parts B and C each ran on part A's `SimFiles` and harness by themselves (121,665 and 124,536 disks, every
   count 0). E runs them together, as the store.
+
+### Where step 1 stands, and wave 3
+
+Part D, the store (`src/store/`), is merged (2026-12-28): 101 tests of all parts together, and 7 more with
+`--features mistakes` (the six deliberate mistakes, each found by itself). `Store::open_folder` takes the
+lock; `put`, the reads, own facts, pieces whole and in steps, `erase`, proofs, both kinds of tidying, `flush`,
+`close`. The table of who waits for whom is at the top of `src/store/mod.rs`. Now, at the same time:
+
+| part | branch | owns | does |
+|---|---|---|---|
+| **B2** the log again | `ceg-store/b-log` | `src/log/`, `tests/log_*` | (1) a statement whose head is sound and whose body is damaged is told to the index, so that `erase` reaches what is left of it (the ignored test `erasing_reaches_a_damaged_statement_the_index_never_saw` in `tests/store_trouble.rs` must pass); (2) `give_up_piece` and `remove_piece` free the file before they write their record, so that a disk the piece itself filled does not stop the log; (3) a reader of the log's own, so that reads of bytes go on while a commit is written and synced; (4) tidying in steps, holding the log only for its two records |
+| **C2** the index again | `ceg-store/c-index` | `src/index/`, `tests/index_*` | `Index::flush` takes `&self` (a `contract:` commit), so that reads go on during the index's sync |
+| **E** the proof | `ceg-store/e-proof` | `tests/proof_*`, additions to `src/sim/` | step 1's targets as tests (below) |
+| **G** a tool | `ceg-store/g-tool` | `src/bin/`, `tests/tool_*` | list, show, check, export |
+| **D2** the store again | `ceg-store/d-store` | `src/store/`, `tests/store_*` | after B2 and C2 are merged: the store's locks follow, and its table of who waits for whom gets shorter |
+
+What part E proves, each by a test that was seen to fail (the boxes of the issue's step 1):
+
+- The power-cut simulator over the whole store, for every kind of record, a new segment, tidying and a new
+  index: 100,000 cuts each, nothing lost, nothing wrong, no half commit, no erased text. `CUTS=n` in
+  `tests/store_cuts.rs` is where to begin; about 330 disks a second on 4 cores.
+- The six mistakes are still found, at the number of disks a plain run uses. Two are found weakly ("no
+  checksum" on 3 of 5,264 disks, "the index first" on about 70 of 4,992): make the workload find them surely.
+- The same with a full disk, a short write, a failed sync and a flipped bit; and the sequence "a failed sync,
+  an open, a power cut, an open", which nothing makes yet.
+- The index deleted at any moment: the same answers.
+- 1,000,000 rows: opens in under 50 ms, under 16 MB of memory at an 8 MB cache.
+- Under 1 MB added to a binary built for size, measured for the whole crate; if it is over, say what to cut.
+- A short run of the whole store on `SystemFiles`, for every system the fork runs; a real process killed.
+- What the code claims and no test shows (the list above): each gets a test, or the code claims less.
 
 ## Steps 2 to 5
 
