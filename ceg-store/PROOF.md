@@ -1,0 +1,433 @@
+# What is shown of step 1 (CIRISPersist#1389), and what is not
+
+Measured on 2026-12-28 on a virtual machine: Linux 6.18, 4 cores of a Xeon at 2.1 GHz, ext4 mounted `nobarrier`,
+toolchain 1.97.0. "Disks" are those of the simulator: what a power cut can leave. How many are **different** is said
+beside it, for an operation with little to lose has few.
+
+**On which code.** Step 1 is still changing, so the full numbers are made once, on its last commit. Until then:
+
+- **short**: a round of about 5,000 disks for each kind, on 978b678e: `flush_every` 64, the log's repairs B5 to B7, D3,
+  and the new tables of the index. `cargo test` there: 231 passed, 0 failed.
+- **older**: a full round on 928da91d, which has step 1 at 6bcc2181. It says nothing about the code since.
+
+## The six boxes
+
+| box | shown? | test | result |
+|---|---|---|---|
+| 1. Power cuts, 100,000 for each kind of record, a new segment, tidying, a new index | yes, simulated | `proof_cuts` | short: clean, 23 kinds and work with three threads; older: clean, 20 kinds with 100,000 each |
+| 2. The six mistakes are found | yes | `proof_mistakes` (feature `mistakes`) | each from each of 6 workloads, on 20 or more of about 500 disks |
+| 3. A full disk, a short write, a failed sync, a flipped bit | yes | `proof_faults`, `proof_system` | short: a plain run, clean but for fault 3 below; the full run not made |
+| 4. The index deleted at any moment: the same answers | yes, for a log without damage, and but for proofs, which are in the index alone. Where a statement is damaged a kept index still lists it under its keys, and one made again cannot (from part D) | `proof_index` | short: clean |
+| 5. 1,000,000 rows open in under 50 ms and 16 MB | after a close, and after a kill on a machine that stays up (at most 63 rows not yet in the index, at the default `flush_every` of 64): yes. After a power cut or a restart: about 105 ms at the most, which the owner has accepted (told by the lead, 2026-12-28); the test fails over 150 ms | `proof_million` | below |
+| 6. Under 1 MB in a binary built for size | yes by both readings: 54 KB under 1,000,000 bytes, the stricter one, and 103 KB under 1,048,576 (1 MiB), which is what the test asks | `proof_size`, which also fails when `with.rs` does not call a function of the store | 945,464 bytes on 5b612680 (measured by the lead) |
+
+### Box 1: each kind by itself
+
+Nothing was wrong on any of these disks. After each cut the store is opened, read, compared with its ledger, given a
+new row, closed, opened, and one row of every segment is erased and its text looked for in the log's files (the last
+only in the short round).
+
+| kind | short: disks | different | second cuts | older: disks | different | second cuts |
+|---|---|---|---|---|---|---|
+| a put | 5,559 | 3,111 | 930 | 100,317 | 54,683 | 17,559 |
+| a batch | 5,120 | 2,812 | 875 | 100,817 | 52,895 | 18,737 |
+| a new segment | 5,536 | 2,728 | 860 | 100,506 | 43,582 | 17,809 |
+| a new fact | 5,243 | 963 | 1,003 | 100,111 | 18,818 | 19,623 |
+| a fact replaced | 5,246 | 1,133 | 1,026 | 100,382 | 13,671 | 19,990 |
+| a fact deleted | 5,236 | 653 | 1,034 | 100,201 | 13,249 | 19,944 |
+| Erase | 5,358 | 3,142 | 729 | 100,933 | 59,162 | 18,396 |
+| several voices erased | 5,333 | 2,517 | 980 | 100,983 | 50,012 | 18,928 |
+| PieceWhole | 5,308 | 783 | 1,008 | 100,128 | 13,294 | 19,374 |
+| PieceInSteps | 5,240 | 910 | 1,020 | 101,231 | 14,150 | 19,742 |
+| PieceGivenUp | 5,228 | 2,179 | 817 | 100,572 | 37,316 | 18,786 |
+| PieceRemoved | 5,218 | 651 | 1,005 | 100,208 | 12,428 | 19,670 |
+| Tidy | 5,282 | 1,360 | 824 | 100,879 | 29,717 | 18,151 |
+| a tidying's note | 5,232 | 760 | 1,016 | – | – | – |
+| a tidying copies | 5,192 | 1,176 | 904 | – | – | – |
+| a tidying ends | 5,291 | 1,195 | 996 | – | – | – |
+| TidyFacts | 5,455 | 2,765 | 812 | 100,820 | 54,801 | 18,154 |
+| Flush | 5,288 | 3,682 | 1,024 | 100,580 | 68,707 | 19,836 |
+| Close | 5,331 | 2,846 | 972 | 101,034 | 49,972 | 18,991 |
+| End | 5,209 | 3,546 | 948 | 100,597 | 69,284 | 19,142 |
+| NewRule | 5,856 | 2,852 | 1,104 | 100,625 | 48,365 | 14,375 |
+| NoIndex | 5,586 | 2,551 | 931 | 100,749 | 46,369 | 18,318 |
+| Proof | 5,271 | 3,797 | 996 | 100,106 | 72,686 | 19,612 |
+
+And in the short round, also with nothing wrong:
+
+- `proof_beside`: one thread puts, erases and changes facts, one tidies all the time, one reads all the time; what the
+  reader has seen of a put must be there after a cut. 10,902 disks of all of it, 11,618 of erasures that had to write
+  into both files of a segment; and a fault at every operation (three workloads).
+- `proof_best_effort`: files that say `BestEffort` and still keep what is synced: 54,703 disks, so the first look at the
+  log costs nothing. Files that keep nothing: 11,903 disks, no panic and no wrong text; rows are lost there, erased ones
+  can be back, and on 15 disks a second open found other things than the first. The four
+  of them that were looked at show the second fault below.
+
+Asked of each disk too (in a plain run of one of sixteen, in a longer one of all):
+
+- **Three hosts take turns** in the cuts, with the threads and after a kill: a delete is safe at once, as on Unix; it is not;
+  and a name is safe with its file, as `SystemFiles` takes Windows to be (`SimFiles::names_by_file`, part A). A round of
+  2,600 disks for each kind, on 1531e6d1: nothing wrong. That Windows is so is read, not shown.
+- **An open after a cut tells of no damage**, for there is none. With one exception that is known, the third fault below.
+- **Proofs**, which are in the index alone, may be lost, but never a part of those that were set together; each is that of its
+  own statement, an erased one has none, and the list by rules agrees. That a flush keeps them is shown after every
+  operation of a small store (`proof_rest::proofs_after_a_cut_are_whole_and_kept_by_a_flush`).
+- **The index says what the rule gives from the log**, entry by entry in every table (`Store::check`), and the same as an
+  index made again from the disk.
+- **An open is the same the second time**, with the index kept and with it gone: the same rows, facts, pieces and lists,
+  nothing cut off, the same damage told. On disks that keep syncs nothing was found, nor with one wrong bit (900 bits in
+  a plain run). On disks that keep nothing 35 of 11,903 were not so on 1770b2d0, and none
+  is on a970b043.
+
+**A real process killed.** `a_process_that_is_killed_in_a_large_commit` kills one that puts 4 MB at a time, until the end
+of a commit was cut off at least once. On Linux, 150 kills: 36 times half a commit was there and was cut off, and every batch was
+there whole or not at all.
+
+### Box 5: 1,000,000 rows of 4,500 bytes (log 4,357 MB, index 1,089 MB)
+
+In a process of its own on real files, five opens each: least / middle / most. **Cold**: the system's cache dropped
+before the open, as after a power cut or a restart. **Warm**: as the killed process left it. Memory is the most that was
+resident of the whole process, the binary's pages with it (`VmHWM`, set back before the open). The target is 50 ms and
+16,384 KB.
+
+| the process before | cold | warm | most memory after the open | after 20,000 reads | code |
+|---|---|---|---|---|---|
+| closed the store | 9 / 18 / 30 ms | not asked | 5,092 KB | 14,368 KB | 5a73ea60 |
+| was killed, 16 rows not in the index | 35 / 44 / 51 ms | 9 / 10 / 13 ms | 8,644 KB | 14,664 KB | e7acdcd0 |
+| was killed, 63 rows: the most at `flush_every` 64 | 61 / **89** / 95 ms | 19 / 20 / 36 ms | 13,904 KB | 14,728 KB | e7acdcd0 |
+| was killed, 255 rows: the most at 256, as it was | 242 / **289** / 378 ms | 66 / **79** / 89 ms | 14,712 KB | 14,756 KB | 5a73ea60 |
+
+A closed store opened in 2.5 / 3.6 / 4.3 ms on 928da91d. The code, the disk and how the cache is dropped have changed
+since; which of them it is was not looked into.
+
+**Where it goes** (`where_the_time_goes`, every operation on a file counted). Cold, it is reading 4 KB blocks of the
+index's file one after another: 18 to 28 for each row that is not in the index, 0.04 to 0.09 ms each. An open does not
+flush at its end. Warm, most of it is no operation on a file at all (69 to 78 ms at 255 rows, 15 of them reading and
+writing); not profiled.
+
+**What a smaller `flush_every` costs**, over 512 puts of one row, one run each:
+
+| flushed after | the index writes for each row | a put |
+|---|---|---|
+| 256 | 55 KB | 1.44 ms |
+| 128 | 59 KB | 1.54 ms |
+| 64, the default | 69 KB | 1.68 ms |
+| 32 | 86 KB | 1.95 ms |
+| 16 | 111 KB | 1.83 ms |
+| 8 | 152 KB | 2.17 ms |
+
+An index that is gone costs 109 s and 30 MB, once (928da91d). A wrong checksum or a failed sync in the index costs the
+same.
+
+### Box 6: what takes the room
+
+Three stripped programs built with `--profile small`: one that calls every function of the store, one that does
+nothing (the difference is 886,496 bytes, 865 KB), and one that uses files, maps and locks of the standard library as any
+host does (837,952 bytes, 818 KB).
+
+On 5a73ea60 it was 1,002,824 bytes, 2,824 over. What could be cut was tried in a copy there:
+
+| cut | gives back | |
+|---|---|---|
+| fewer types of tables in redb | 75,168 bytes | done since, by part C in another way (1770b2d0) |
+| crc32fast without the hardware's instructions | 800 bytes | not worth slower checksums |
+| `-C force-unwind-tables=no` | **nothing**, though 129 KB of `.eh_frame` are there | |
+
+## Each check was seen to fail
+
+The code was broken in a copy, one way at a time, on c81df24b and 903949f3 (step 1 at 02727840), except where it says
+otherwise:
+
+| what was broken | what failed |
+|---|---|
+| the last commit is not written again at open | a failed sync, an open, a cut |
+| nor synced | a killed process, an open, a cut |
+| a commit is not synced | cuts in a put, a batch, a new fact |
+| an interrupted step is not finished at open | cuts in erasing, replacing, deleting |
+| nor a tidying settled | cuts in copying a segment and in the end of a tidying |
+| the note of a tidying is not synced | cuts while a segment is copied |
+| of two files of a segment the wrong one stays | the same, and the end |
+| what is erased is not overwritten in the new file | both tests with three threads |
+| a commit not synced, a body not checked, on `BestEffort` | both tests of `proof_best_effort` |
+| a piece is not synced; is only deleted | cuts in the pieces |
+| a tidied segment is not synced; facts are wiped before they are written again | cuts in the tidyings |
+| the index neither syncs nor checks | cuts in flush, close, end, new rule, no index, proof |
+| the error of a sync is not looked at | a fault, a cut |
+| a body is not checked | both tests of a flipped bit |
+| a new index is not told of erasures | both tests of the index gone |
+| a flush leaves redb a repair to do | an open after a cut reads little |
+| `open_folder` keeps no lock; a batch is several commits | the real folder; the killed process |
+| a full disk has no error of its own | the full volume |
+| a panic in a change is passed over; an index being made says that it covers all; what an erased row was read as is lost (on 0550b2ae) | the three tests of `proof_rest` |
+| a cache of 64 MB (older code, 300,000 rows: 50 MB used; the small test does not see it); an index always made again (0.5 s) | a million rows; the small one |
+| built for speed (1.4 MB) | the size |
+
+**Two gaps of these tests were found this way.** The sync of a new segment's header could be taken out and nothing failed:
+the harness did not ask that an open tells of no damage where there is none. Now it does, and cuts in a new segment and
+in a new fact fail without that sync.
+
+And with the settling of a tidying taken out nothing failed, for a file that
+nothing reads does no harm until its text is erased. Hence the erasures after each cut.
+
+The sequence "a failed sync, an open, a cut, an open" was also tried on a small store with that mistake
+(`proof_harness`): the older sequences find nothing there and the new one does.
+
+## The faults that were found, all in the log
+
+**1. A tidied segment that lost its end was told of by nobody.** Repaired (cee6e72b);
+`a_tidied_segment_that_lost_its_end_is_told_of` passes.
+
+**2. A second open cut off what the first one had shown**, sound statements too, and nobody was told: where the last segment
+had lost its header and its commits. Repaired (B6, 0ec7d200); `a_second_open_finds_what_the_first_one_found` passes.
+
+**3. An open acted on `own-first` before it was safe**, and after a power cut the store told of damage where there was none:
+where a process was killed before the sync of it (repaired, B7), and where that sync had failed (repaired, B11).
+
+**4. A store that never opened again**, after one lost block and one put. Repaired (B7).
+
+**5. With the index kept, a row or a fact in a wrong sector could not be erased or changed.** Repaired (B7).
+
+**6. A text whose record nobody can name stayed in the file for good**, after one wrong bit at 9 of 110 places and one wrong
+sector at 29 of 65 with the index gone, and no erasure and no tidying reached it. Repaired (B10): what is reached by no
+record is written over when a walk finds it, and a log begun anew leaves nothing of the old one. Now 0 at the same places.
+
+**7. Whole files that are lost.** Of 32 cases (1, 2 or 12 files from the end and 1 to 20 in a row from the middle of a store
+of 40 segments of statements and 59 of facts, the index kept and gone) 26 were wrong: nothing told, sound things behind a gap
+not shown, numbers given twice. Repaired (B8, B13): all 32 are right. The end of the last segment cut off with the index gone
+is told of by nobody, and stays so.
+
+**8. The bytes of a large piece whose note was lost** stayed in their file and could not be removed. Repaired (B15):
+`proof_hurt::a_piece_whose_note_is_lost_can_be_removed`. The open tells of them.
+
+### What one hurt does (`proof_hurt`)
+
+A store in which one file for each log holds everything, as a small node has it. The answer is the same with the index
+and without it.
+
+| hurt | |
+|---|---|
+| one wrong bit, one wrong sector, both copies of the only header of a log | opens, and every call works |
+| the only file of a log gone, or all zeros | refuses; with `begin_lost_anew` it opens, tells what is lost, and every call works |
+
+After every row was erased nothing of a text was in **any** file of the store, that of the index among them, with the index
+kept (`proof_hurt`; `a_text_in_the_index_would_be_found` shows that the search looks there), and the harness asks the same
+of every disk after a cut. The index never has a text, nor a part of one, by its design.
+
+What a removal **does** leave in the files:
+
+- **of an erased statement** the names and keys that the rule read from it, in the log and in the index. If a key is a hash
+  of an address, whoever guesses the whole address can confirm that an erased row had it. Tested
+  (`proof_rest::names_and_keys_of_an_erased_row_stay`);
+- **of a deleted fact** its key, in the index's file and in the log of facts. Tested
+  (`store_trouble::a_deleted_value_is_gone_and_its_key_is_not`). That the log lets it go when `tidy_facts` drops the segment
+  is read;
+- **of a proof** its bytes, in the index's file, also after its row was erased. Tested (the same test).
+
+The same holds with the index gone, since B10.
+
+On 11,903 disks that keep no syncs every store opens on 78c16078, and no later call fails. Before B7 262 did not open and 58
+failed later. After cuts alone on a disk that keeps syncs every store opened, always.
+
+**That sentence is about too few disks.** `proof_best_effort` asked for 2,000 disks of each workload. The workload grew past 1,000
+operations, so since then most of its disks were only two for each operation: the one that lost all it may and the one that
+lost nothing. No mixed one was looked at, and a planted mistake it had once found was not found any more; that is how it came
+out (2026-12-29). The harness makes at least four for each now. With them 21 of 5,359 disks do not open by themselves. The
+error is `Damaged` with the file's name, and does not say what to do. All of them open when the caller says to begin the lost log anew,
+and tell of it.
+
+**With that leave every hurt store opens** (`with_leave_to_begin_anew_every_hurt_store_opens_and_says_what_it_lost`): headers, zeros
+or nothing in place of each file, of each log, of all notes, of all files, with the index and without; 285 disks, 73 of which do
+not open without it. What is not there is told of, and every call works. Beginning anew removes what is left of the lost log.
+An empty folder is a new store, and a store of a newer program is refused.
+
+**A hurt takes only what it is in** (`a_hurt_takes_nothing_but_what_it_is_in`): one bit in the head, mark, fields and body of every
+record, and its sector as zeros and as noise, after erasures, tidyings and changed facts, with the index kept and gone, two
+opens: 11,729 hurts on 41d1b3f1, and nothing else reads differently. On c1e4f9e5 a statement that nobody erased was gone after 4
+of 7,653 single bits: an old erasure was done again on a tidied segment. The table above could not see that, for it takes any
+"damaged" as an answer. The last commit of each log is left out, for it may be cut off.
+
+Two more faults of c1e4f9e5 that are repaired: an erased row was shown with its keys only from the second open on (117 of 5,359
+disks that keep no syncs); and
+
+- `Store::check` wrote, on 44 of the 600 disks with a flipped bit of `proof_faults`. Each look compares the log's files before and
+  after now.
+- Zeros over whole records: above.
+
+**Facts that are gone, and whether the store says so** (`Opening::facts_lost`, written down for every later open). After each
+hurt above every fact and piece that was there is there, or reads as damaged, or `facts_lost` is true. One limit:
+
+- the last commits of the last segment, if they are damaged and the index has not seen them, **go without a word**, for they
+  look like a commit that was never confirmed. Tested: 38 of about 1,900 hurts to the facts with the index gone, all of them
+  there; the open says how many bytes it cut off. With the index kept: none.
+
+A cut in the very open that finds the loss does not hide it: it is written down before the log mends what tells of it (B17).
+Tested by part D, and in `proof_hurt::a_cut_in_the_open_that_finds_facts_lost_does_not_hide_it` with a cut after every
+operation of that open, after 89 hurts that lose facts.
+
+**Zeros that the log did not write are damage** since 41d1b3f1. Before, a tidying took a run of whole records of zeros for what
+is needed no more, also without leave to give anything up, and nothing said afterwards that they ever were, for facts and for
+statements (found on c1e4f9e5, four tests in `proof_hurt`).
+
+Zeros over whole records in a segment that is not the last (from the header, to the end, or one record; 255 disks, both logs):
+
+| what happens then | is it told? |
+|---|---|
+| opened with the index kept | the open says nothing, for it does not read there; each thing reads "damaged", none is missing |
+| the index made again | always, at that open and at each later one that makes it again |
+| rows erased with the index kept, then the index made again | always |
+| an erasure searching a tidied segment for a place that moved | always; every erasure works and no text is left |
+| tidied without leave, then the index made again | always (never on c1e4f9e5): the tidying stops |
+| the index made again, tidied with leave, made again once more | always |
+
+A segment of facts that is gone, or without its header, can be given up by a tidying: tested with a cut at every fifth
+operation of the tidying and of writing the lost facts anew, each disk opened twice, with the index and without.
+
+It is false while a kept index still names the keys of a lost segment, for those facts read as damaged, one by one; and true
+once that index is made again, when the facts are begun anew, and when the note of how far they go is lost, also if nothing
+is missing. Never for a power cut's torn end: asked at every disk that keeps syncs.
+
+**Files of large pieces that no fact names** are told of at every open while `facts_lost` is true, each until it is removed,
+and no other file is (`Opening::unrecorded`). Asked after every hurt above, at the first open and the second, with the index
+kept and gone, and at every disk that was cut.
+
+**A store of a newer program** is refused, and no byte of any file has changed (`a_store_of_a_newer_program_is_refused_...` in
+`proof_hurt`), also when a lost log may be begun anew.
+
+**How much of the index is in memory** (`Settings::index_cache`) changes no answer: with 0 and with 64 KB the same as by
+default after each step of a workload, and 25,000 disks clean (`proof_cuts::a_small_cache_changes_no_answer`).
+
+**Thousands of facts in one call** (4,000, half of them replaced) are there after a cut all or none, and no replaced value is
+in a file (`proof_rest::a_change_of_thousands_of_facts_is_whole_after_a_cut`).
+
+**After every look at a disk** the store must take a put, a new fact, a fact replaced, a piece, a proof for each statement, an erasure in every
+segment, and open again with all of them there. That is the column "takes no new row".
+
+**A process killed at any moment, an open, then a cut.** 114,720 disks from the kills at every operation of ten workloads,
+nothing wrong. If the store that is opened after the kill confirms a row, a fact and a piece, they are there:
+42,012 disks, on all three hosts. For this a file layer must make safe the entry of a file that a killed process has made, as the contract of
+`Files::open` says since. Without it 49 of 34,458 disks lost what was confirmed.
+
+## What is not shown
+
+- **On a volume that does not keep syncs, with damage to a head of the index, a program can end.** The index's file rests on
+  syncs (`src/index/blocks.rs`). Counted for the index alone, without the store's rule to use one there only after a close
+  (`tests/index_no_syncs.rs`): 823,899 disks with a damaged head and as many without, where one sync of 2, 3, 5 or 9 was
+  done. One panic of redb in closing, with a damaged head; no wrong index and no end of the process there. A
+  shorter count before had one wrong index in 16,806 disks, with a damaged head too. So a panic can come there; a second
+  one during the first, or a program built with `panic = "abort"`, ends the process. One panic in the open or in
+  closing is caught (`tests/index_heads.rs`).
+
+- **A real power cut.** All cuts are simulated. The simulator does not model a drive that lies about a sync or a
+  sector torn in itself (`tests/index_cuts.rs` does the second for the index alone).
+- **Windows: that a new file is there after a power cut.** The file layer syncs the file, not its folder, and
+  still says `Synced`. `a_disk_that_loses_new_files_loses_rows` shows what it would cost: confirmed rows. The code
+  should claim less there, or somebody has to cut the power of a real machine.
+- **`Error::Full` from a real disk on macOS and Windows.** Shown on Linux (tmpfs of 12 MB, ext4 of 16 MB) by
+  `a_volume_that_is_really_full`, which runs anywhere with a small volume in `FULL_DIR`.
+- **`Durability::BestEffort` on a real volume** that cannot sync a folder. `store_trouble::no_sync` tries it on the
+  simulator only, and so does `proof_best_effort`.
+- **That redb's long repair is refused at open.** Shown: after any cut an open needs none and reads at most
+  1% of the file. The refusal itself ran only in the broken copy.
+- **The workload is small**: segments of 6 KB, 46 steps, at most 16 rows named. Cuts in a large store are not tried.
+- **Time and memory on macOS, Windows or a phone**; memory of one read that lists a whole large room, which is given
+  as one `Vec`.
+- **A damaged index found out late.** It is one error to the caller (also of a `put` whose row may be in the log),
+  and the next open is right. The tests ask for that and no more.
+- **What the store does not tell of**, by part B's own list: whole commits or files gone at the end of the log when the
+  index is gone too or lags behind; both logs and the index gone, which looks like a new store; loss before the place that
+  an index covers, until it is read; a piece whose file is gone, until it is read; one of a header's two copies damaged.
+- **What is promised where readers and a change meet**, in part D's words: once a change has its turn each reader goes first
+  once at most; before that nothing is bounded by design, neither in reads nor in time. The thread tests ask that no change
+  waits 5 s and that 80 changes together do not take 20 s; the second fails with the gate taken out, the first alone does
+  not. On the Intel Mac 71 reads once passed one waiting change.
+- **`Files::names`**, which lists a folder, is there and nothing in the store calls it yet (from part A).
+- **Half of the index's file is free pages** (573 of 1,142 MB in use at 1,000,000 entries, from part C). redb's
+  `compact()` was not tried.
+
+- **A lock that outlives its owner for a moment.** After a close this is repaired (A5): before, 2 of 40 runs of `proof_system`
+  met a lock held for 9 and 13 ms, by a child that was just being started. Left, and read only: a process that is
+  **killed** while it starts a child leaves the lock held until the child's own program begins. The next try works. The
+  processes that the tests kill start no children, so they do not meet it.
+
+- **One break of the log's code is seen only by a long run**: "garbage in a commit does not make it not whole", by
+  `log_twice` with `CUTS=40000` and not at its normal size (part B, one of 25 breaks).
+- **What the check of the index by a rule sees** (part G's count, not this page's). Of 1,500 blocks of an index altered under
+  a right checksum 576 are seen; 748 are blocks that nobody reads, 176 change no entry, and none changed something that is
+  not compared. Of 6,000 single wrong bits 460 changed what the index has, and all 460 were found. No false alarm on 1,376
+  indexes after power cuts. It does not tell of "one too many" for an erased or a damaged statement.
+- **redb can end the process** when it panics on a damaged index while another panic is under way (from part G); no test
+  can catch that. It did not happen in the runs of this page.
+
+### Of the store's own list
+
+What part D knows to be open in `src/store/`, in its order. Taken off, for a test covers it: a rule that panics, the
+flush in the middle of an index being made, a new rule over erased rows (all `proof_rest`); a real process killed
+(`proof_system`); a failed sync, an open, a power cut, an open (`proof_faults`); an old file that comes back (repaired).
+
+- **Unfinished.** `tidy_facts` holds the log for its whole step. A read waits for a sync in two cases: for the very thing
+  being changed or moved, and when the index's file grows; for rows of a 64 MB segment whose tidying is being finished
+  that was 31 to 46 ms. A really damaged record is read twice each time, and the second read waits for the change under
+  way. `under` and `namers` have a limit but no way to go on from there; `voices`, `room` and `waiting` give everything
+  in one `Vec`.
+- **No test.** `tidy_facts(true)`, which gives up damaged facts. What `usage` and `usage_facts` count, against numbers
+  worked out by hand; `free_space`.
+- **Weak tests.** Where syncs are not kept a disk may refuse to open, and nobody looked into each. A flipped bit may
+  make a read fail and stop the store; it is asked only that nothing wrong is served. The tests with threads that race
+  depend on timing, `proof_beside` too: a pass is no proof. `at_every_moment_of_a_change` does not, but it looks at
+  operations on files only.
+- **Only read.** That no file of a piece is open at its removal within one open store. Why about 0.9 ms of a put was
+  unexplained in one run with 4 readers that never pause.
+
+## Three questions that were open
+
+- **What a flipped bit takes lay in what it hit** (`proof_faults`, same name), at any moment of the work, on the disk or in one read:
+  1,000 disks in a plain run, 257 things gone, each in the record that was hit or in a last commit that was cut off. With FULL it
+  fails by the fault below.
+- **Where syncs are not kept** any commit may be lost, so no loss proves a fault. But what is wholly on the disk has to be shown, and
+  no whole commit may be cut off: asked with a reader of the log of the test's own (`raw_records`), 113,240 statements on
+  5,359 disks, all shown.
+- **An old value of a fact does not come back** when the record that deleted or replaced it is lost with the index: 8,064 disks with
+  a cut at any moment before, 54,746 such records destroyed, none came back; and 496 hurts to records of deletions alone.
+
+## Repaired: a wrong bit in a head of the index's file
+
+Found on 41d1b3f1, repaired in 06a45424: both places get the head of redb's next commit before a flush is done, so the other head is
+the same state (`src/index/blocks.rs`, `tests/index_heads.rs`). What it was: the file has two heads. If the newer one is damaged the open takes the older, and the blocks that this one names may have
+been written over since, with sums that are right. `proof_faults::a_wrong_bit_in_a_head_of_the_index_does_not_give_an_older_one`, 20 workloads, at each operation, all that was written on the disk: of about 46,700 opens with one wrong bit in a
+head 31 panicked in redb, one ended the process (a panic in a destructor), and 89 gave an index that is not the log's, or
+whole statements that read as damaged, most of them told of nowhere. It needs writes to the index since its last sync, as a
+killed process leaves them. The log is whole each time: without the index everything is there.
+
+## On macOS and Windows
+
+From the fork's session, not from here. 5a73ea60 passed on both, 167 of 167 tests each, with the six mistakes and clippy
+(run 52270340056). A sync of a file took 0.5 to 1 ms on the macOS runner and 3 to 6 ms on the Windows one. With four
+readers that never stop the longest change was a tidying, 0.73 s on macOS and 0.19 s on Windows (the test allows 5 s).
+
+a037c241, with most of the tests of this page, passed on an Intel Mac and on Windows: 203 of 203 each, and 13 of 13 of the
+mistakes, in 50 and 23 minutes. The arm64 Mac had no runner.
+
+**A real kill in the middle of a commit was seen once there, on the Intel Mac** (the run of 20ce4ee7), and by luck. On
+f127b14d, which passed on all three, no kill cut a commit off: 273 on the arm64 Mac with 1,098 batches whole, 69 and 219 on
+the Intel one, 37 and 110 on Windows. On Windows and arm64 it was never seen, and only the simulator shows that case. The
+test says "NOT SEEN" when it saw none.
+
+## To run it again
+
+```text
+CUTS=100000 cargo test --release --test proof_cuts -- --nocapture             # about 8 hours on 4 cores
+CUTS=100000 FAULTS=10 cargo test --release --test proof_beside -- --nocapture
+CUTS=100000 cargo test --release --test proof_best_effort -- --nocapture
+FULL=1 cargo test --release --test proof_faults -- --nocapture
+CUTS=100000 cargo test --release --test proof_index -- --nocapture
+KILLS=500 cargo test --release --test proof_system -- --nocapture a_process
+FULL_DIR=<a volume of 8 to 24 MB> cargo test --test proof_system -- --ignored --nocapture
+DIR=<a new folder, 7 GB free> cargo test --release --test proof_million -- --ignored --nocapture --test-threads 1
+cargo test --test proof_size -- --ignored --nocapture
+STEPS=100000 CUTS=1 cargo test --release --test index_model --test index_cuts -- --nocapture
+cargo test --features mistakes --test proof_mistakes -- --nocapture
+python3 tests/proof_breakages.py <a new folder>       # breaks the store in 49 ways in a worktree, and asks whether a test fails
+```
+
+A plain `cargo test` runs all of these small, in about five minutes together (all tests of the crate: 12);
+`proof_mistakes` needs its feature, and what is ignored needs the lines above.
