@@ -1,0 +1,1078 @@
+//! Post-ingest filter pipeline (v0.6.0+, CIRISPersist#19).
+//!
+//! # Mission alignment (FSD `POST_INGEST_FILTER_PIPELINE.md`)
+//!
+//! Persist owns the **wire-to-storage boundary**:
+//! `Engine.receive_and_persist` parses, verifies, and decomposes a
+//! hybrid-signed `BatchEnvelope` into rows. The pipeline is the
+//! between-verify-and-store hook for the four post-verify
+//! transformations:
+//!
+//! - **classify** — typed content-class matches per component
+//!   (PII / secrets / structural / patterns).
+//! - **scrub** — redact matched spans in the BatchEnvelope payload.
+//! - **encrypt-and-store** — replace `{SECRET:uuid:desc}` placeholders
+//!   for sensitive matches, archive the cleartext encrypted via
+//!   `crate::secrets::SecretsService`. *(v0.6.1, gated on `secrets`
+//!   feature.)*
+//! - **extract** — populate the typed `Features` projection consumers
+//!   read for scoring + corpus drift.
+//!
+//! These are one substrate concern at four layers of granularity
+//! (classify → scrub → extract → encrypt-and-store), sharing inputs
+//! (the verified BatchEnvelope), output shape (per-component
+//! classifications + per-trace features), and trust boundary (the
+//! persist-side hybrid-signed sidecar).
+//!
+//! # Scope per release
+//!
+//! - **v0.6.0** — Classify (taxonomy + light matchers) + scrub lift
+//!   from CIRISLens (cirislens-core) + extract typed `Features` +
+//!   `Stage` trait + `Pipeline` orchestration. PyO3 surface for
+//!   `get_features` / `get_classifications`. V007 migration adds
+//!   `extracted_features` / `classifications` / `pipeline_metadata`
+//!   JSONB columns to `cirislens.trace_events`. NER/ORT lift gated
+//!   behind heavy ML deps for production lens deployments.
+//! - **v0.6.1** — `crate::secrets::SecretsService` (18-method trait)
+//!   plus V010 migration (`cirislens_secrets` schema, 4 tables) plus
+//!   HTTP API plus crypto facade (`secrets/crypto.rs`).
+//! - **v0.6.x+** — adaptive matcher catalog + per-deployment policy
+//!   bundles + federation-stable matcher distribution.
+//!
+//! # Feature gating (`Cargo.toml [features]`)
+//!
+//! See FSD §2.4. Sovereign / Pi-class deployments build with
+//! `default-sovereign-light` (regex-only scrubber, no ML deps).
+//! Production federated deployments build with `default-pipeline-ml`
+//! (full multilingual NER pipeline).
+
+#[cfg(feature = "classify")]
+pub mod classify;
+
+#[cfg(feature = "scrub")]
+pub mod scrub;
+
+pub mod inline_text;
+pub mod types;
+pub mod wire_envelope;
+
+pub use inline_text::InlineTextEnvelope;
+pub use types::PipelineMetadata;
+pub use wire_envelope::{MatchAddress, WireEnvelope};
+
+#[cfg(feature = "classify")]
+pub use classify::{
+    Action, ContentClass, ContentClassMatch, DetectionMethod, LearningState, Sensitivity,
+};
+
+#[cfg(feature = "scrub")]
+pub use scrub::{scrub_trace, scrub_traces_batch, ScrubError, ScrubStats, ScrubbedTrace};
+
+// ─── Pipeline orchestration scaffolding (v0.6.0-α2 lands real stages) ──
+
+use std::future::Future;
+
+// BatchEnvelope is used by the ExtractStage impl (extract feature),
+// the inbound/minimal pipeline factories, and the test fixtures —
+// but every test that uses it is itself feature-gated, so the import
+// needs to fire only on the features (not on `cfg(test)`) to avoid
+// the unused-imports warning under the CI's `-D warnings` for builds
+// without any pipeline feature.
+#[cfg(any(feature = "classify", feature = "scrub"))]
+#[allow(unused_imports)] // re-exported under test+feature; the `use` line
+// also pulls the type into scope for doc-references.
+use crate::schema::BatchEnvelope;
+
+// v1.1.0 (CIRISPersist#33): `WireEnvelope` is the trait the generic
+// pipeline operates over. `BatchEnvelope` impls it (one body per
+// component); `InlineTextEnvelope` impls it (single body) for SPEAK
+// / LLM-prompt / WBD / DSAR flows. `ExtractStage` stays
+// BatchEnvelope-specific (Features projection is structurally
+// trace-coupled per FSD §5.1).
+
+/// Pipeline-layer errors — typed surface for stage failures.
+///
+/// Mission constraint (FSD §3.3 step 3, MISSION.md §4 "Mission
+/// rejection"): a stage that fails MUST fail ingest. Partial pipeline
+/// runs leak the assumption that the rest of the stages ran cleanly.
+/// Every variant maps to a stable `kind()` token for HTTP / PyO3
+/// sanitization (THREAT_MODEL.md AV-15).
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// A stage rejected the envelope (invariant violation — schema-altered
+    /// scrub output, scrubber returned wrong event count, etc.).
+    #[error("stage rejected envelope: {stage}: {reason}")]
+    StageRejected {
+        /// Stage name as returned by [`Stage::name`].
+        stage: &'static str,
+        /// Human-readable rejection reason (free-form, NOT a token).
+        reason: String,
+    },
+
+    /// A stage's external dependency raised (Python callback, model
+    /// inference, regex compile failure during dynamic catalog load).
+    #[error("stage external: {stage}: {reason}")]
+    StageExternal {
+        /// Stage name.
+        stage: &'static str,
+        /// Verbatim upstream error message.
+        reason: String,
+    },
+
+    /// Internal serialization / type-conversion issue. Indicates a bug
+    /// in persist's own pipeline glue — operators should file an issue.
+    #[error("pipeline internal: {0}")]
+    Internal(String),
+
+    /// Stage dependency was declared but its output is missing in
+    /// [`PipelineState`] (mis-built pipeline, or a `Stage::run` skipped
+    /// without populating its output).
+    #[error("missing dependency: {required_by} requires {missing}")]
+    MissingDependency {
+        /// Stage that declared the dependency.
+        required_by: &'static str,
+        /// Name of the upstream stage whose output is missing.
+        missing: &'static str,
+    },
+}
+
+impl Error {
+    /// Stable string-token for telemetry / structured logging.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Error::StageRejected { .. } => "pipeline_rejected",
+            Error::StageExternal { .. } => "pipeline_external",
+            Error::Internal(_) => "pipeline_internal",
+            Error::MissingDependency { .. } => "pipeline_missing_dep",
+        }
+    }
+}
+
+/// Accumulator passed between stages — typed outputs of prior stages
+/// + per-run counters for observability.
+///
+/// v0.6.0-α scaffolding: classifications + fields_modified + stages_executed
+/// are populated by the classify / scrub stages. `encrypted_secrets` is
+/// reserved for v0.6.1's encrypt-and-store stage.
+#[derive(Debug, Default)]
+pub struct PipelineState {
+    /// Classify output. Outer vec is per-component in BatchEnvelope
+    /// order; inner vec is per-span-match within that component.
+    /// Empty until the classify stage runs.
+    #[cfg(feature = "classify")]
+    pub classifications: Vec<Vec<classify::ContentClassMatch>>,
+
+    /// Encrypted secret records produced by the `encrypt_and_store`
+    /// stage. Reserved for the FSD §5.2 stage cut; empty in v0.7.5
+    /// (no concrete EncryptAndStoreStage yet).
+    #[cfg(feature = "secrets")]
+    pub encrypted_secrets: Vec<crate::secrets::types::EncryptedSecretRecord>,
+
+    /// Total field-modifications applied by scrub stages this run.
+    /// Aggregated across every Scrubber call site for batch-level
+    /// metrics. Lens dashboards read this.
+    pub fields_modified: usize,
+
+    /// Whether at least one scrub stage mutated payload (FSD §4.3
+    /// invariant 4). Set to true by any ScrubStage that reports
+    /// `fields_modified > 0`.
+    pub pii_scrubbed: bool,
+
+    /// Ordered list of stage names that ran. Populated as each stage
+    /// completes; consumers can detect "stage X was skipped" via
+    /// absence here. v0.7.5: switched to `String` (was `&'static str`)
+    /// so wire-format [`types::PipelineMetadata::stages_executed`]
+    /// can carry the same values without converting.
+    pub stages_executed: Vec<String>,
+}
+
+/// A pipeline stage — atomic post-verify transformation on a
+/// [`WireEnvelope`].
+///
+/// v1.1.0 (CIRISPersist#33): generic over `E: WireEnvelope` so the
+/// pipeline composes uniformly over `BatchEnvelope` (ingest path)
+/// AND [`InlineTextEnvelope`] (SPEAK / LLM-prompt / WBD / DSAR
+/// outbound paths).
+///
+/// Lifecycle: the orchestrator calls [`Stage::run`] in dependency
+/// order (defined by [`Stage::dependencies`]). The stage may:
+///
+/// - Mutate `env` in place via [`WireEnvelope::mutate_body`] (e.g.
+///   scrub redacting spans).
+/// - Append to `state` (e.g. classify adding to `classifications`).
+///
+/// Mission alignment (FSD §3.3 step 3): a stage that errors MUST
+/// short-circuit the pipeline — the orchestrator propagates the
+/// `Error` and rejects the batch. There is no partial-success path.
+pub trait Stage<E: WireEnvelope>: Send + Sync {
+    /// Stable identifier — used for logs, dependency declarations,
+    /// observability. Must be unique within a pipeline. Lowercase
+    /// snake_case convention.
+    fn name(&self) -> &'static str;
+
+    /// Stage names this stage's output depends on. Default: none.
+    /// The orchestrator validates against this list before running
+    /// the stage — a missing dependency aborts the pipeline build
+    /// (NOT a runtime error).
+    fn dependencies(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Apply the stage's transformation. `env` is the in-flight
+    /// envelope (post-verify, pre-store / pre-emit); `state`
+    /// accumulates side-channel outputs from this + prior stages.
+    fn run<'a>(
+        &'a self,
+        env: &'a mut E,
+        state: &'a mut PipelineState,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'a;
+}
+
+// ─── v0.7.5 (CIRISPersist#33): orchestrator surface ─────────────────
+
+/// Object-safe shim around [`Stage`] for dyn-dispatch in the
+/// [`Pipeline`] builder. The `Stage` trait uses an `impl Future`
+/// return type for ergonomic direct calls; that form isn't
+/// object-safe, so we project to a boxed future here. Auto-impl'd
+/// for every concrete `T: Stage<E>`.
+pub trait ErasedStage<E: WireEnvelope>: Send + Sync {
+    /// See [`Stage::name`].
+    fn name(&self) -> &'static str;
+    /// See [`Stage::dependencies`].
+    fn dependencies(&self) -> &'static [&'static str];
+    /// Run the stage. Returns a boxed future so the orchestrator can
+    /// hold a `Vec<Box<dyn ErasedStage<E>>>`.
+    fn run_erased<'a>(
+        &'a self,
+        env: &'a mut E,
+        state: &'a mut PipelineState,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>>;
+}
+
+impl<E: WireEnvelope, T: Stage<E>> ErasedStage<E> for T {
+    fn name(&self) -> &'static str {
+        Stage::<E>::name(self)
+    }
+    fn dependencies(&self) -> &'static [&'static str] {
+        Stage::<E>::dependencies(self)
+    }
+    fn run_erased<'a>(
+        &'a self,
+        env: &'a mut E,
+        state: &'a mut PipelineState,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), Error>> + Send + 'a>> {
+        Box::pin(self.run(env, state))
+    }
+}
+
+/// Orchestrator that composes registered [`Stage`] impls in
+/// declaration order and runs them sequentially per FSD §5.2 +
+/// §2.3. Build via [`PipelineBuilder`]; consume via
+/// [`Pipeline::run`].
+///
+/// v1.1.0 (CIRISPersist#33): generic over `E: WireEnvelope` so the
+/// same composition machinery wires both the inbound ingest path
+/// (`Pipeline<BatchEnvelope>`) and the outbound SPEAK / LLM-prompt
+/// path (`Pipeline<InlineTextEnvelope>`).
+///
+/// # Stage ordering
+///
+/// Stages run in the order they were added to the builder. The
+/// orchestrator validates [`Stage::dependencies`] at build time —
+/// every named dependency must have been added EARLIER in the
+/// declaration order, else [`PipelineBuilder::build`] returns
+/// [`Error::MissingDependency`].
+///
+/// # Failure semantics (FSD §3.3 step 3)
+///
+/// A stage that returns `Err` short-circuits the pipeline; the
+/// orchestrator propagates the error to the caller and the rest
+/// of the stages don't run. There is no partial-success path.
+///
+/// # Replay semantics (FSD §4.3 invariant 7)
+///
+/// `Pipeline::run` is idempotent on `state.fields_modified` ONLY
+/// when every registered stage is itself idempotent — the
+/// orchestrator does not deduplicate stage effects. Replay-safety
+/// is a per-stage concern.
+pub struct Pipeline<E: WireEnvelope> {
+    stages: Vec<Box<dyn ErasedStage<E>>>,
+}
+
+impl<E: WireEnvelope> std::fmt::Debug for Pipeline<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pipeline")
+            .field("stages", &self.stage_names())
+            .finish()
+    }
+}
+
+impl<E: WireEnvelope> Pipeline<E> {
+    /// Returns the registered stage names in declaration order.
+    /// Useful for tests + observability dashboards.
+    pub fn stage_names(&self) -> Vec<&'static str> {
+        self.stages.iter().map(|s| s.name()).collect()
+    }
+
+    /// Run every registered stage in declaration order against
+    /// `env`, accumulating side-channel outputs into `state`. On
+    /// the first stage error, the orchestrator returns immediately;
+    /// `env` and `state` may have partial mutations applied by
+    /// prior stages.
+    pub async fn run(&self, env: &mut E, state: &mut PipelineState) -> Result<(), Error> {
+        for stage in &self.stages {
+            stage.run_erased(env, state).await?;
+        }
+        Ok(())
+    }
+}
+
+/// Builder for [`Pipeline`]. Validates [`Stage::dependencies`] on
+/// [`PipelineBuilder::build`] — a stage whose declared dependency
+/// wasn't added earlier in declaration order causes build to fail
+/// with [`Error::MissingDependency`] (no runtime surprise).
+pub struct PipelineBuilder<E: WireEnvelope> {
+    stages: Vec<Box<dyn ErasedStage<E>>>,
+}
+
+impl<E: WireEnvelope> PipelineBuilder<E> {
+    /// Start an empty builder.
+    pub fn new() -> Self {
+        Self { stages: Vec::new() }
+    }
+
+    /// Append `stage` to the pipeline. Stages run in the order they
+    /// were added.
+    pub fn add_stage<S: Stage<E> + 'static>(mut self, stage: S) -> Self {
+        self.stages.push(Box::new(stage));
+        self
+    }
+
+    /// Validate stage dependencies + freeze into a [`Pipeline`].
+    /// Returns [`Error::MissingDependency`] when any stage's declared
+    /// dependency wasn't added earlier in declaration order.
+    pub fn build(self) -> Result<Pipeline<E>, Error> {
+        let mut seen: Vec<&'static str> = Vec::new();
+        for stage in &self.stages {
+            for dep in stage.dependencies() {
+                if !seen.contains(dep) {
+                    return Err(Error::MissingDependency {
+                        required_by: stage.name(),
+                        missing: dep,
+                    });
+                }
+            }
+            seen.push(stage.name());
+        }
+        Ok(Pipeline {
+            stages: self.stages,
+        })
+    }
+}
+
+impl<E: WireEnvelope> Default for PipelineBuilder<E> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ─── v1.0.0 (CIRISPersist#33): ClassifyStage ──────────────────────────
+
+/// Concrete [`Stage`] for content-class classification.
+///
+/// # Status (v1.0.0)
+///
+/// The `crate::pipeline::classify` module ships the full **taxonomy**
+/// (D1–D5 types per FSD §6.1) but no concrete matcher functions —
+/// regex / length / count / frequency / NER matcher impls are scoped
+/// to v0.6.x post-#33. This stage therefore **records that classify
+/// ran** but populates one empty `Vec<ContentClassMatch>` per
+/// component (the FSD §4.3 invariant 5 shape: outer-vec length =
+/// component count). Downstream stages still see well-formed state.
+///
+/// When matcher impls land, the inner loop here is the single edit
+/// site — swap the empty-vec push for a per-body dispatch into
+/// the matcher catalog.
+///
+/// # v1.1.0 (CIRISPersist#33) genericity
+///
+/// Generic over `E: WireEnvelope` so the same stage instance composes
+/// into `Pipeline<BatchEnvelope>` (inbound) and
+/// `Pipeline<InlineTextEnvelope>` (outbound SPEAK / LLM-prompt /
+/// WBD / DSAR). The classify run iterates
+/// [`WireEnvelope::text_bodies`] and pushes one inner classification
+/// vec per body. For `BatchEnvelope` the outer-vec length still
+/// equals the component count (FSD §4.3 invariant 5); for
+/// `InlineTextEnvelope` it equals 1 (FSD §4.3 invariant 5 extended:
+/// outer-vec length equals [`WireEnvelope::body_count`]).
+#[cfg(feature = "classify")]
+pub struct ClassifyStage;
+
+#[cfg(feature = "classify")]
+impl ClassifyStage {
+    /// Construct a stage with the default (v1.0.0: empty) matcher
+    /// catalog.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(feature = "classify")]
+impl Default for ClassifyStage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "classify")]
+impl<E: WireEnvelope> Stage<E> for ClassifyStage {
+    fn name(&self) -> &'static str {
+        "classify"
+    }
+
+    // See `ExtractStage::run` for the `impl Future + Send + 'a`
+    // pattern + the `manual_async_fn` lint suppression rationale.
+    #[allow(clippy::manual_async_fn)]
+    fn run<'a>(
+        &'a self,
+        env: &'a mut E,
+        state: &'a mut PipelineState,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'a {
+        async move {
+            // FSD §4.3 invariant 5 (v1.1.0 extension): outer-vec
+            // length MUST equal env.body_count(). Push one empty vec
+            // per body so downstream invariant-checkers see the
+            // correct outer-vec length even when no matchers fired
+            // (matcher catalog is empty in v1.0.0).
+            for (_addr, _body) in env.text_bodies() {
+                // TODO(post-#33): dispatch into the matcher catalog —
+                // `classify::run_matchers(&body, addr)` — and push
+                // the returned `Vec<ContentClassMatch>`. The matcher
+                // catalog stamps `ContentClassMatch.address` from
+                // `addr` directly (no per-stage address construction).
+                state.classifications.push(Vec::new());
+            }
+            state.stages_executed.push("classify".to_string());
+            Ok(())
+        }
+    }
+}
+
+// ─── v1.0.0 (CIRISPersist#33): ScrubStage ────────────────────────────
+
+/// Concrete [`Stage`] wrapping the v0.6.0 `scrub_trace` walker.
+///
+/// Runs the configured scrub pass (regex catalog + walker + optional
+/// NER per `scrub-ner` feature) over every `CompleteTrace` inside
+/// the in-flight [`BatchEnvelope`]. Mutates the envelope in place;
+/// totals scrub stats into `state.fields_modified` and flips
+/// `state.pii_scrubbed = true` if any field was modified.
+///
+/// # Trace-level handling
+///
+/// The underlying [`scrub_trace`](scrub::scrub_trace) routes by
+/// [`crate::schema::TraceLevel`]:
+/// - `Generic`     → pass-through (no scrub).
+/// - `Detailed`    → regex + walker pass.
+/// - `FullTraces`  → regex + walker + NER (fails loud without NER).
+///
+/// # Failure semantics
+///
+/// Any [`ScrubError`](scrub::ScrubError) surfaces as
+/// [`Error::StageExternal`] — the orchestrator short-circuits the
+/// pipeline (FSD §3.3 step 3 — partial scrubs MUST fail ingest).
+#[cfg(feature = "scrub")]
+pub struct ScrubStage;
+
+#[cfg(feature = "scrub")]
+impl ScrubStage {
+    /// Construct a stage with default scrubber settings.
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(feature = "scrub")]
+impl Default for ScrubStage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "scrub")]
+impl<E: WireEnvelope> Stage<E> for ScrubStage {
+    fn name(&self) -> &'static str {
+        "scrub"
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &["classify"]
+    }
+
+    // v1.1.0 (CIRISPersist#33): generic over `E: WireEnvelope`.
+    // Iterates `env.text_bodies()` and scrubs each body
+    // independently, writing the scrubbed text back through
+    // [`WireEnvelope::mutate_body`]. The scrub level comes from
+    // [`WireEnvelope::scrub_level`] — `BatchEnvelope` returns its
+    // `trace_level`, `InlineTextEnvelope` returns `Detailed`.
+    //
+    // Per-body scrub semantics: each body is parsed as JSON (the
+    // BatchComponent body is a serialized JSON Object; the
+    // InlineText body is plain text → wrapped as `Value::String`).
+    // `scrub_trace` walks the JSON and applies regex (always) plus
+    // NER (FullTraces only). For BatchEnvelope this preserves the
+    // pre-v1.1.0 walker semantics: every nested string under the
+    // component's `data` dict is regex-scrubbed.
+    #[allow(clippy::manual_async_fn)]
+    fn run<'a>(
+        &'a self,
+        env: &'a mut E,
+        state: &'a mut PipelineState,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'a {
+        async move {
+            let level = env.scrub_level();
+            // Collect (addr, body) snapshots first so we can mutate
+            // through `mutate_body` without holding an iterator borrow.
+            let snapshots: Vec<(MatchAddress, String)> = env.text_bodies().collect();
+            for (addr, body) in snapshots {
+                // Parse body as JSON when possible (BatchComponent
+                // bodies are serialized JSON Objects); otherwise wrap
+                // as `Value::String` (InlineText bodies are plain
+                // text).
+                let (input_value, was_object) =
+                    match serde_json::from_str::<serde_json::Value>(&body) {
+                        Ok(v @ serde_json::Value::Object(_)) => (v, true),
+                        Ok(v @ serde_json::Value::Array(_)) => (v, true),
+                        _ => (serde_json::Value::String(body.clone()), false),
+                    };
+                let scrubbed =
+                    scrub::scrub_trace(input_value, level).map_err(|e| Error::StageExternal {
+                        stage: "scrub",
+                        reason: e.to_string(),
+                    })?;
+                state.fields_modified += scrubbed.stats.fields_modified;
+                let new_body = if was_object {
+                    serde_json::to_string(&scrubbed.value).map_err(|e| {
+                        Error::Internal(format!(
+                            "ScrubStage: scrubbed body re-serialize failed: {e}"
+                        ))
+                    })?
+                } else {
+                    // unwrap to the inner string; preserves the
+                    // plain-text contract on the InlineText path.
+                    match scrubbed.value {
+                        serde_json::Value::String(s) => s,
+                        other => other.to_string(),
+                    }
+                };
+                env.mutate_body(&addr, &mut |s: &mut String| {
+                    *s = new_body.clone();
+                });
+            }
+            if state.fields_modified > 0 {
+                state.pii_scrubbed = true;
+            }
+            state.stages_executed.push("scrub".to_string());
+            Ok(())
+        }
+    }
+}
+
+// ─── v1.0.0 (CIRISPersist#33): EncryptAndStoreStage ─────────────────
+
+/// Concrete [`Stage`] that walks `state.classifications` for matches
+/// tagged `Action::EncryptAndStore`, calls
+/// [`SecretsService::store_secret`](crate::secrets::SecretsService::store_secret)
+/// on each, replaces the matched span in the envelope with the
+/// canonical `{SECRET:uuid:description}` placeholder, and records
+/// the resulting [`EncryptedSecretRecord`](crate::secrets::types::EncryptedSecretRecord)
+/// in `state.encrypted_secrets`.
+///
+/// # Status (v1.0.0)
+///
+/// **Stubbed.** [`ContentClassMatch`](classify::ContentClassMatch)
+/// does not currently carry the pre-scrub cleartext span content —
+/// only `(address, span)`. By the time this stage runs (per FSD
+/// §2.3 + §5.2 canonical order: Classify → Scrub → EncryptAndStore
+/// → Extract), the scrub pass has already replaced the span with
+/// `[REDACTED]` markers, so we can't recover the cleartext to
+/// encrypt it.
+///
+/// Resolution (post-v1.0.0): teach the classify matcher catalog to
+/// capture the pre-scrub cleartext into `ContentClassMatch` (new
+/// field, additive). This stage's body then walks classifications
+/// for `Action::EncryptAndStore` and calls
+/// `secrets.store_secret(...)` per match.
+///
+/// For v1.0.0, the stage:
+/// - Records itself in `state.stages_executed`.
+/// - Iterates `state.classifications` and observes zero
+///   `Action::EncryptAndStore` matches (classify is stubbed in
+///   v1.0.0 — empty per-component vecs).
+/// - Leaves `state.encrypted_secrets` empty.
+///
+/// The agent team ships against the stub: pipeline composition is
+/// valid; the encrypt path activates the moment classify + cleartext
+/// capture land.
+#[cfg(all(feature = "secrets", feature = "scrub"))]
+pub struct EncryptAndStoreStage<S: crate::secrets::SecretsService, E: WireEnvelope> {
+    secrets: std::sync::Arc<S>,
+    actor_id: String,
+    _envelope: std::marker::PhantomData<fn() -> E>,
+}
+
+#[cfg(all(feature = "secrets", feature = "scrub"))]
+impl<S: crate::secrets::SecretsService, E: WireEnvelope> EncryptAndStoreStage<S, E> {
+    /// Construct an EncryptAndStoreStage with a shared
+    /// [`SecretsService`](crate::secrets::SecretsService) handle and
+    /// an actor id (audit-log attribution — typically
+    /// `"pipeline:edge"` for edge-mode or `"pipeline:embedded"` for
+    /// sovereign-mode embedded).
+    ///
+    /// v1.1.0 (CIRISPersist#33): generic over the envelope type `E`
+    /// so the same stage struct composes into `Pipeline<BatchEnvelope>`
+    /// (inbound ingest) and `Pipeline<InlineTextEnvelope>` (outbound
+    /// SPEAK / LLM-prompt — agent responses CAN contain secrets that
+    /// need encrypting + replacing with placeholders before they
+    /// leave the agent).
+    pub fn new(secrets: std::sync::Arc<S>, actor_id: impl Into<String>) -> Self {
+        Self {
+            secrets,
+            actor_id: actor_id.into(),
+            _envelope: std::marker::PhantomData,
+        }
+    }
+}
+
+#[cfg(all(feature = "secrets", feature = "scrub"))]
+impl<S: crate::secrets::SecretsService + Send + Sync + 'static, E: WireEnvelope> Stage<E>
+    for EncryptAndStoreStage<S, E>
+{
+    fn name(&self) -> &'static str {
+        "encrypt_and_store"
+    }
+
+    fn dependencies(&self) -> &'static [&'static str] {
+        &["scrub"]
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    fn run<'a>(
+        &'a self,
+        _env: &'a mut E,
+        state: &'a mut PipelineState,
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'a {
+        async move {
+            // v1.0.0: stub. ContentClassMatch doesn't yet carry the
+            // pre-scrub cleartext, so even if classify had matches
+            // tagged Action::EncryptAndStore, we couldn't recover
+            // the plaintext to encrypt.
+            //
+            // Walk for any future-shape matches and surface a clear
+            // error if one appears (defensive — should never fire
+            // until classify learns cleartext capture).
+            let mut encrypt_count = 0usize;
+            for per_component in &state.classifications {
+                for m in per_component {
+                    if matches!(m.action, classify::Action::EncryptAndStore) {
+                        encrypt_count += 1;
+                    }
+                }
+            }
+            if encrypt_count > 0 {
+                // Touch `self` so the unused-field lint doesn't fire
+                // on `secrets` + `actor_id` before the path activates.
+                let _ = (&self.secrets, &self.actor_id);
+                return Err(Error::Internal(format!(
+                    "EncryptAndStoreStage: ContentClassMatch cleartext capture not yet \
+                     wired in v1.0.0; deferred until ClassifyStage carries pre-scrub spans \
+                     (observed {encrypt_count} EncryptAndStore-tagged matches)"
+                )));
+            }
+            state.stages_executed.push("encrypt_and_store".to_string());
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_kind_tokens_stable() {
+        assert_eq!(
+            Error::StageRejected {
+                stage: "scrub",
+                reason: "x".into(),
+            }
+            .kind(),
+            "pipeline_rejected"
+        );
+        assert_eq!(
+            Error::StageExternal {
+                stage: "scrub",
+                reason: "x".into(),
+            }
+            .kind(),
+            "pipeline_external"
+        );
+        assert_eq!(Error::Internal("x".into()).kind(), "pipeline_internal");
+        assert_eq!(
+            Error::MissingDependency {
+                required_by: "extract",
+                missing: "classify",
+            }
+            .kind(),
+            "pipeline_missing_dep"
+        );
+    }
+
+    #[test]
+    fn pipeline_state_default_empty() {
+        let s = PipelineState::default();
+        assert!(s.stages_executed.is_empty());
+        assert_eq!(s.fields_modified, 0);
+        #[cfg(feature = "classify")]
+        assert!(s.classifications.is_empty());
+    }
+
+    /// v0.7.5: orchestrator dependency validation runs at build
+    /// time, not run time. A stage that declares a dependency on a
+    /// stage that wasn't added earlier fails [`PipelineBuilder::build`]
+    /// with `MissingDependency`.
+    #[cfg(any(feature = "classify", feature = "scrub"))]
+    #[test]
+    fn pipeline_builder_rejects_missing_dependency() {
+        struct DependsOnClassify;
+        impl Stage<BatchEnvelope> for DependsOnClassify {
+            fn name(&self) -> &'static str {
+                "depends_on_classify"
+            }
+            fn dependencies(&self) -> &'static [&'static str] {
+                &["classify"]
+            }
+            #[allow(clippy::manual_async_fn)]
+            fn run<'a>(
+                &'a self,
+                _env: &'a mut BatchEnvelope,
+                _state: &'a mut PipelineState,
+            ) -> impl Future<Output = Result<(), Error>> + Send + 'a {
+                async { Ok(()) }
+            }
+        }
+        let err = PipelineBuilder::<BatchEnvelope>::new()
+            .add_stage(DependsOnClassify)
+            .build()
+            .unwrap_err();
+        match err {
+            Error::MissingDependency {
+                required_by,
+                missing,
+            } => {
+                assert_eq!(required_by, "depends_on_classify");
+                assert_eq!(missing, "classify");
+            }
+            other => panic!("expected MissingDependency, got {other:?}"),
+        }
+    }
+
+    // ── v1.0.0 (CIRISPersist#33): test helpers for the new stages ──
+
+    /// Build a BatchEnvelope carrying one CompleteTrace with one
+    /// component whose payload contains both a regex-detectable PII
+    /// span (email) and a year (also caught by the regex pass —
+    /// stresses ScrubStage's residue check).
+    #[cfg(any(feature = "classify", feature = "scrub"))]
+    fn fixture_envelope_with_pii(level: crate::schema::TraceLevel) -> BatchEnvelope {
+        let mut data = serde_json::Map::new();
+        data.insert(
+            "task_description".to_string(),
+            serde_json::Value::String(
+                "Contact alice@example.com about the 1989 incident.".to_string(),
+            ),
+        );
+        let component = crate::schema::TraceComponent {
+            component_type: crate::schema::ComponentType::Conscience,
+            event_type: crate::schema::ReasoningEventType::ThoughtStart,
+            timestamp: "2026-04-30T00:16:00Z".parse().unwrap(),
+            data,
+            agent_id_hash: None,
+        };
+        let trace = crate::schema::CompleteTrace {
+            trace_id: "trace-test".into(),
+            thought_id: "th_test".into(),
+            task_id: Some("task_test".into()),
+            agent_id_hash: "deadbeef".into(),
+            started_at: "2026-04-30T00:15:53Z".parse().unwrap(),
+            completed_at: "2026-04-30T00:16:12Z".parse().unwrap(),
+            trace_level: level,
+            trace_schema_version: crate::schema::SchemaVersion::parse("2.7.0").unwrap(),
+            components: vec![component],
+            deployment_profile: None,
+            cohort_scope: "federation".into(),
+            cohort_target_id: None,
+            signature: "AAAA".into(),
+            signature_key_id: "ciris-agent-key:dead".into(),
+            signature_ml_dsa_65: None,
+            pubkey_ml_dsa_65: None,
+            pqc_key_id: None,
+            run_kind: None,
+        };
+        BatchEnvelope {
+            events: vec![crate::schema::BatchEvent::CompleteTrace {
+                trace,
+                trace_level: level,
+                statement: None,
+            }],
+            batch_timestamp: chrono::Utc::now(),
+            consent_timestamp: chrono::Utc::now(),
+            trace_level: level,
+            trace_schema_version: crate::schema::SchemaVersion::parse("2.7.0").unwrap(),
+            correlation_metadata: None,
+        }
+    }
+
+    /// v1.0.0: ClassifyStage runs and records its name, populating
+    /// one (empty in v1.0.0 — matcher catalog ships post-#33)
+    /// per-component classification vec. FSD §4.3 invariant 5:
+    /// outer-vec length equals component count.
+    #[cfg(feature = "classify")]
+    #[tokio::test]
+    async fn classify_stage_populates_classifications() {
+        let p = PipelineBuilder::<BatchEnvelope>::new()
+            .add_stage(ClassifyStage::new())
+            .build()
+            .unwrap();
+        let mut env = fixture_envelope_with_pii(crate::schema::TraceLevel::Generic);
+        let mut state = PipelineState::default();
+        p.run(&mut env, &mut state).await.unwrap();
+        assert_eq!(state.stages_executed, vec!["classify".to_string()]);
+        // One CompleteTrace with one component → one outer entry.
+        assert_eq!(state.classifications.len(), 1);
+        // Inner vec is empty until matcher catalog lands post-#33.
+        assert!(state.classifications[0].is_empty());
+    }
+
+    /// v1.0.0: ScrubStage runs after ClassifyStage, mutates the
+    /// envelope in place, and flips `pii_scrubbed` once the regex
+    /// pass catches the embedded email + year. `fields_modified`
+    /// must be > 0.
+    #[cfg(all(feature = "classify", feature = "scrub"))]
+    #[tokio::test]
+    async fn scrub_stage_mutates_envelope_and_sets_pii_scrubbed() {
+        let p = PipelineBuilder::<BatchEnvelope>::new()
+            .add_stage(ClassifyStage::new())
+            .add_stage(ScrubStage::new())
+            .build()
+            .unwrap();
+        let mut env = fixture_envelope_with_pii(crate::schema::TraceLevel::Detailed);
+        let mut state = PipelineState::default();
+        p.run(&mut env, &mut state).await.unwrap();
+        assert_eq!(
+            state.stages_executed,
+            vec!["classify".to_string(), "scrub".to_string()]
+        );
+        assert!(state.fields_modified > 0, "regex pass should have fired");
+        assert!(
+            state.pii_scrubbed,
+            "pii_scrubbed must follow fields_modified > 0"
+        );
+        // The original text must no longer appear; redaction marker
+        // must be present.
+        let crate::schema::BatchEvent::CompleteTrace { trace, .. } = &env.events[0];
+        let text = trace.components[0].data["task_description"]
+            .as_str()
+            .unwrap();
+        assert!(!text.contains("alice@example.com"));
+        assert!(!text.contains("1989"));
+        assert!(text.contains("[EMAIL]") || text.contains("[YEAR]"));
+    }
+
+    /// Tiny in-test [`crate::secrets::SecretsService`] — every method
+    /// returns either Ok of a stubbed value or NotImplemented. Only
+    /// present so EncryptAndStoreStage has something to hold; v1.0.0
+    /// stub never actually calls into it.
+    #[cfg(all(feature = "secrets", feature = "scrub"))]
+    struct MockSecrets;
+
+    // v25.x (CIRISPersist#585) — spelled `async fn`, not
+    // `-> impl Future { async { .. } }`. The trait declares RPITIT with an
+    // explicit `+ Send`, which an `async fn` impl still has to satisfy, so
+    // this is the same signature with less ceremony (clippy::manual_async_fn,
+    // 18 of the 19 lints the never-run `--all-features` pass was hiding).
+    #[cfg(all(feature = "secrets", feature = "scrub"))]
+    impl crate::secrets::SecretsService for MockSecrets {
+        async fn store_secret(
+            &self,
+            _key: String,
+            _value: String,
+            _accessor: String,
+        ) -> Result<(), crate::secrets::SecretsError> {
+            Ok(())
+        }
+        async fn retrieve_secret(
+            &self,
+            _key: &str,
+            _accessor: String,
+        ) -> Result<Option<String>, crate::secrets::SecretsError> {
+            Ok(None)
+        }
+        async fn recall_secret(
+            &self,
+            _uuid: &str,
+            _purpose: String,
+            _accessor: String,
+            _decrypt: bool,
+        ) -> Result<Option<crate::secrets::types::SecretRecallResult>, crate::secrets::SecretsError>
+        {
+            Ok(None)
+        }
+        async fn list_stored_secrets(
+            &self,
+            _limit: usize,
+            _filter: crate::secrets::types::SecretsListFilter,
+        ) -> Result<Vec<crate::secrets::types::SecretReference>, crate::secrets::SecretsError>
+        {
+            Ok(Vec::new())
+        }
+        async fn forget_secret(
+            &self,
+            _uuid: &str,
+            _accessor: String,
+        ) -> Result<bool, crate::secrets::SecretsError> {
+            Ok(false)
+        }
+        async fn process_incoming_text(
+            &self,
+            _text: &str,
+            _source_message_id: &str,
+            _accessor: String,
+        ) -> Result<
+            (String, Vec<crate::secrets::types::SecretReference>),
+            crate::secrets::SecretsError,
+        > {
+            Err(crate::secrets::SecretsError::Internal("mock".into()))
+        }
+        async fn decapsulate_secrets_in_parameters(
+            &self,
+            _action_type: &str,
+            params: serde_json::Value,
+            _ctx: crate::secrets::types::DecapsulationContext,
+        ) -> Result<serde_json::Value, crate::secrets::SecretsError> {
+            Ok(params)
+        }
+        async fn encrypt(&self, _plaintext: &str) -> Result<String, crate::secrets::SecretsError> {
+            Ok(String::new())
+        }
+        async fn decrypt(&self, _ciphertext: &str) -> Result<String, crate::secrets::SecretsError> {
+            Ok(String::new())
+        }
+        async fn get_filter_config(
+            &self,
+        ) -> Result<crate::secrets::types::FilterConfig, crate::secrets::SecretsError> {
+            Err(crate::secrets::SecretsError::Internal(
+                "mock filter config".into(),
+            ))
+        }
+        async fn update_filter_config(
+            &self,
+            _updates: crate::secrets::types::FilterUpdateRequest,
+            _accessor: String,
+        ) -> Result<crate::secrets::types::FilterUpdateResult, crate::secrets::SecretsError>
+        {
+            Err(crate::secrets::SecretsError::Internal(
+                "mock filter update".into(),
+            ))
+        }
+        async fn get_service_stats(
+            &self,
+        ) -> Result<crate::secrets::types::SecretsServiceStats, crate::secrets::SecretsError>
+        {
+            Err(crate::secrets::SecretsError::Internal("mock stats".into()))
+        }
+        async fn is_healthy(&self) -> Result<bool, crate::secrets::SecretsError> {
+            Ok(true)
+        }
+        async fn get_access_logs(
+            &self,
+            _secret_uuid: Option<&str>,
+            _limit: usize,
+        ) -> Result<Vec<crate::secrets::types::AccessLogEntry>, crate::secrets::SecretsError>
+        {
+            Ok(Vec::new())
+        }
+        async fn reencrypt_all(
+            &self,
+            _new_master_key_ref: crate::secrets::types::MasterKeyRef,
+            _accessor: String,
+        ) -> Result<crate::secrets::types::RotationResult, crate::secrets::SecretsError> {
+            Err(crate::secrets::SecretsError::Internal(
+                "mock reencrypt".into(),
+            ))
+        }
+        async fn rotate_master_key(
+            &self,
+            _new_master: Option<Vec<u8>>,
+            _accessor: String,
+        ) -> Result<crate::secrets::types::MasterKeyRef, crate::secrets::SecretsError> {
+            Err(crate::secrets::SecretsError::Internal("mock rotate".into()))
+        }
+        async fn test_encryption(&self) -> Result<bool, crate::secrets::SecretsError> {
+            Ok(true)
+        }
+        async fn migrate_to_hardware_key(
+            &self,
+            _accessor: String,
+        ) -> Result<crate::secrets::types::MasterKeyRef, crate::secrets::SecretsError> {
+            Err(crate::secrets::SecretsError::HardwareKeyUnavailable(
+                "mock".into(),
+            ))
+        }
+    }
+
+    // ── v1.1.0 (CIRISPersist#33): InlineTextEnvelope + speak path ──
+
+    /// v1.1.0: ClassifyStage runs over an `InlineTextEnvelope`,
+    /// pushes one (empty in v1.0.0) inner classification vec —
+    /// outer-vec length equals `body_count()` (1 for inline).
+    #[cfg(feature = "classify")]
+    #[tokio::test]
+    async fn classify_stage_runs_over_inline_text_envelope() {
+        let p = PipelineBuilder::<InlineTextEnvelope>::new()
+            .add_stage(ClassifyStage::new())
+            .build()
+            .unwrap();
+        let mut env = InlineTextEnvelope::new("Contact alice@example.com about 1989.");
+        let mut state = PipelineState::default();
+        p.run(&mut env, &mut state).await.unwrap();
+        assert_eq!(state.stages_executed, vec!["classify".to_string()]);
+        // One body for inline → one outer-vec entry.
+        assert_eq!(state.classifications.len(), 1);
+        assert!(state.classifications[0].is_empty());
+    }
+
+    /// v1.1.0: ScrubStage runs over an `InlineTextEnvelope`,
+    /// regex-scrubs the inline text in place, flips `pii_scrubbed`.
+    #[cfg(all(feature = "classify", feature = "scrub"))]
+    #[tokio::test]
+    async fn scrub_stage_redacts_inline_text_envelope() {
+        let p = PipelineBuilder::<InlineTextEnvelope>::new()
+            .add_stage(ClassifyStage::new())
+            .add_stage(ScrubStage::new())
+            .build()
+            .unwrap();
+        let mut env = InlineTextEnvelope::new("Contact alice@example.com about 1989.");
+        let mut state = PipelineState::default();
+        p.run(&mut env, &mut state).await.unwrap();
+        assert_eq!(
+            state.stages_executed,
+            vec!["classify".to_string(), "scrub".to_string()]
+        );
+        assert!(state.fields_modified > 0);
+        assert!(state.pii_scrubbed);
+        assert!(!env.text.contains("alice@example.com"));
+        assert!(!env.text.contains("1989"));
+        assert!(env.text.contains("[EMAIL]") || env.text.contains("[YEAR]"));
+    }
+}
