@@ -1,0 +1,729 @@
+//! v61 (CIRISPersist#991 planes 2 and 3 of 3; CC 3.1.3, CC 3.1.3.2,
+//! CC 2.4; CIRISConstitution#144/#145; `CLM-planes-as-rows`,
+//! `CLM-cosigned-rows`) — **the group records and the membership planes as
+//! rows.**
+//!
+//! A family's or community's record and its widening and revocation planes
+//! were six tables of their own, each with a framed replication kind. From
+//! v61 each is a `scores` row on the attestation plane, and the table is
+//! its projection:
+//!
+//! | family | attester | attested | the row carries |
+//! |---|---|---|---|
+//! | `group:roster:v1` | the record's signer | the group | [`GROUP_RECORD_MEMBER`]: the signed record |
+//! | `membership:widening:v1` | the widening's signer | the member added | [`WIDENING_MEMBER`]: the signed widening |
+//! | `membership:removal:v1` | the revocation's signer | the member removed | [`REVOCATION_MEMBER`]: the signed revocation |
+//! | `membership:resignation:v1` | the leaving member | the leaving member | [`REVOCATION_MEMBER`]: the signed revocation |
+//!
+//! # Who signs the row
+//!
+//! The key plane's rule ([`super::key_plane`]): persist MINTS each row from
+//! the signed object it verified, so no producer changes its local `put_*`
+//! call. The row's base signature columns are the object's own authority
+//! scrub, over the object's own signed bytes (`signing_envelope()`); its
+//! `additional_scrubs[]` are the object's co-signatures over the same bytes
+//! (CC 2.4, the steward's rc10 ruling: the quorum carrier is
+//! `additional_scrubs[]` beside the row). Every other member of the row is a
+//! pure function of the object: a receiver re-derives the row from the object
+//! it carries and refuses a row that differs by one byte
+//! ([`check_canonical_group_row`]).
+//!
+//! # Placement
+//!
+//! A group's records are not federation content (CC 6.1.5.3): each row is
+//! placed at its group (`cohort_scope` `family` or `community`, the group id
+//! as the envelope's cohort target, [`GROUP_KIND_MEMBER`] naming which), and
+//! the serve gate sends it through the group's membership-plane audience
+//! ([`super::replication_audience::may_receive_group_plane`]): a public
+//! group's to every peer, a private group's to its members' nodes, live
+//! invitees' nodes and the node of the member a row names.
+//!
+//! # Admission
+//!
+//! The row reaches the same shared plan the typed door ran
+//! ([`super::community_admit`], the family doors): the record's authorship,
+//! the roster authority under the group's `consensus_protocol` at the row's
+//! signed instant, the founder gates. The quorum is counted by the ONE
+//! predicate ([`super::reverse_quorum::count_distinct_roster_scrubs`]) over
+//! the base scrub and `additional_scrubs[]`; the source of the protocol is the
+//! family's declaration ([`consensus_source_for`]).
+
+use super::key_plane::MintedFamily;
+use super::types::{
+    attestation_type, cohort_scope, Attestation, RosterCosignature, ScrubSig, SignedCommunity,
+    SignedCommunityMembershipRevocation, SignedCommunityMembershipWidening, SignedFamily,
+    SignedFamilyMembershipRevocation, SignedFamilyMembershipWidening,
+};
+use super::Error;
+
+/// `group:roster:v1` — a family's or community's record at a version (CC
+/// 3.1.3; CC 3.2 T6 makes it the lineage head).
+pub const GROUP_ROSTER_DIMENSION: &str = "group:roster:v1";
+/// `membership:widening:v1` — a member added to a group (CC 3.1.3.2).
+pub const MEMBERSHIP_WIDENING_DIMENSION: &str = "membership:widening:v1";
+/// `membership:removal:v1` — a member removed by the group (CC 3.1.3.2).
+pub const MEMBERSHIP_REMOVAL_DIMENSION: &str = "membership:removal:v1";
+/// `membership:resignation:v1` — a member's own leaving (CC 3.1.3.2).
+pub const MEMBERSHIP_RESIGNATION_DIMENSION: &str = "membership:resignation:v1";
+
+/// The envelope member a `group:roster:v1` row carries its signed record
+/// under.
+pub const GROUP_RECORD_MEMBER: &str = "group_record";
+/// The envelope member a `membership:widening:v1` row carries its signed
+/// widening under.
+pub const WIDENING_MEMBER: &str = "widening";
+/// The envelope member a `membership:removal:v1` or
+/// `membership:resignation:v1` row carries its signed revocation under.
+pub const REVOCATION_MEMBER: &str = "revocation";
+/// The envelope member naming the group's kind (`family` / `community`), as
+/// the membership ceremony rows spell it.
+pub const GROUP_KIND_MEMBER: &str = "group_kind";
+/// The two kinds of group whose records ride the plane. `community` and
+/// `affiliations` are one record (`federation_communities`) and one plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupKind {
+    /// A family (`federation_families`).
+    Family,
+    /// A community or an affiliation (`federation_communities`).
+    Community,
+}
+
+impl GroupKind {
+    /// The [`GROUP_KIND_MEMBER`] spelling, and the row's placement.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Family => cohort_scope::FAMILY,
+            Self::Community => cohort_scope::COMMUNITY,
+        }
+    }
+
+    fn of_str(s: &str) -> Option<Self> {
+        match s {
+            cohort_scope::FAMILY => Some(Self::Family),
+            cohort_scope::COMMUNITY => Some(Self::Community),
+            _ => None,
+        }
+    }
+}
+
+/// The four families of the group plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupPlaneFamily {
+    /// `group:roster:v1`.
+    Roster,
+    /// `membership:widening:v1`.
+    Widening,
+    /// `membership:removal:v1`.
+    Removal,
+    /// `membership:resignation:v1`.
+    Resignation,
+}
+
+impl GroupPlaneFamily {
+    /// Every family, in declaration order.
+    pub const ALL: [GroupPlaneFamily; 4] = [
+        Self::Roster,
+        Self::Widening,
+        Self::Removal,
+        Self::Resignation,
+    ];
+
+    /// The family's dimension.
+    #[must_use]
+    pub const fn dimension(self) -> &'static str {
+        match self {
+            Self::Roster => GROUP_ROSTER_DIMENSION,
+            Self::Widening => MEMBERSHIP_WIDENING_DIMENSION,
+            Self::Removal => MEMBERSHIP_REMOVAL_DIMENSION,
+            Self::Resignation => MEMBERSHIP_RESIGNATION_DIMENSION,
+        }
+    }
+
+    /// The envelope member the signed object rides under.
+    #[must_use]
+    pub const fn member(self) -> &'static str {
+        match self {
+            Self::Roster => GROUP_RECORD_MEMBER,
+            Self::Widening => WIDENING_MEMBER,
+            Self::Removal | Self::Resignation => REVOCATION_MEMBER,
+        }
+    }
+
+    /// The id domain: the row id is `sha256(domain ‖ JCS(object))`.
+    const fn id_domain(self) -> &'static [u8] {
+        match self {
+            Self::Roster => b"ciris:group:roster:v1:",
+            Self::Widening => b"ciris:membership:widening:v1:",
+            Self::Removal => b"ciris:membership:removal:v1:",
+            Self::Resignation => b"ciris:membership:resignation:v1:",
+        }
+    }
+
+    fn minted(self) -> MintedFamily {
+        MintedFamily {
+            dimension: self.dimension(),
+            member: self.member(),
+            // CC 3.1.3 / 3.1.3.2: both families are positive-only.
+            score: 1,
+            id_domain: self.id_domain(),
+        }
+    }
+
+    /// The family a dimension names, if it is one of the four.
+    #[must_use]
+    pub fn of_dimension(dimension: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.dimension() == dimension)
+    }
+
+    /// The family of a `scores` row, read from its envelope's `dimension`.
+    #[must_use]
+    pub fn of_row(row: &Attestation) -> Option<Self> {
+        if row.attestation_type != attestation_type::SCORES {
+            return None;
+        }
+        super::admission::envelope_dimension(&row.attestation_envelope).and_then(Self::of_dimension)
+    }
+}
+
+/// The six typed tables the plane projects into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupPlaneTable {
+    /// `federation_families`.
+    Families,
+    /// `federation_communities`.
+    Communities,
+    /// `federation_family_membership_revocations`.
+    FamilyRevocations,
+    /// `federation_community_membership_revocations`.
+    CommunityRevocations,
+    /// `federation_family_membership_widenings`.
+    FamilyWidenings,
+    /// `federation_community_membership_widenings`.
+    CommunityWidenings,
+}
+
+impl GroupPlaneTable {
+    /// Every table, in declaration order.
+    pub const ALL: [GroupPlaneTable; 6] = [
+        Self::Families,
+        Self::Communities,
+        Self::FamilyRevocations,
+        Self::CommunityRevocations,
+        Self::FamilyWidenings,
+        Self::CommunityWidenings,
+    ];
+
+    /// The table name without a schema.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Families => "federation_families",
+            Self::Communities => "federation_communities",
+            Self::FamilyRevocations => "federation_family_membership_revocations",
+            Self::CommunityRevocations => "federation_community_membership_revocations",
+            Self::FamilyWidenings => "federation_family_membership_widenings",
+            Self::CommunityWidenings => "federation_community_membership_widenings",
+        }
+    }
+
+    /// The group kind whose rows land here.
+    #[must_use]
+    pub const fn kind(self) -> GroupKind {
+        match self {
+            Self::Families | Self::FamilyRevocations | Self::FamilyWidenings => GroupKind::Family,
+            Self::Communities | Self::CommunityRevocations | Self::CommunityWidenings => {
+                GroupKind::Community
+            }
+        }
+    }
+
+    /// The families whose rows land here (a revocation table takes both the
+    /// removal and the resignation rows).
+    #[must_use]
+    pub const fn families(self) -> &'static [GroupPlaneFamily] {
+        match self {
+            Self::Families | Self::Communities => &[GroupPlaneFamily::Roster],
+            Self::FamilyRevocations | Self::CommunityRevocations => {
+                &[GroupPlaneFamily::Removal, GroupPlaneFamily::Resignation]
+            }
+            Self::FamilyWidenings | Self::CommunityWidenings => &[GroupPlaneFamily::Widening],
+        }
+    }
+
+    /// The silo projection this table is.
+    #[must_use]
+    pub const fn projection(self) -> super::silo_projection::SiloProjection {
+        use super::silo_projection::SiloProjection as P;
+        match self {
+            Self::Families => P::Families,
+            Self::Communities => P::Communities,
+            Self::FamilyRevocations => P::FamilyMembershipRevocations,
+            Self::CommunityRevocations => P::CommunityMembershipRevocations,
+            Self::FamilyWidenings => P::FamilyMembershipWidenings,
+            Self::CommunityWidenings => P::CommunityMembershipWidenings,
+        }
+    }
+}
+
+/// A signed group-plane object: the typed signed record a row carries.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupSigned {
+    /// A family's record.
+    Family(SignedFamily),
+    /// A community's (or affiliation's) record.
+    Community(SignedCommunity),
+    /// A family-membership revocation (a removal or a resignation).
+    FamilyRevocation(SignedFamilyMembershipRevocation),
+    /// A community-membership revocation (a removal or a resignation).
+    CommunityRevocation(SignedCommunityMembershipRevocation),
+    /// A family-membership widening.
+    FamilyWidening(SignedFamilyMembershipWidening),
+    /// A community-membership widening.
+    CommunityWidening(SignedCommunityMembershipWidening),
+}
+
+/// The base signature of a signed group object.
+struct BaseSignature<'a> {
+    authority_key_id: &'a str,
+    classical: &'a str,
+    pqc: Option<&'a str>,
+    cosignatures: &'a [RosterCosignature],
+}
+
+/// The projection row a group object lands in: the table and its primary
+/// key. `member_key_id` and `effective_at` are `None` for a record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRowLink {
+    /// The table.
+    pub table: GroupPlaneTable,
+    /// The group (`family_key_id` / `community_key_id`).
+    pub group_key_id: String,
+    /// The member a plane row names (`removed_identity_key_id` /
+    /// `member_key_id`).
+    pub member_key_id: Option<String>,
+    /// The plane row's `effective_at`.
+    pub effective_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl GroupRowLink {
+    /// The link of a group's own record.
+    #[must_use]
+    pub fn record(kind: GroupKind, group_key_id: &str) -> Self {
+        Self {
+            table: match kind {
+                GroupKind::Family => GroupPlaneTable::Families,
+                GroupKind::Community => GroupPlaneTable::Communities,
+            },
+            group_key_id: group_key_id.to_owned(),
+            member_key_id: None,
+            effective_at: None,
+        }
+    }
+
+    /// The link of one roster-plane row (a widening or a revocation).
+    #[must_use]
+    pub fn plane(
+        table: GroupPlaneTable,
+        group_key_id: &str,
+        member_key_id: &str,
+        effective_at: chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        Self {
+            table,
+            group_key_id: group_key_id.to_owned(),
+            member_key_id: Some(member_key_id.to_owned()),
+            effective_at: Some(effective_at),
+        }
+    }
+}
+
+impl GroupSigned {
+    /// The group's kind.
+    #[must_use]
+    pub const fn kind(&self) -> GroupKind {
+        match self {
+            Self::Family(_) | Self::FamilyRevocation(_) | Self::FamilyWidening(_) => {
+                GroupKind::Family
+            }
+            Self::Community(_) | Self::CommunityRevocation(_) | Self::CommunityWidening(_) => {
+                GroupKind::Community
+            }
+        }
+    }
+
+    /// The table it projects into.
+    #[must_use]
+    pub const fn table(&self) -> GroupPlaneTable {
+        match self {
+            Self::Family(_) => GroupPlaneTable::Families,
+            Self::Community(_) => GroupPlaneTable::Communities,
+            Self::FamilyRevocation(_) => GroupPlaneTable::FamilyRevocations,
+            Self::CommunityRevocation(_) => GroupPlaneTable::CommunityRevocations,
+            Self::FamilyWidening(_) => GroupPlaneTable::FamilyWidenings,
+            Self::CommunityWidening(_) => GroupPlaneTable::CommunityWidenings,
+        }
+    }
+
+    /// The group plane family: a revocation whose signer is the removed
+    /// member is a resignation (CC 3.1.3.2: "the leaving member"), any other a
+    /// removal.
+    #[must_use]
+    pub fn family(&self) -> GroupPlaneFamily {
+        match self {
+            Self::Family(_) | Self::Community(_) => GroupPlaneFamily::Roster,
+            Self::FamilyWidening(_) | Self::CommunityWidening(_) => GroupPlaneFamily::Widening,
+            Self::FamilyRevocation(r) => revocation_family(
+                &r.authority_key_id,
+                &r.family_membership_revocation.removed_identity_key_id,
+            ),
+            Self::CommunityRevocation(r) => revocation_family(
+                &r.authority_key_id,
+                &r.community_membership_revocation.removed_identity_key_id,
+            ),
+        }
+    }
+
+    /// The group the object is about.
+    #[must_use]
+    pub fn group_key_id(&self) -> &str {
+        match self {
+            Self::Family(f) => &f.family.family_key_id,
+            Self::Community(c) => &c.community.community_key_id,
+            Self::FamilyRevocation(r) => &r.family_membership_revocation.family_key_id,
+            Self::CommunityRevocation(r) => &r.community_membership_revocation.community_key_id,
+            Self::FamilyWidening(w) => &w.family_membership_widening.family_key_id,
+            Self::CommunityWidening(w) => &w.community_membership_widening.community_key_id,
+        }
+    }
+
+    /// The member a plane row names (`None` for a record).
+    #[must_use]
+    pub fn member_key_id(&self) -> Option<&str> {
+        match self {
+            Self::Family(_) | Self::Community(_) => None,
+            Self::FamilyRevocation(r) => {
+                Some(&r.family_membership_revocation.removed_identity_key_id)
+            }
+            Self::CommunityRevocation(r) => {
+                Some(&r.community_membership_revocation.removed_identity_key_id)
+            }
+            Self::FamilyWidening(w) => Some(&w.family_membership_widening.member_key_id),
+            Self::CommunityWidening(w) => Some(&w.community_membership_widening.member_key_id),
+        }
+    }
+
+    /// The projection row this object lands in.
+    #[must_use]
+    pub fn link(&self) -> GroupRowLink {
+        let effective_at = match self {
+            Self::Family(_) | Self::Community(_) => None,
+            Self::FamilyRevocation(r) => Some(r.family_membership_revocation.effective_at),
+            Self::CommunityRevocation(r) => Some(r.community_membership_revocation.effective_at),
+            Self::FamilyWidening(w) => Some(w.family_membership_widening.effective_at),
+            Self::CommunityWidening(w) => Some(w.community_membership_widening.effective_at),
+        };
+        GroupRowLink {
+            table: self.table(),
+            group_key_id: self.group_key_id().to_owned(),
+            member_key_id: self.member_key_id().map(str::to_owned),
+            effective_at,
+        }
+    }
+
+    fn base(&self) -> BaseSignature<'_> {
+        macro_rules! base {
+            ($s:expr) => {
+                BaseSignature {
+                    authority_key_id: &$s.authority_key_id,
+                    classical: &$s.scrub_signature_classical,
+                    pqc: $s.scrub_signature_pqc.as_deref(),
+                    cosignatures: &$s.cosignatures,
+                }
+            };
+        }
+        match self {
+            Self::Family(s) => base!(s),
+            Self::Community(s) => base!(s),
+            Self::FamilyRevocation(s) => base!(s),
+            Self::CommunityRevocation(s) => base!(s),
+            Self::FamilyWidening(s) => base!(s),
+            Self::CommunityWidening(s) => base!(s),
+        }
+    }
+
+    /// The object as the row carries it: the signed wrapper, the record's
+    /// recomputed `persist_row_hash` left out.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Backend`] when the object does not serialize.
+    pub fn object(&self) -> Result<serde_json::Value, Error> {
+        let (v, inner) = match self {
+            Self::Family(s) => (serde_json::to_value(s), "family"),
+            Self::Community(s) => (serde_json::to_value(s), "community"),
+            Self::FamilyRevocation(s) => (serde_json::to_value(s), "family_membership_revocation"),
+            Self::CommunityRevocation(s) => {
+                (serde_json::to_value(s), "community_membership_revocation")
+            }
+            Self::FamilyWidening(s) => (serde_json::to_value(s), "family_membership_widening"),
+            Self::CommunityWidening(s) => {
+                (serde_json::to_value(s), "community_membership_widening")
+            }
+        };
+        let mut obj = v.map_err(|e| Error::Backend(format!("group-plane object encode: {e}")))?;
+        if let Some(inner) = obj
+            .get_mut(inner)
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            inner.remove("persist_row_hash");
+        }
+        Ok(obj)
+    }
+
+    /// Read an object back from a row's carried member: the inverse of
+    /// [`Self::object`] (the record's `persist_row_hash` is left empty: the
+    /// door that stores it computes its own). `None`
+    /// when it does not parse as `family`'s object of `kind`.
+    #[must_use]
+    pub fn of_object(
+        family: GroupPlaneFamily,
+        kind: GroupKind,
+        object: &serde_json::Value,
+    ) -> Option<Self> {
+        fn parse<T: serde::de::DeserializeOwned>(
+            object: &serde_json::Value,
+            inner: &str,
+        ) -> Option<T> {
+            let mut v = object.clone();
+            v.as_object_mut()?.get_mut(inner)?.as_object_mut()?.insert(
+                "persist_row_hash".to_owned(),
+                serde_json::Value::String(String::new()),
+            );
+            serde_json::from_value(v).ok()
+        }
+        let signed = match (family, kind) {
+            (GroupPlaneFamily::Roster, GroupKind::Family) => Self::Family(parse(object, "family")?),
+            (GroupPlaneFamily::Roster, GroupKind::Community) => {
+                Self::Community(parse(object, "community")?)
+            }
+            (GroupPlaneFamily::Widening, GroupKind::Family) => {
+                Self::FamilyWidening(parse(object, "family_membership_widening")?)
+            }
+            (GroupPlaneFamily::Widening, GroupKind::Community) => {
+                Self::CommunityWidening(parse(object, "community_membership_widening")?)
+            }
+            (GroupPlaneFamily::Removal | GroupPlaneFamily::Resignation, GroupKind::Family) => {
+                Self::FamilyRevocation(parse(object, "family_membership_revocation")?)
+            }
+            (GroupPlaneFamily::Removal | GroupPlaneFamily::Resignation, GroupKind::Community) => {
+                Self::CommunityRevocation(parse(object, "community_membership_revocation")?)
+            }
+        };
+        (signed.family() == family).then_some(signed)
+    }
+
+    /// v61.3.0 (CIRISPersist#1252) — the primary signer of the object.
+    #[must_use]
+    pub fn authority_key_id(&self) -> &str {
+        self.base().authority_key_id
+    }
+
+    /// v61.3.0 (CIRISPersist#1252) — the cosignatures the object carries.
+    #[must_use]
+    pub fn cosignatures(&self) -> &[RosterCosignature] {
+        self.base().cosignatures
+    }
+}
+
+fn revocation_family(authority: &str, removed: &str) -> GroupPlaneFamily {
+    if authority == removed {
+        GroupPlaneFamily::Resignation
+    } else {
+        GroupPlaneFamily::Removal
+    }
+}
+
+/// The kind a group-plane row's envelope names.
+fn row_kind(row: &Attestation) -> Option<GroupKind> {
+    let kind = row
+        .attestation_envelope
+        .get(GROUP_KIND_MEMBER)
+        .and_then(serde_json::Value::as_str)
+        .and_then(GroupKind::of_str)?;
+    (row.cohort_scope == kind.as_str()).then_some(kind)
+}
+
+/// The signed object a group-plane row carries. `Ok(None)` for a row that is
+/// not the group plane's.
+///
+/// # Errors
+///
+/// A malformed-row refusal (`envelope_member_invalid`) for a group-plane row
+/// whose kind or object does not read.
+pub fn group_signed_of_row(row: &Attestation) -> Result<Option<GroupSigned>, Error> {
+    let Some(family) = GroupPlaneFamily::of_row(row) else {
+        return Ok(None);
+    };
+    let unreadable = |what: &str| {
+        Error::malformed_row(
+            "group_plane",
+            super::malformed_row::ENVELOPE_MEMBER_INVALID,
+            format!(
+                "{} row {} carries no readable {what} (CIRISPersist#991)",
+                family.dimension(),
+                row.attestation_id
+            ),
+        )
+    };
+    let kind = row_kind(row).ok_or_else(|| unreadable("`group_kind` at its placement"))?;
+    let object = row
+        .attestation_envelope
+        .get(family.member())
+        .ok_or_else(|| unreadable(family.member()))?;
+    GroupSigned::of_object(family, kind, object)
+        .map(Some)
+        .ok_or_else(|| unreadable(family.member()))
+}
+
+/// The rebuild gate's rendering of one projection row: the object as the row
+/// carries it, every instant at microseconds, and the `attestation_id` it
+/// names.
+#[must_use]
+pub fn render_group_projection(signed: &GroupSigned, attestation_id: Option<&str>) -> String {
+    let mut claim = signed.object().unwrap_or(serde_json::Value::Null);
+    // At the substrate's resolution: a backend that keeps microseconds holds
+    // a nanosecond-signed instant truncated, and the row keeps the signed one.
+    super::types::truncate_instants_to_microseconds(&mut claim);
+    if let Some(obj) = claim.as_object_mut() {
+        obj.insert(
+            "attestation_id".to_owned(),
+            attestation_id.map_or(serde_json::Value::Null, |a| {
+                serde_json::Value::String(a.to_owned())
+            }),
+        );
+    }
+    crate::verify::canonical::ceg_produce_canonicalize(&claim)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
+}
+
+/// The from-rows rebuild of one group table: every row of the table's
+/// families and kind, read back and rendered, in rendering order; and the
+/// live table's signed rows rendered the same way. A signed record held
+/// without its row, a row whose record is not held, or one member that
+/// differs is a red.
+#[must_use]
+pub fn group_projection_rebuild(
+    table: GroupPlaneTable,
+    live: Vec<(GroupSigned, Option<String>)>,
+    rows: &[Attestation],
+) -> super::silo_projection::ProjectionRebuild {
+    // Each rendering leads with the record's own key members, so the sort is
+    // a total order that needs no second key.
+    let mut live: Vec<String> = live
+        .into_iter()
+        .filter(|(s, _)| s.table() == table)
+        .map(|(s, a)| render_group_projection(&s, a.as_deref()))
+        .collect();
+    let mut rebuilt: Vec<String> = rows
+        .iter()
+        .filter_map(|row| {
+            let signed = group_signed_of_row(row).ok().flatten()?;
+            (signed.table() == table)
+                .then(|| render_group_projection(&signed, Some(&row.attestation_id)))
+        })
+        .collect();
+    live.sort();
+    rebuilt.sort();
+    super::silo_projection::ProjectionRebuild { live, rebuilt }
+}
+
+/// v61 (CIRISPersist#991) — what a backend does for the group plane.
+/// Storage only: every decision is the shared plans'.
+#[async_trait::async_trait]
+pub(crate) trait GroupPlaneStore: super::FederationDirectory {
+    /// Is V206 applied? A schema before it (only a test's
+    /// `run_migrations_through` builds one) has no projection pointer, and
+    /// the group plane is not on it: [`sync_group_row`] is a no-op there.
+    async fn group_plane_present(&self) -> Result<bool, Error>;
+
+    /// The signed object the projection row `link` names holds, as stored;
+    /// `None` when the row is not held or is unsigned (trusted-local).
+    async fn read_group_object(&self, link: &GroupRowLink) -> Result<Option<GroupSigned>, Error>;
+
+    /// Remove the projection row `link` names when it points at
+    /// `attestation_id` (a retracted roster event). Writes nothing otherwise.
+    async fn drop_group_projection_row(
+        &self,
+        link: GroupRowLink,
+        attestation_id: &str,
+    ) -> Result<(), Error>;
+
+    /// Every SIGNED projection row of `table` (`authority_key_id` set), as
+    /// the signed object it stores and the `attestation_id` it names; and
+    /// every row on the attestation plane of the table's families.
+    async fn read_group_plane(&self, table: GroupPlaneTable) -> Result<GroupPlaneRead, Error>;
+}
+
+/// [`GroupPlaneStore::read_group_plane`]'s answer.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GroupPlaneRead {
+    /// The live table's signed rows.
+    pub(crate) live: Vec<(GroupSigned, Option<String>)>,
+    /// The plane's rows of the table's families.
+    pub(crate) rows: Vec<Attestation>,
+}
+
+tokio::task_local! {}
+
+/// v61 (CIRISPersist#991) — the reason a row naming a group-plane dimension
+/// outside the group-plane door carries ([`check_generic_row_dimension`]).
+pub const GROUP_PLANE_ROW_SHAPE_REASON: &str = "group_plane_row_shape";
+
+/// v61 (CIRISPersist#991, CC 2.4, CC 3.1.3) — the refusal of a `withdraws`
+/// naming a FAMILY's `group:roster:v1` row. A family dissolves by its own
+/// quorum-proved terminal amendment (`dissolved_at`, CIRISPersist#956), so a
+/// retraction of its record is refused by name, never admitted inert.
+///
+/// v61 S2 (CIRISPersist#1143; CC rc14 4.4.3.2.8) — a COMMUNITY's (or an
+/// affiliation's) record is different: "dissolution of either kind is the
+/// `withdraws` of its record", cosigned under the group's protocol
+/// ([`community_dissolved_at`]).
+pub const GROUP_RECORD_WITHDRAWS_REFUSED: &str = "group_record_withdraws_refused";
+
+/// The projection gate for one group table (`check_projection_rebuild`'s
+/// group arm).
+///
+/// # Errors
+///
+/// The executor's read.
+pub(crate) async fn projection_rebuild<D>(
+    dir: &D,
+    table: GroupPlaneTable,
+) -> Result<super::silo_projection::ProjectionRebuild, Error>
+where
+    D: GroupPlaneStore + ?Sized,
+{
+    let read = dir.read_group_plane(table).await?;
+    // A roster event retracted by an admitted `withdraws` is not projected.
+    let mut rows = Vec::with_capacity(read.rows.len());
+    for row in read.rows {
+        let mut withdrawn = dir
+            .list_attestations_referencing(&row.attestation_id)
+            .await?
+            .iter()
+            .any(|w| w.attestation_type == attestation_type::WITHDRAWS);
+        // v61.3.0 (CIRISPersist#1252) — a cosigned roster event retracted
+        // under another id of its act (an alias, another subset's row).
+        if !withdrawn {
+            if let Some(signed) = group_signed_of_row(&row)? {
+                withdrawn = super::cosign::act_retracted(dir, &signed, &row.attestation_id).await?;
+            }
+        }
+        if !withdrawn {
+            rows.push(row);
+        }
+    }
+    Ok(group_projection_rebuild(table, read.live, &rows))
+}
