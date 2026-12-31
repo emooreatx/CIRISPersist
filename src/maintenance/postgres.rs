@@ -98,18 +98,17 @@ async fn delete_ended_keys(
     let is_named = |e: &tokio_postgres::Error| {
         e.code() == Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)
     };
-    let all = client.execute(&format!("DELETE {ENDED}"), &[&seconds]);
-    match all.await {
+    let (all, each) = (format!("DELETE {ENDED}"), format!("SELECT key_id {ENDED}"));
+    match client.execute(&all, &[&seconds]).await {
         Err(e) if is_named(&e) => {}
         done => return done,
     }
+    let one = "DELETE FROM cirislens.federation_keys WHERE key_id = $1";
     let mut gone = 0;
     loop {
-        let ended = client.query(&format!("SELECT key_id {ENDED}"), &[&seconds]);
         let before = gone;
-        for key in ended.await? {
+        for key in client.query(&each, &[&seconds]).await? {
             let key: String = key.get(0);
-            let one = "DELETE FROM cirislens.federation_keys WHERE key_id = $1";
             match client.execute(one, &[&key]).await {
                 Err(e) if is_named(&e) => {}
                 done => gone += done?,

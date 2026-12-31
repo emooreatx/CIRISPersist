@@ -763,11 +763,6 @@ impl Scene {
             let said = match e.owner_agent_records(&w.a.pen.iss).await {
                 Err(e) => words(&e),
                 Ok(all) => {
-                    if who != "another" && std::env::var_os("BESIDE_WHY").is_some() {
-                        for (name, v) in &all.records {
-                            why(&self.t, e, name, v).await;
-                        }
-                    }
                     let all_of = all.records.iter();
                     let mut of: Vec<String> = all_of
                         .map(|(name, v)| format!("{name}: {}", plain(v)))
@@ -808,68 +803,6 @@ impl Scene {
             said.push(n);
         }
         format!("{said:?}")
-    }
-}
-
-/// TEMPORARY: why a version waits or is not heeded.
-async fn why(t: &Two, phone: &Engine, name: &str, v: &Versions) {
-    use ciris_persist::ask::rows::decode_statement;
-    let dirs = [("phone", phone), ("one", t.one()), ("two", t.two())]
-        .map(|(n, e)| (n, e.federation_directory()));
-    let said = async |id: &RowId| {
-        let mut out = String::new();
-        for (n, d) in &dirs {
-            let of = d.edition2_voices(id).await.unwrap();
-            let is = of.first().map(|b| decode_statement(b).unwrap());
-            out += &match is {
-                Some(a) => format!(
-                    " {n}: {} at {} by {}",
-                    a.family,
-                    a.asserted_at_ms,
-                    hex::encode(&a.kid[..3])
-                ),
-                None => format!(" {n}: not held"),
-            };
-        }
-        out
-    };
-    for (what, id) in v
-        .waiting
-        .iter()
-        .map(|i| ("WAITS", i))
-        .chain(v.unheeded.iter().map(|i| ("UNHEEDED", i)))
-    {
-        eprintln!("WHY {name} {what} {}{}", &id.hex()[..8], said(id).await);
-        let (mut open, mut seen, mut missing) = (vec![(*id, 0u32)], BTreeSet::new(), 0);
-        while let Some((id, deep)) = open.pop() {
-            if !seen.insert(id) {
-                continue;
-            }
-            let of = dirs[0].1.edition2_voices(&id).await.unwrap();
-            if of.is_empty() {
-                missing += 1;
-                eprintln!(
-                    "WHY   lacks {} at depth {deep}:{}",
-                    &id.hex()[..8],
-                    said(&id).await
-                );
-            }
-            for b in &of {
-                let a = decode_statement(b).unwrap();
-                if deep == 0 {
-                    for n in &a.names {
-                        eprintln!(
-                            "WHY   names {} {}{}",
-                            n.role,
-                            &n.row.hex()[..8],
-                            said(&n.row).await
-                        );
-                    }
-                }
-                open.extend(a.names.iter().map(|n| (n.row, deep + 1)));
-            }
-        }
-        eprintln!("WHY   past of {} rows, {missing} not held", seen.len());
     }
 }
 
