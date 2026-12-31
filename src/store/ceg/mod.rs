@@ -455,12 +455,15 @@ impl OpenStore {
 }
 
 impl CegBackend {
-    /// A new open of a folder that this test has let go.
+    /// A new open of a folder that this test has let go. (Not an `async fn`: those of this type are the store's, and
+    /// each has to be in a list of `lost.rs`.)
     #[cfg(test)]
-    async fn open_anew(folder: impl Into<PathBuf>) -> Result<Self, crate::store::Error> {
+    fn open_anew(
+        folder: impl Into<PathBuf>,
+    ) -> impl std::future::Future<Output = Result<Self, crate::store::Error>> {
         let folder = folder.into();
         shared::wait_until_closed(&folder);
-        Self::open(folder).await
+        Self::open(folder)
     }
 
     /// Open the store in `folder`, which is made if it is not there. If this process has it open already, this is a
