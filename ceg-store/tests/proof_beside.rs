@@ -11,9 +11,9 @@ use ceg_store::{
     log::Change as Fact,
     sim::{
         harness::{faults, power_cuts, power_cuts_in, Change, Ledger, Plan, Report, Seen, Subject},
-        Rng, SimFiles,
+        SimFiles,
     },
-    store::Text,
+    store::{Broke, Text},
     types::{Id, Put},
     Error, Result,
 };
@@ -61,7 +61,7 @@ impl Beside {
         all: &Mutex<BTreeMap<Id, Voice>>,
         at: &AtomicU32,
     ) -> Result<()> {
-        let mut rng = Rng(self.seed);
+        let mut rng = seeded(self.seed);
         for commit in 1..=self.changes {
             let from = files.operations();
             // enough for some segments first; then every third change erases
@@ -69,19 +69,24 @@ impl Beside {
                 let live: Vec<_> = s.feed(0, usize::MAX)?.into_iter().filter(|h| !h.erased).collect();
                 let now = at.load(SeqCst);
                 let of_it: Vec<_> = live.iter().filter(|h| h.at.segment == now).collect();
-                let Some(row) = of_it.first().copied().or(live.first()).map(|h| h.row) else {
+                let Some((row, one)) = of_it.first().copied().or(live.first()).map(|h| (h.row, h.statement)) else {
                     ledger.begin(vec![]);
                     ledger.shown(commit);
                     continue;
                 };
+                // every second time one statement alone
+                let alone = commit % 6 == 0;
                 let mut gone = vec![];
-                for (statement, v) in all.lock().unwrap().iter_mut().filter(|v| v.1.row == row && v.1.erased.is_none())
-                {
+                let goes = |s: &Id, v: &Voice| v.row == row && v.erased.is_none() && (!alone || *s == one);
+                for (statement, v) in all.lock().unwrap().iter_mut().filter(|(s, v)| goes(s, v)) {
                     v.erased = Some(commit);
                     gone.push(Change::Erase(voice_name(statement)));
                 }
                 ledger.begin(gone);
-                s.erase(&row)?;
+                match alone {
+                    true => _ = s.erase_voice(&one)?,
+                    false => _ = s.erase(&row)?,
+                }
                 let to = files.operations();
                 let touched = files.touched(from..to);
                 let wrote = |name: &str| touched.iter().any(|t| t.1 == name);
@@ -108,6 +113,12 @@ impl Beside {
                 s.put(&puts)?;
             }
             ledger.shown(commit);
+            if commit % 4 == 0 {
+                // no part of the ledger: proofs may be lost
+                let mut held = s.feed(0, usize::MAX)?;
+                held.retain(|h| !h.erased);
+                set_some_proofs(s, &held.split_off(held.len().saturating_sub(4)), commit as u64)?;
+            }
         }
         Ok(())
     }
@@ -130,10 +141,12 @@ impl Beside {
                     assert!(v.erased.is_some(), "erased by nobody");
                     continue;
                 }
-                Text::Damaged => match s.is_stopped() {
-                    true => return Err(Error::Stopped),
-                    false => panic!("a statement is damaged"),
-                },
+                // an erasure that failed half way stops the store, and nothing else can do this to a statement
+                Text::Damaged => {
+                    let reason = s.is_stopped() && v.erased.is_some();
+                    assert!(reason, "a statement is damaged that nobody erases: {:?}, {:?}", held.at, s.index_news());
+                    return Err(Error::Stopped);
+                }
             };
             drop(all);
             if commit > *seen {
@@ -156,6 +169,8 @@ impl Subject for Beside {
         // an error of a thread beside is only right in a store with a fault
         let ends = |e: Error| match (e, s.is_stopped()) {
             (_, true) | (Error::Io(_) | Error::Full, _) => {}
+            // the index is given up only where the disk stays full: any other fault comes once, and it is made again
+            (Error::IndexBroken, _) if s.index_news().iter().any(|n| n.why == Broke::Full) => {}
             (e, false) => panic!("an error with no reason: {e}"),
         };
         std::thread::scope(|scope| {
