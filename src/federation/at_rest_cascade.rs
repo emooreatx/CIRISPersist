@@ -1,0 +1,1505 @@
+//! v4.14.0 (CIRISPersist#152, CEG 0.18 §10.1.4) — the self/family
+//! at-rest DEK cascade: encrypt-at-rest + per-recipient `key_grant`
+//! delivery for the [`CryptoTier::InvisibleEncrypted`] tier.
+//!
+//! # What this module owns
+//!
+//! - The **at-rest ciphertext envelope** format (the format/version
+//!   marker that makes a ciphertext body distinguishable from a
+//!   plaintext one on read) — [`AtRestEnvelope`].
+//! - The **persist content master key** ([`content_master_key`]) — how
+//!   persist retains the per-write DEK so it can serve
+//!   `get_blob_for_viewer` in the default tier (OQ-4). Hardware-rooted
+//!   HKDF over the secrets-store sealed seed under a distinct context,
+//!   with a software fallback honest about being software.
+//! - The **self-retention wrap** ([`wrap_dek_for_persist`] /
+//!   [`unwrap_dek_for_persist`]) — AES-256-GCM of the DEK under the
+//!   content master key.
+//!
+//! # What this module does NOT own
+//!
+//! - Recipient enumeration (`list_identity_occurrences_active` /
+//!   `list_families_for_member_active`) — the [`FederationDirectory`].
+//! - The v2 recipient wrap (`wrap_dek_for_recipient_v2`) — `ciris_crypto`.
+//! - Grant-row persistence — the [`BlobStorage`] at-rest grant methods.
+//! - Orchestration (enumerate → encrypt → wrap → record) — the
+//!   [`Engine`](crate::Engine) cascade method, which is the only place
+//!   that holds both the directory and the blob surface.
+//!
+//! All crypto routes through `ciris_crypto` (MISSION §1.4); persist
+//! never rolls its own. This module mirrors `src/secrets/crypto.rs`
+//! discipline — the secrets-store at-rest precedent.
+//!
+//! [`CryptoTier::InvisibleEncrypted`]: crate::federation::types::cohort_scope::CryptoTier::InvisibleEncrypted
+//! [`FederationDirectory`]: crate::federation::FederationDirectory
+//! [`BlobStorage`]: crate::federation::blobs::BlobStorage
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+
+/// AES-256 key length (bytes). Mirrors `secrets::crypto::KEY_LEN`.
+pub const DEK_LEN: usize = 32;
+
+/// AES-GCM nonce length (bytes). Mirrors `secrets::crypto::NONCE_LEN`.
+pub const NONCE_LEN: usize = 12;
+
+/// Magic prefix of an [`AtRestEnvelope`]. A plaintext blob body that
+/// happens to begin with these bytes is vanishingly rare, and the
+/// authoritative ciphertext discriminator is the
+/// `federation_blob_key_grants` row anyway — this marker is the
+/// on-disk self-description so a body is decodable without external
+/// state. 8 bytes: `b"CRBLOB\x01\x00"` (CIRIS blob, format 1, reserved 0).
+pub const AT_REST_ENVELOPE_MAGIC: [u8; 8] = *b"CRBLOB\x01\x00";
+
+/// The reserved `recipient_key_id` for persist's own content-master
+/// self-retention grant row. Never a real federation key_id (the `__`
+/// sentinel shape is not a valid key).
+pub const PERSIST_SELF_RECIPIENT: &str = "__persist_self__";
+
+/// `wrap_algorithm` string for the persist self-retention row
+/// (AES-256-GCM of the DEK under the content master key). Distinct from
+/// the recipient v2 wrap string ([`WRAP_ALGORITHM_V2`]).
+pub const WRAP_ALGORITHM_CONTENT_MASTER: &str = "aes256_gcm_content_master";
+
+/// `wrap_algorithm` DB/wire string for a recipient v2 grant — the
+/// CEG §10.5.3 / §5.6.8.4 pinned payload string (underscored), matching
+/// `cirisnode::media_sharing::WrapAlgorithm::X25519MlKem768Aes256GcmHkdfSha256`.
+///
+/// v25.1.0 (CIRISPersist#582, CC 5.1 / CIRISVerify#234) — this string and
+/// `ciris_crypto::key_grant::KEY_GRANT_ALGORITHM_V2` are now **the same
+/// identifier**. They were not: verify's constant carried the hyphenated
+/// spelling until v11.1.0, when CC 5.1 (class rule CC 3.3.2) ratified the
+/// snake_case form as *the single wire identifier* and demoted the hyphenated
+/// one to a non-conformant alias that MUST be rejected and MUST NOT be
+/// normalized before comparison. Persist's column string was already
+/// conformant; the convergence is verify's constant moving to meet it. See
+/// [`crate::maintenance::vocabulary`] for how already-stored non-conformant
+/// values are retired (superseded, never rewritten).
+pub const WRAP_ALGORITHM_V2: &str = "x25519_mlkem768_aes256_gcm_hkdf_sha256";
+
+/// HKDF `context` (info string) for the content-at-rest master key.
+/// **Stable wire constant** — changing it re-derives a different master
+/// and orphans every at-rest blob encrypted under the old one. Distinct
+/// from `secrets-store-master-v1` so content keys and secret-store keys
+/// are domain-separated (BLOB_ENCRYPTION_AT_REST.md §4.3).
+pub const CONTENT_MASTER_CONTEXT: &str = "content-at-rest-master-v1";
+
+/// v43.0.0 (`FSD/BLOB_ENCRYPTION_AT_REST.md` §10.2) — **where the
+/// content-at-rest master comes from.**
+///
+/// [`content_master_key`] returns this rather than a bare key so the
+/// caller cannot lose the provenance on the way to
+/// `federation_content_master.key_kind`. A software master recorded as
+/// hardware would be a lie the schema is specifically shaped to prevent
+/// (`master_key_b64` is "present iff `key_kind='software'`").
+#[derive(Debug)]
+pub enum ContentMasterSource {
+    /// HKDF-derived from the platform's hardware-sealed seed under
+    /// [`CONTENT_MASTER_CONTEXT`]. **Deterministic** — re-derived on every
+    /// call from the same seed, so nothing is stored and there is no key
+    /// material in the database at all.
+    Hardware {
+        /// The 32-byte derived master. `Zeroizing` — scrubbed on drop.
+        key: zeroize::Zeroizing<[u8; 32]>,
+        /// Provenance for `federation_content_master.descriptor`.
+        descriptor: String,
+    },
+    /// No hardware-backed secure storage is reachable. The caller
+    /// generates and persists a software master and MUST record it as
+    /// `key_kind='software'` with `reason` in the descriptor.
+    ///
+    /// This is a clean, expected outcome on a no-TPM host — not an error.
+    /// It is a distinct variant rather than a silent fallback so that
+    /// "we are on software" is a decision the caller makes explicitly.
+    SoftwareFallback {
+        /// Why hardware was unavailable, verbatim, for the descriptor.
+        reason: String,
+    },
+}
+
+/// v50.0.0 (CIRISPersist#920) — the persisted `federation_content_master`
+/// row, verbatim: the authority on WHICH root this node uses (§10.2 — the
+/// row wins). Returned by
+/// [`BlobStorage::load_or_init_content_master_row`](crate::federation::BlobStorage::load_or_init_content_master_row)
+/// so a consumer that needs the root's KIND (the MLS-state opener) reads
+/// the same row the blob doors resolve, instead of re-deciding it.
+#[derive(Clone)]
+pub struct ContentMasterRow {
+    /// `"hardware"` | `"software"` (the V070 CHECK).
+    pub key_kind: String,
+    /// The 32-byte software master, base64 — present iff `key_kind='software'`.
+    /// `Zeroizing` (v50, #920 review): scrubbed on drop, as is every copy
+    /// persist makes of it. The driver's own row buffers and CIRISVerify's
+    /// internal `seed` / `derived` copies inside `derive_symmetric_key` are
+    /// outside persist's reach (filed upstream with CIRISVerify).
+    pub master_key_b64: Option<zeroize::Zeroizing<String>>,
+    /// Provenance string.
+    pub descriptor: String,
+}
+
+impl std::fmt::Debug for ContentMasterRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print the software master.
+        f.debug_struct("ContentMasterRow")
+            .field("key_kind", &self.key_kind)
+            .field(
+                "master_key_b64",
+                &self.master_key_b64.as_ref().map(|_| "<redacted>"),
+            )
+            .field("descriptor", &self.descriptor)
+            .finish()
+    }
+}
+
+/// v43.0.0 (§10.2) — **resolve the content-at-rest master key.**
+///
+/// This is the function `at_rest_cascade`'s module header has always
+/// pointed at and which, until now, did not exist: the header described
+/// "hardware-rooted HKDF over the secrets-store sealed seed under a
+/// distinct context, with a software fallback honest about being
+/// software", [`CONTENT_MASTER_CONTEXT`] was defined with **zero call
+/// sites**, and the backends generated a random software key instead. So
+/// the fallback was not a fallback — it was the only path, reached by
+/// default rather than by decision, while the doc asserted otherwise.
+///
+/// # The derivation
+///
+/// Same hardware-sealed seed as the secrets store, different HKDF
+/// `info` — per §4.3, "no new master-key root". CIRISVerify owns the KDF
+/// (`ciris_verify_core::derive_symmetric_key`); persist never implements
+/// it (MISSION §1.4).
+///
+/// # Why the persisted row still wins
+///
+/// A node that already has a `key_kind='software'` row keeps using it
+/// even once hardware becomes available. Re-deriving would orphan every
+/// blob sealed under the software master **and** the sealed content-KEM
+/// private halves, which are themselves sealed under this key. The same
+/// rule the content-KEM identity already states: the stable persisted
+/// material always wins. Migrating software → hardware is a re-wrap
+/// operation, not a re-derivation, and is out of scope here.
+///
+/// **Synchronous / blocking** (TPM + filesystem I/O) — call from
+/// `spawn_blocking`.
+#[must_use]
+pub fn content_master_key(create_seed_if_absent: bool) -> ContentMasterSource {
+    #[cfg(feature = "secrets")]
+    {
+        match crate::secrets::hardware::derive_hardware_content_master_key(create_seed_if_absent) {
+            // `derive_hardware_master_for_context` already asserts the length,
+            // but this is the boundary where a wrong length would become a
+            // silent truncation, so it is re-checked rather than assumed.
+            Ok((master, descriptor)) => {
+                // Scrubbed on drop (v50, #920 review).
+                let master = zeroize::Zeroizing::new(master);
+                match <[u8; 32]>::try_from(master.as_slice()) {
+                    Ok(key) => ContentMasterSource::Hardware {
+                        key: zeroize::Zeroizing::new(key),
+                        descriptor,
+                    },
+                    Err(_) => ContentMasterSource::SoftwareFallback {
+                        reason: format!(
+                            "verify derived a {}-byte content master, expected 32",
+                            master.len()
+                        ),
+                    },
+                }
+            }
+            Err(e) => ContentMasterSource::SoftwareFallback {
+                reason: format!("hardware content master unavailable: {e}"),
+            },
+        }
+    }
+    #[cfg(not(feature = "secrets"))]
+    {
+        let _ = create_seed_if_absent;
+        ContentMasterSource::SoftwareFallback {
+            reason: "built without the `secrets` feature — no hardware-sealed \
+                     seed is reachable, so no hardware-rooted content master \
+                     can be derived"
+                .to_owned(),
+        }
+    }
+}
+
+/// v62.6.1 (CIRISPersist#1329) — [`hardware_content_master_cached`] with the
+/// reason the derivation failed, where it failed: not hardware-backed, the
+/// seed absent, or the seed present and not deriving. The cached path used
+/// to map every failure to `None`, so a refusal could not say which.
+pub async fn hardware_content_master_cached_or_reason() -> Result<[u8; 32], String> {
+    static CACHE: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    if let Some(v) = CACHE.get() {
+        return Ok(*v);
+    }
+    // Re-derivation of a master in use: NEVER mint a seed (§11.7).
+    let derived = crate::host::rt::try_dispatch_blocking(|| match content_master_key(false) {
+        ContentMasterSource::Hardware { key, .. } => Ok(*key),
+        ContentMasterSource::SoftwareFallback { reason } => Err(reason),
+    })
+    .await
+    .map_err(|e| format!("the derivation did not finish: {e}"))
+    .and_then(|r| r);
+    match derived {
+        Ok(key) => remember_only_success(&CACHE, Some(key)).ok_or_else(String::new),
+        Err(reason) => Err(reason),
+    }
+}
+
+/// v62.6.1 (CIRISPersist#1329) — where the hardware-sealed seed is looked
+/// for: `$CIRIS_DATA_DIR/keyring`, resolved, or that the variable is unset.
+fn keyring_dir_note() -> String {
+    match std::env::var("CIRIS_DATA_DIR") {
+        Ok(d) if !d.is_empty() => {
+            let dir = std::path::PathBuf::from(d).join("keyring");
+            let shown = std::fs::canonicalize(&dir).unwrap_or(dir);
+            format!("looked in the keyring directory {}", shown.display())
+        }
+        _ => "CIRIS_DATA_DIR is not set, so no keyring directory was looked in".to_owned(),
+    }
+}
+
+/// §11.8 / I29 — **the cache remembers only success.** A transient TPM or
+/// filesystem failure (or a failed join) yields `None` for THIS call and
+/// leaves the cache empty, so the next call derives again. The second
+/// rebuild cached whatever the first derivation returned — `None` included —
+/// so one bad moment at boot made the corpus unavailable until restart.
+fn remember_only_success(
+    cache: &'static std::sync::OnceLock<[u8; 32]>,
+    derived: Option<[u8; 32]>,
+) -> Option<[u8; 32]> {
+    let key = derived?;
+    Some(*cache.get_or_init(|| key))
+}
+
+/// v43.0.0 (§11.8) — [`resolve_persisted_content_master`] with the hardware
+/// arm served from [`hardware_content_master_cached`]: ONE TPM + filesystem
+/// derivation per process instead of one per encrypted read and write. The
+/// backends call THIS; the sync resolver below is the software arm and the
+/// error vocabulary. (Ultrareview of `30fde79`: the cache existed with zero
+/// callers, so the perf fix its docstring described was not applied.)
+pub async fn resolve_persisted_content_master_cached(
+    key_kind: &str,
+    stored_b64: Option<&str>,
+) -> Result<[u8; 32], AtRestError> {
+    if key_kind == "hardware" {
+        return hardware_content_master_cached_or_reason()
+            .await
+            .map_err(|reason| {
+                AtRestError::Crypto(format!(
+                    "content master is recorded hardware-rooted but the hardware-sealed seed \
+                     cannot be reached on this host ({reason}; {}) — refusing to re-mint over a \
+                     corpus sealed under it (BLOB_ENCRYPTION_AT_REST.md §11.7)",
+                    keyring_dir_note()
+                ))
+            });
+    }
+    resolve_persisted_content_master(key_kind, stored_b64)
+}
+
+/// v43.0.0 (§10.2) — turn a persisted `federation_content_master` row into
+/// the 32-byte master, re-deriving when the row says hardware.
+///
+/// Shared by both SQL backends so the hardware/software decision cannot
+/// drift between them — the `#596` class (three axes silently ignored by
+/// one backend) is exactly what a per-backend copy of this would invite.
+///
+/// The row is the authority on WHICH root, never this function: a
+/// `software` row carries its key and is used verbatim; a `hardware` row
+/// carries no key and is re-derived from the sealed seed. That asymmetry
+/// is the schema's own (`master_key_b64` is "present iff
+/// `key_kind='software'`").
+///
+/// # Errors
+///
+/// A `hardware` row whose seed is no longer reachable is a HARD error, not
+/// a fallback. Silently minting a fresh software master there would leave
+/// every blob sealed under the old root undecryptable while reporting
+/// success — the failure mode this returns an error to avoid.
+pub fn resolve_persisted_content_master(
+    key_kind: &str,
+    master_key_b64: Option<&str>,
+) -> Result<[u8; 32], AtRestError> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    match (key_kind, master_key_b64) {
+        ("software", Some(b64)) => {
+            // Scrubbed on drop (v50, #920 review); the returned array is the
+            // caller's copy, as the `[u8; 32]` signature has always made it.
+            let raw = zeroize::Zeroizing::new(
+                B64.decode(b64)
+                    .map_err(|e| AtRestError::Crypto(format!("content-master b64: {e}")))?,
+            );
+            <[u8; 32]>::try_from(raw.as_slice()).map_err(|_| {
+                AtRestError::Crypto(format!(
+                    "content master is {} bytes, expected 32",
+                    raw.len()
+                ))
+            })
+        }
+        ("hardware", _) => match content_master_key(false) {
+            ContentMasterSource::Hardware { key, .. } => Ok(*key),
+            ContentMasterSource::SoftwareFallback { reason } => Err(AtRestError::Crypto(format!(
+                "content master is recorded hardware-rooted but the hardware-sealed seed \
+                 is unreachable ({reason}; {}); everything sealed under it — including the \
+                 content-KEM private halves — cannot be decrypted without it. Refusing to \
+                 mint a replacement, which would report success over an unreadable corpus",
+                keyring_dir_note()
+            ))),
+        },
+        ("software", None) => Err(AtRestError::Crypto(
+            "content master row says software but carries no key bytes".to_owned(),
+        )),
+        (other, _) => Err(AtRestError::Crypto(format!(
+            "content master row has unknown key_kind {other:?}"
+        ))),
+    }
+}
+
+/// Error from the at-rest cascade crypto helpers.
+#[derive(Debug, thiserror::Error)]
+pub enum AtRestError {
+    /// A `ciris_crypto` primitive failed (RNG, AES-GCM, HKDF).
+    #[error("at-rest crypto: {0}")]
+    Crypto(String),
+    /// The stored body is not a well-formed [`AtRestEnvelope`] (bad
+    /// magic, truncated).
+    #[error("at-rest envelope decode: {0}")]
+    Decode(String),
+    /// A key/nonce/DEK had the wrong length.
+    #[error("at-rest invalid length: {0}")]
+    InvalidLength(String),
+    /// v47.1.0 (CIRISPersist#842) — the AEAD tag on the BODY did not verify.
+    /// Produced ONLY by [`open_aad`] (and so [`open`]): the reader was
+    /// authorized and held the DEK (#831 — this comes after authorization),
+    /// and the bytes did not open. Almost always an associated-data mismatch
+    /// (the reader rebuilt different binding inputs than the writer sealed
+    /// under), otherwise a tampered body. Distinct from [`Self::Crypto`],
+    /// which is a key/RNG failure — a DEK that will not unwrap is a grant
+    /// problem, not this.
+    #[error("at-rest seal did not open: {0}")]
+    SealDidNotOpen(String),
+}
+
+/// The self-describing at-rest ciphertext envelope.
+///
+/// Wire layout (the bytes stored as the `federation_blobs` inline body,
+/// and the bytes the at-rest SHA-256 is computed over):
+///
+/// ```text
+/// magic[8] ‖ nonce[12] ‖ aes256_gcm_ciphertext_and_tag[..]
+/// ```
+///
+/// The AES-256-GCM ciphertext (with its appended 16-byte tag, per
+/// `ciris_crypto::aes_gcm::encrypt`) covers the *plaintext* blob body
+/// under the per-write DEK and `nonce`.
+///
+/// #831 — a seal made with associated data ([`seal_aad`]) has the SAME
+/// layout: the data is authenticated by the tag and is not on disk. Nothing
+/// in the envelope says whether data was bound; the reader either presents
+/// it or the open fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AtRestEnvelope {
+    /// The GCM nonce the body was sealed under (12 bytes).
+    pub nonce: [u8; NONCE_LEN],
+    /// `ciphertext ‖ tag` from `ciris_crypto::aes_gcm::encrypt`.
+    pub ciphertext: Vec<u8>,
+}
+
+impl AtRestEnvelope {
+    /// Encode to the on-disk byte layout (`magic ‖ nonce ‖ ciphertext`).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(AT_REST_ENVELOPE_MAGIC.len() + NONCE_LEN + self.ciphertext.len());
+        out.extend_from_slice(&AT_REST_ENVELOPE_MAGIC);
+        out.extend_from_slice(&self.nonce);
+        out.extend_from_slice(&self.ciphertext);
+        out
+    }
+
+    /// Parse the on-disk byte layout. Returns [`AtRestError::Decode`] on
+    /// a bad magic or a truncated header.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, AtRestError> {
+        let header = AT_REST_ENVELOPE_MAGIC.len() + NONCE_LEN;
+        if bytes.len() < header {
+            return Err(AtRestError::Decode(format!(
+                "body is {} bytes, shorter than the {header}-byte envelope header",
+                bytes.len()
+            )));
+        }
+        if bytes[..AT_REST_ENVELOPE_MAGIC.len()] != AT_REST_ENVELOPE_MAGIC {
+            return Err(AtRestError::Decode(
+                "body does not carry the at-rest envelope magic prefix".into(),
+            ));
+        }
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce.copy_from_slice(&bytes[AT_REST_ENVELOPE_MAGIC.len()..header]);
+        Ok(Self {
+            nonce,
+            ciphertext: bytes[header..].to_vec(),
+        })
+    }
+
+    /// True iff `bytes` begins with the at-rest envelope magic — a cheap
+    /// on-read discriminator for "is this body encrypted-at-rest?".
+    pub fn has_magic(bytes: &[u8]) -> bool {
+        bytes.len() >= AT_REST_ENVELOPE_MAGIC.len()
+            && bytes[..AT_REST_ENVELOPE_MAGIC.len()] == AT_REST_ENVELOPE_MAGIC
+    }
+}
+
+/// Generate a fresh 32-byte per-write DEK via `ciris_crypto::random`.
+pub fn fresh_dek() -> Result<[u8; DEK_LEN], AtRestError> {
+    let v = ciris_crypto::random::bytes(DEK_LEN)
+        .map_err(|e| AtRestError::Crypto(format!("random: {e}")))?;
+    let mut dek = [0u8; DEK_LEN];
+    if v.len() != DEK_LEN {
+        return Err(AtRestError::Crypto(format!(
+            "random returned {} bytes",
+            v.len()
+        )));
+    }
+    dek.copy_from_slice(&v);
+    Ok(dek)
+}
+
+/// The AES-256-GCM authentication tag appended to every envelope's
+/// ciphertext (`ciris_crypto::aes_gcm::encrypt` returns `ct ‖ tag`).
+pub const AES_GCM_TAG_LEN: usize = 16;
+
+/// #832 (`BLOB_ENCRYPTION_AT_REST.md` §12.1) — bytes an [`AtRestEnvelope`]
+/// adds over its plaintext: `magic[8] ‖ nonce[12] ‖ … ‖ tag[16]`. The one
+/// constant the chunk floor uses to refuse a chunk row whose declared
+/// plaintext size contradicts its stored body (§12.3).
+pub const AT_REST_ENVELOPE_OVERHEAD: usize =
+    AT_REST_ENVELOPE_MAGIC.len() + NONCE_LEN + AES_GCM_TAG_LEN;
+
+/// The plaintext length an envelope of `stored_len` bytes carries, or
+/// `None` if `stored_len` is shorter than the envelope overhead (not an
+/// envelope at all).
+#[must_use]
+pub fn sealed_plaintext_len(stored_len: u64) -> Option<u64> {
+    stored_len.checked_sub(AT_REST_ENVELOPE_OVERHEAD as u64)
+}
+
+/// AES-256-GCM-encrypt `plaintext` under `dek` with a fresh random
+/// nonce, returning the self-describing [`AtRestEnvelope`].
+///
+/// `aad` — caller-supplied associated data (#831, §11.2 (7)), folded into
+/// the GCM tag by [`seal_aad`] and never stored: the envelope opens only for
+/// a reader presenting the same bytes to [`open`]. `None` is the AAD-empty
+/// seal, byte-identical to every row sealed before #831. I40 pins the
+/// binding. Crypto routes through `ciris_crypto` only — this must NOT reach
+/// for `ring` directly.
+pub fn seal(
+    dek: &[u8; DEK_LEN],
+    plaintext: &[u8],
+    aad: Option<&[u8]>,
+) -> Result<AtRestEnvelope, AtRestError> {
+    seal_aad(dek, aad, plaintext)
+}
+
+/// AES-256-GCM-decrypt an [`AtRestEnvelope`] under `dek`, returning the
+/// plaintext blob body. GCM auth-tag failure is an
+/// [`AtRestError::Crypto`].
+///
+/// `aad` — the associated data the envelope was sealed under (#831); the
+/// same bytes or the open fails. `None` for a seal made without any.
+pub fn open(
+    dek: &[u8; DEK_LEN],
+    envelope: &AtRestEnvelope,
+    aad: Option<&[u8]>,
+) -> Result<Vec<u8>, AtRestError> {
+    open_aad(dek, aad, envelope)
+}
+
+/// [`seal`] with **associated data** (#831, `BLOB_ENCRYPTION_AT_REST.md`
+/// §11.2 (7)).
+///
+/// When `aad` is present it is folded into the AES-256-GCM tag through
+/// `ciris_crypto::aes_gcm::encrypt_aad`, so the envelope opens only for a
+/// reader presenting the same bytes to [`open_aad`]. The data is NOT part of
+/// the envelope and is never stored — that is the point: the caller binds
+/// the ciphertext to something it holds elsewhere (a referencing row's
+/// author and signed instant), and a ciphertext lifted onto another row
+/// does not open there. `None` is exactly [`seal`]: the on-disk format is
+/// unchanged and an AAD-less seal stays byte-compatible with every existing
+/// row. (`Some(b"")` is equivalent to `None` — the verify crate pins
+/// `encrypt_aad(.., b"", ..)` byte-identical to `encrypt`.)
+pub fn seal_aad(
+    dek: &[u8; DEK_LEN],
+    aad: Option<&[u8]>,
+    plaintext: &[u8],
+) -> Result<AtRestEnvelope, AtRestError> {
+    let nv = ciris_crypto::random::bytes(NONCE_LEN)
+        .map_err(|e| AtRestError::Crypto(format!("random nonce: {e}")))?;
+    let mut nonce = [0u8; NONCE_LEN];
+    nonce.copy_from_slice(&nv);
+    let Some(aad) = aad else {
+        // No associated data: the AAD-empty primitive, byte-identical to
+        // `encrypt_aad(.., b"", ..)` (pinned by the verify crate).
+        let ciphertext = ciris_crypto::aes_gcm::encrypt(dek, &nonce, plaintext)
+            .map_err(|e| AtRestError::Crypto(format!("aes-gcm seal: {e}")))?;
+        return Ok(AtRestEnvelope { nonce, ciphertext });
+    };
+    let ciphertext = ciris_crypto::aes_gcm::encrypt_aad(dek, &nonce, aad, plaintext)
+        .map_err(|e| AtRestError::Crypto(format!("aes-gcm seal under associated data: {e}")))?;
+    Ok(AtRestEnvelope { nonce, ciphertext })
+}
+
+/// [`open`] with **associated data** (#831, §11.3 (5)): the reader's `aad`
+/// must be the bytes the seal was bound to, or the tag does not verify.
+/// `None` is exactly [`open`] — which is also why a seal bound to data does
+/// not open for a reader presenting none, and an AAD-less seal does not open
+/// for a reader presenting some: the two entry points refuse each other's
+/// ciphertext by construction (asserted in the verify crate).
+///
+/// A wrong AAD is indistinguishable from a tampered body, and this does not
+/// try to distinguish them: the [`AtRestError::Crypto`] says the bytes did
+/// not belong to the row they arrived on, and names neither the data nor
+/// what it bound.
+pub fn open_aad(
+    dek: &[u8; DEK_LEN],
+    aad: Option<&[u8]>,
+    envelope: &AtRestEnvelope,
+) -> Result<Vec<u8>, AtRestError> {
+    let Some(aad) = aad else {
+        return ciris_crypto::aes_gcm::decrypt(dek, &envelope.nonce, &envelope.ciphertext)
+            .map_err(|e| AtRestError::SealDidNotOpen(format!("aes-gcm open: {e}")));
+    };
+    ciris_crypto::aes_gcm::decrypt_aad(dek, &envelope.nonce, aad, &envelope.ciphertext).map_err(
+        |e| {
+            AtRestError::SealDidNotOpen(format!(
+                "aes-gcm open under associated data refused ({e}): the viewer was authorized, \
+                 but the bytes did not belong to the row they arrived on — the body was altered, \
+                 or it was not sealed under the data this reader presented"
+            ))
+        },
+    )
+}
+
+/// v53.0.0 (CIRISPersist#969, §12.12) — [`seal_aad`] under a nonce the
+/// CALLER derived: the STREAM nonce of CC 5.3.3.1
+/// ([`stream_nonce`](crate::federation::stream_seal::stream_nonce)), never a
+/// random one. The envelope's byte layout is unchanged (`magic ‖ nonce ‖
+/// ciphertext‖tag`); the nonce is stored and every reader recomputes it and
+/// refuses a mismatch. Crate-private: a deterministic nonce is safe only
+/// where the caller owns the counter (the chunk cascade, single sender).
+pub(crate) fn seal_aad_at_nonce(
+    dek: &[u8; DEK_LEN],
+    nonce: [u8; NONCE_LEN],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<AtRestEnvelope, AtRestError> {
+    let ciphertext = ciris_crypto::aes_gcm::encrypt_aad(dek, &nonce, aad, plaintext)
+        .map_err(|e| AtRestError::Crypto(format!("aes-gcm seal under associated data: {e}")))?;
+    Ok(AtRestEnvelope { nonce, ciphertext })
+}
+
+/// v47.1.0 (CIRISPersist#842) — the ONE mapping from a body-open failure to
+/// [`BlobError::SealDidNotOpen`](crate::federation::BlobError::SealDidNotOpen),
+/// used at every read site that opens a blob body. Every other
+/// [`AtRestError`] goes to the site's own mapper, unchanged. Before this a
+/// consumer told "did not open" from "may not read" by matching persist's
+/// prose (`msg.contains("decrypt")`), and a reword upstream would have
+/// silently dropped every AAD mismatch into the generic arm.
+pub(crate) fn open_err<'a>(
+    at_rest_sha256: &'a [u8; 32],
+    fallback: fn(AtRestError) -> crate::federation::BlobError,
+) -> impl Fn(AtRestError) -> crate::federation::BlobError + 'a {
+    move |e| match e {
+        AtRestError::SealDidNotOpen(_) => crate::federation::BlobError::SealDidNotOpen {
+            sha256_hex: hex::encode(at_rest_sha256),
+        },
+        other => fallback(other),
+    }
+}
+
+/// Wrap `dek` under the persist content master key for self-retention.
+///
+/// Returns base64 of `nonce(12) ‖ aes256_gcm(content_master, dek)` — the
+/// `wrapped_dek` column value for the `__persist_self__` grant row. This
+/// is how persist recovers the DEK to serve `get_blob_for_viewer` in the
+/// default tier without storing the DEK plaintext (OQ-4).
+pub fn wrap_dek_for_persist(
+    content_master: &[u8; DEK_LEN],
+    dek: &[u8; DEK_LEN],
+) -> Result<String, AtRestError> {
+    let nv = ciris_crypto::random::bytes(NONCE_LEN)
+        .map_err(|e| AtRestError::Crypto(format!("random nonce: {e}")))?;
+    let mut nonce = [0u8; NONCE_LEN];
+    nonce.copy_from_slice(&nv);
+    let ct = ciris_crypto::aes_gcm::encrypt(content_master, &nonce, dek)
+        .map_err(|e| AtRestError::Crypto(format!("aes-gcm wrap dek: {e}")))?;
+    let mut out = Vec::with_capacity(NONCE_LEN + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(B64.encode(out))
+}
+
+/// Reverse [`wrap_dek_for_persist`]: recover the DEK from the
+/// `__persist_self__` grant's base64 `wrapped_dek` using the content
+/// master key.
+pub fn unwrap_dek_for_persist(
+    content_master: &[u8; DEK_LEN],
+    wrapped_dek_b64: &str,
+) -> Result<[u8; DEK_LEN], AtRestError> {
+    let raw = B64
+        .decode(wrapped_dek_b64)
+        .map_err(|e| AtRestError::Decode(format!("self-wrap base64: {e}")))?;
+    if raw.len() < NONCE_LEN {
+        return Err(AtRestError::Decode(format!(
+            "self-wrap is {} bytes, shorter than the {NONCE_LEN}-byte nonce",
+            raw.len()
+        )));
+    }
+    let mut nonce = [0u8; NONCE_LEN];
+    nonce.copy_from_slice(&raw[..NONCE_LEN]);
+    let pt = ciris_crypto::aes_gcm::decrypt(content_master, &nonce, &raw[NONCE_LEN..])
+        .map_err(|e| AtRestError::Crypto(format!("aes-gcm unwrap dek: {e}")))?;
+    if pt.len() != DEK_LEN {
+        return Err(AtRestError::InvalidLength(format!(
+            "unwrapped DEK is {} bytes, expected {DEK_LEN}",
+            pt.len()
+        )));
+    }
+    let mut dek = [0u8; DEK_LEN];
+    dek.copy_from_slice(&pt);
+    Ok(dek)
+}
+
+/// Wrap `dek` to one recipient's content-encryption pubkeys via
+/// `wrap_algorithm: v2` (`ciris_crypto::key_grant::wrap_dek_for_recipient_v2`).
+///
+/// `x25519_base64` (32-byte raw) and `ml_kem_768_base64` (1184-byte raw)
+/// are the recipient's [`EncryptionPubkeys`](crate::federation::types::EncryptionPubkeys).
+/// Returns the `KeyGrantWrapV2` JSON envelope — the exact shape
+/// `wheel_key_grant::wrap_dek_for_recipient_v2_json` produces, so the
+/// PyO3 unwrap surface round-trips it.
+///
+/// # The `"algorithm"` label and CC 5.1 (CIRISPersist#582)
+///
+/// This envelope's `"algorithm"` field is the ONE place persist writes
+/// `ciris_crypto::key_grant::KEY_GRANT_ALGORITHM_V2` into durable bytes: the
+/// envelope is stored verbatim as `federation_blob_key_grants.wrapped_dek`
+/// (and the community-DEK member-grant column). Verify's v11.1.0 re-spelling
+/// therefore means grants written before that pin carry the hyphenated,
+/// now-non-conformant form at rest.
+///
+/// Those rows are **not** in scope for
+/// [`crate::maintenance::vocabulary`]'s supersede sweep, and deliberately so:
+/// they are unsigned substrate state, not attestations, so there is no
+/// signature to desync and no `supersedes` chain to hang a retirement on — and
+/// the label is descriptive metadata about an AEAD ciphertext that persist's
+/// own unwrap path never reads (`unwrap_dek_v2_json` consumes only the four
+/// `*_b64` fields). Re-labelling a stored wrap would change bytes nobody
+/// verifies to satisfy a rule nobody applies here.
+///
+/// A CONSUMER that does compare the stored label must use verify's sanctioned
+/// `key_grant_algorithm_v2_accepts(candidate, accept_legacy_hyphenated =
+/// true)` while draining pre-v11.1.0 wraps — the escape hatch CC 5.1 supplies
+/// for exactly this — and MUST NOT normalize the separator, which would make
+/// the two identifiers compare equal and defeat the rule. The permanent fix on
+/// that plane is a re-wrap (a fresh DEK cascade), not a relabel.
+pub fn wrap_dek_v2(
+    x25519_base64: &str,
+    ml_kem_768_base64: &str,
+    dek: &[u8; DEK_LEN],
+) -> Result<String, AtRestError> {
+    let x_pub_v = B64
+        .decode(x25519_base64)
+        .map_err(|e| AtRestError::Decode(format!("recipient x25519 base64: {e}")))?;
+    let x_pub: [u8; 32] = x_pub_v.try_into().map_err(|v: Vec<u8>| {
+        AtRestError::InvalidLength(format!("x25519 pubkey is {} bytes, expected 32", v.len()))
+    })?;
+    let ml_kem_pub = B64
+        .decode(ml_kem_768_base64)
+        .map_err(|e| AtRestError::Decode(format!("recipient ml-kem base64: {e}")))?;
+
+    let wrap = ciris_crypto::key_grant::wrap_dek_for_recipient_v2(&x_pub, &ml_kem_pub, dek)
+        .map_err(|e| AtRestError::Crypto(format!("key_grant v2 wrap: {e}")))?;
+
+    let envelope = serde_json::json!({
+        "algorithm": ciris_crypto::key_grant::KEY_GRANT_ALGORITHM_V2,
+        "ephemeral_x25519_public_key_b64": B64.encode(wrap.ephemeral_x25519_public_key),
+        "ml_kem_ciphertext_b64": B64.encode(&wrap.ml_kem_ciphertext),
+        "nonce_b64": B64.encode(wrap.nonce),
+        "ciphertext_b64": B64.encode(&wrap.ciphertext),
+    });
+    serde_json::to_string(&envelope)
+        .map_err(|e| AtRestError::Crypto(format!("v2 envelope encode: {e}")))
+}
+
+/// #848 (§13, §17) — **open a `KeyGrantWrapV2` JSON envelope with THIS
+/// node's content-KEM private halves**: the recipient-decrypt path V073
+/// stored the sealed privates for. The inverse of [`wrap_dek_v2`] for the
+/// one recipient this node is. Reads the four `*_b64` members and refuses a
+/// non-v2 `algorithm` through verify's sanctioned comparison, exactly as the
+/// FFI unwrap does (`key_grant_algorithm_v2_accepts(token, false)`).
+pub fn unwrap_dek_v2_json(
+    private: &crate::federation::identity_aggregate::ContentKemPrivate,
+    wrap_json: &str,
+) -> Result<[u8; DEK_LEN], AtRestError> {
+    use ciris_crypto::key_grant::key_grant_algorithm_v2_accepts;
+    let v: serde_json::Value = serde_json::from_str(wrap_json)
+        .map_err(|e| AtRestError::Decode(format!("v2 envelope decode: {e}")))?;
+    let algorithm = v
+        .get("algorithm")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| AtRestError::Decode("v2 envelope: missing algorithm".into()))?;
+    if !key_grant_algorithm_v2_accepts(algorithm) {
+        return Err(AtRestError::Crypto(format!(
+            "v2 envelope: algorithm {algorithm:?} is not the v2 hybrid wrap identifier"
+        )));
+    }
+    let field = |name: &str| -> Result<Vec<u8>, AtRestError> {
+        let s = v
+            .get(name)
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| AtRestError::Decode(format!("v2 envelope: missing {name}")))?;
+        B64.decode(s)
+            .map_err(|e| AtRestError::Decode(format!("v2 envelope {name}: {e}")))
+    };
+    let eph: [u8; 32] = field("ephemeral_x25519_public_key_b64")?
+        .try_into()
+        .map_err(|v: Vec<u8>| {
+            AtRestError::InvalidLength(format!("ephemeral x25519 is {} bytes", v.len()))
+        })?;
+    let nonce: [u8; 12] = field("nonce_b64")?
+        .try_into()
+        .map_err(|v: Vec<u8>| AtRestError::InvalidLength(format!("nonce is {} bytes", v.len())))?;
+    let wrap = ciris_crypto::key_grant::KeyGrantWrapV2 {
+        ephemeral_x25519_public_key: eph,
+        ml_kem_ciphertext: field("ml_kem_ciphertext_b64")?,
+        nonce,
+        ciphertext: field("ciphertext_b64")?,
+    };
+    let dek = ciris_crypto::key_grant::unwrap_dek_v2(
+        &private.x25519_priv,
+        &private.ml_kem_768_priv,
+        &private.ml_kem_768_pub,
+        &wrap,
+    )
+    .map_err(|e| AtRestError::Crypto(format!("key_grant v2 unwrap: {e}")))?;
+    dek.as_slice()
+        .try_into()
+        .map_err(|_| AtRestError::InvalidLength(format!("unwrapped DEK is {} bytes", dek.len())))
+}
+
+/// The recipient-resolution + DEK-wrap + grant-record orchestration for
+/// the [`CryptoTier::InvisibleEncrypted`] tier. Generic over a backend
+/// that is **both** a [`FederationDirectory`] (recipient enumeration)
+/// and a [`BlobStorage`] (ciphertext + grant persistence) — i.e. the
+/// concrete `PostgresBackend` / `SqliteBackend`. The [`Engine`] calls
+/// this on the matched backend arm.
+///
+/// [`CryptoTier::InvisibleEncrypted`]: crate::federation::types::cohort_scope::CryptoTier::InvisibleEncrypted
+/// [`FederationDirectory`]: crate::federation::FederationDirectory
+/// [`BlobStorage`]: crate::federation::blobs::BlobStorage
+/// [`Engine`]: crate::Engine
+pub mod orchestrate {
+    use super::*;
+    use crate::federation::blobs::{
+        BlobBody, BlobError, BlobStorage, MemberGrant, RosterPartition,
+    };
+
+    use crate::federation::types::EncryptionPubkeys;
+    use crate::federation::FederationDirectory;
+    use sha2::Digest;
+
+    /// Outcome of an [`encrypt_and_cascade`] write.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CascadeResult {
+        /// The at-rest content address (SHA-256 of the stored ciphertext
+        /// envelope) — the handle a later
+        /// [`get_blob_for_viewer`](read_for_viewer) read targets.
+        pub at_rest_sha256: [u8; 32],
+        /// Recipient occurrence key_ids that received a v2 grant.
+        pub granted: Vec<String>,
+        /// Active recipient occurrence key_ids **fail-secure excluded**
+        /// because they carried no valid `encryption_pubkeys` (§10.1.4).
+        /// They get NO grant — the content stays unreachable to them
+        /// until they register keys; never a plaintext fallback.
+        pub excluded: Vec<String>,
+        /// #843 (§12.11, I54) — the same fan-out by roster MEMBER: for
+        /// `self` the owner identity alone, for `family` the family roster
+        /// minus effective removals. The only view that names a member with
+        /// no active occurrence.
+        pub roster: RosterPartition,
+    }
+
+    impl CascadeResult {
+        /// #843 — can NOBODY read what was just written? A roster fact:
+        /// no member holds a grant.
+        #[must_use]
+        pub fn readable_by_nobody(&self) -> bool {
+            self.roster.readable_by_nobody()
+        }
+    }
+
+    fn map_at_rest_err(e: AtRestError) -> BlobError {
+        BlobError::Backend(format!("at-rest cascade crypto: {e}"))
+    }
+
+    /// Outcome of a retroactive-ADD walk (`Engine::rekey_self_occurrence_add` /
+    /// `Engine::rekey_family_member_add`, v62.0.3: a content-grant walk).
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct RekeyResult {
+        /// Distinct at-rest blobs in the cohort-visibility set (the blobs
+        /// the existing cohort already holds grants on, in this scope).
+        pub blobs_scanned: usize,
+        /// `(newcomer_occurrence_key_id, grants_added)` — the count of NEW
+        /// grant rows written for each newcomer (re-running is idempotent:
+        /// a grant already present is a no-op and not counted).
+        pub granted: Vec<(String, usize)>,
+        /// Newcomer occurrence key_ids **fail-secure excluded** for lacking
+        /// valid `encryption_pubkeys`. They receive NO grant on ANY blob
+        /// in the set; the caller emits `hard_case:recipient_excluded`.
+        pub excluded: Vec<String>,
+        /// #848 §14 — the blobs on which at least one NEW grant was written,
+        /// in walk order. Each is a content-axis `KeyGrant` set the caller
+        /// must emit (the full set, re-read), or the newcomer's remote node
+        /// never receives the key for historical bytes (CIRISPersist#850).
+        pub changed_blobs: Vec<[u8; 32]>,
+        /// v53.0.0 (CIRISPersist#969) — the stream epochs `(stream_id,
+        /// epoch, group_key_id)` this node sealed on which a NEW grant was
+        /// written: each a stream-axis `KeyGrant` set the caller emits. A
+        /// newcomer to a stream-keyed file costs one wrap per epoch, not one
+        /// per chunk.
+        pub changed_streams: Vec<(String, u64, String)>,
+    }
+
+    /// Why a device re-wrap could not give the device an epoch the member
+    /// holds a grant on (CC 5.1 P4 `ContentMiss`, fail-honest). Each reason
+    /// asks something different of the host.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum EpochMissReason {
+        /// This node minted the epoch and has since destroyed its key
+        /// material (the state row stands, the wrap is NULL): the content is
+        /// gone by policy and no one can recover the DEK.
+        Destroyed,
+        /// This node's own key minted the epoch and its self-retention row is
+        /// gone without a destroy — local loss. Escalate: nothing on the mesh
+        /// can re-wrap it (a backend that does not know its own key cannot
+        /// tell its epochs from a peer's, and reports this, not the benign
+        /// reason).
+        LostLocally,
+        /// Another node minted the epoch; this node knows it only through the
+        /// member's wrap. Expected: the MINTER re-wraps it to the device when
+        /// the device's owner-binding reaches it
+        /// ([`rewrap_own_epochs_to_member_devices`]), and its signed
+        /// `KeyGrant` set is what carries the wrap (§11).
+        MintedElsewhere,
+    }
+
+    impl EpochMissReason {
+        /// Stable token for logs and the FFI summary.
+        #[must_use]
+        pub fn as_str(self) -> &'static str {
+            match self {
+                EpochMissReason::Destroyed => "destroyed",
+                EpochMissReason::LostLocally => "lost_locally",
+                EpochMissReason::MintedElsewhere => "minted_elsewhere",
+            }
+        }
+    }
+
+    /// v43.0.0 (`BLOB_ENCRYPTION_AT_REST.md` §11.2) — **THE write door**, as
+    /// a free function so the Engine and the PyO3 surface share one body
+    /// rather than two copies that can drift.
+    ///
+    /// Store `plaintext` at `cohort_scope`. The tier is resolved from the
+    /// DIRECTORY ([`resolve_write_tier`](super::resolve_write_tier)); the
+    /// caller never supplies it and never supplies sealed bytes:
+    /// - **Plaintext** (commons, an AUTHORIZED infrastructure community — CC
+    ///   4.4.3.2.1 — or a `public` room, CC 3.2) → stored as given, the
+    ///   holding claim placed at `federation` in the same transaction, row
+    ///   records the scope;
+    /// - **InvisibleEncrypted** (`self` / `family`) → the self/family cascade:
+    ///   fresh DEK, wrapped to every active occurrence. The owner (self) or
+    ///   family key rides in `community_key_id`'s slot;
+    /// - **CommunityDek** → the community cascade under the current epoch
+    ///   DEK, wrapped to every active member.
+    ///
+    /// v55.0.0 (CIRISPersist#989, CC 3.1.3.3) — at both sealed tiers the
+    /// cascade then announces this node's holding claim through
+    /// [`emit_holding_claim`](crate::federation::holding_claim::emit_holding_claim),
+    /// placed at the content's own scope (`self`, the family, the room) and
+    /// therefore reaching only the cohort. A node not in that cohort (an
+    /// unclaimed node, a server-class occurrence holding its owner's `self`
+    /// content) stores the bytes and claims nothing.
+    ///
+    /// There is no other consumer-reachable write that accepts an encrypted
+    /// cohort. The commons doors record `federation` by construction and
+    /// cannot be pointed at a private cohort. That is what makes §11.10 I1
+    /// true rather than checked.
+    ///
+    /// `aad` (#831, §11.2 (7)) — caller-supplied associated data, bound into
+    /// the seal at both encrypted tiers and NEVER stored; the reader presents
+    /// the same bytes to [`read_any_for_viewer`] or the open fails. What it
+    /// binds is whatever the caller holds beside the blob — a chat row's
+    /// author, signed instant and epoch — so a ciphertext lifted onto another
+    /// row does not open there. `Some(aad)` at a plaintext tier is refused
+    /// (`InvalidArgument`): nothing to bind it to, and dropping it would leave
+    /// the caller believing in a binding that does not exist.
+    ///
+    /// `pqc` — CIRISPersist#851 §20.5: a classical-only claim is confined to
+    /// local tier (CC 5.3.2.4.3.1); with a LocalSigner the claim is
+    /// hybrid-signed so peers admit it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn put_blob_scoped<B>(
+        _backend: &B,
+        _local: &crate::signing::LocalSigner,
+        _cohort_scope: &str,
+        _community_key_id: Option<&str>,
+        _plaintext: &[u8],
+        _media_type: Option<&str>,
+        _aad: Option<&[u8]>,
+    ) -> Result<crate::federation::PutBlobScopedResult, BlobError>
+    where
+        B: BlobStorage + crate::federation::FederationDirectory + Sync,
+    {
+        // v62: re-sourced on ask::* (was deleted code)
+        Err(crate::federation::BlobError::Backend(
+            "put_blob_scoped: not re-sourced in v62 (unsupported)".to_owned(),
+        ))
+    }
+
+    /// The viewer's grant on `at_rest_sha256`, where its slot is FILLED: it
+    /// names the concluding grant row it came from, was written by this
+    /// node's own walk, or a concluding row of the same wrap is held (the
+    /// lazy confirm of [`crate::ask::content_grants::sealed_slot`]). A wrap
+    /// no concluding row stands behind (one a node projected before the
+    /// signer was read) authorizes nothing.
+    async fn filled_viewer_grant<B>(
+        backend: &B,
+        at_rest_sha256: &[u8; 32],
+        viewer_key_id: &str,
+    ) -> Result<Option<(String, String)>, BlobError>
+    where
+        B: BlobStorage + crate::federation::FederationDirectory + Sync,
+    {
+        let held = backend
+            .get_at_rest_grant_row(at_rest_sha256, viewer_key_id)
+            .await?;
+        if let Some((alg, wrapped, row)) = held {
+            if row.is_some() || viewer_key_id == PERSIST_SELF_RECIPIENT {
+                return Ok(Some((alg, wrapped)));
+            }
+        } else if viewer_key_id == PERSIST_SELF_RECIPIENT {
+            return Ok(None);
+        }
+        // A NULL slot is confirmed, and no slot at all projects a grant that
+        // concluded once its sealing row landed ([`sealed_slot`]).
+        let viewer = viewer_key_id.to_owned();
+        let voice =
+            crate::ask::seats::person_of_key(backend, &viewer, crate::ask::seats::Reader::Everyone)
+                .await
+                .map_err(|e| BlobError::Backend(format!("viewer grant: {e}")))?
+                .unwrap_or(viewer);
+        crate::ask::content_grants::sealed_slot(backend, &voice, at_rest_sha256, viewer_key_id)
+            .await
+            .map_err(|e| BlobError::Backend(format!("viewer grant: {e}")))
+    }
+
+    /// The default-tier read: recover the plaintext blob body for a
+    /// granted viewer. Persist unwraps the DEK (via its content-master
+    /// self-retention grant), AES-GCM-decrypts, and returns the bytes.
+    ///
+    /// - [`BlobError::NotHeld`] if the at-rest bytes are absent.
+    /// - [`BlobError::NotGranted`] if the viewer holds no grant (a
+    ///   non-recipient, a revoked recipient, or a recipient that was
+    ///   fail-secure excluded at write time), or a slot no concluding grant
+    ///   row stands behind.
+    pub async fn read_for_viewer<B>(
+        backend: &B,
+        at_rest_sha256: &[u8; 32],
+        viewer_key_id: &str,
+    ) -> Result<Vec<u8>, BlobError>
+    where
+        B: BlobStorage + crate::federation::FederationDirectory + Sync,
+    {
+        // 1. The viewer's grant must exist (fail-secure gate). The
+        //    grant's wrapped DEK shape is irrelevant to the default tier
+        //    (persist decrypts via its own self-retention row); the
+        //    viewer grant is the *authorization* predicate. A viewer with
+        //    no grant is NotGranted even if the bytes are present.
+        let viewer_grant = filled_viewer_grant(backend, at_rest_sha256, viewer_key_id).await?;
+        if viewer_grant.is_none() {
+            return Err(BlobError::NotGranted {
+                sha256_hex: hex::encode(at_rest_sha256),
+                viewer_key_id: viewer_key_id.to_string(),
+            });
+        }
+
+        // 2. The bytes must be held.
+        let body = backend.get_blob(at_rest_sha256).await?;
+        let envelope_bytes = match body {
+            Some(BlobBody::Inline(b)) => b,
+            Some(_) => {
+                return Err(BlobError::InvalidArgument(
+                    "at-rest blob is not an inline ciphertext envelope".into(),
+                ))
+            }
+            None => {
+                return Err(BlobError::NotHeld {
+                    sha256_hex: hex::encode(at_rest_sha256),
+                })
+            }
+        };
+        let envelope = AtRestEnvelope::from_bytes(&envelope_bytes).map_err(map_at_rest_err)?;
+
+        // 3. Recover the DEK via persist's content-master self-retention.
+        let self_grant = backend
+            .get_at_rest_grant(at_rest_sha256, PERSIST_SELF_RECIPIENT)
+            .await?
+            .ok_or_else(|| {
+                BlobError::Backend(format!(
+                    "at-rest blob {} has a viewer grant but no persist self-retention row \
+                     (corrupt cascade state)",
+                    hex::encode(at_rest_sha256)
+                ))
+            })?;
+        let content_master = backend.load_or_init_content_master().await?;
+        let dek =
+            unwrap_dek_for_persist(&content_master, &self_grant.1).map_err(map_at_rest_err)?;
+
+        // 4. Decrypt + return plaintext. (#831 — this legacy door carries no AAD.)
+        open(&dek, &envelope, None).map_err(super::open_err(at_rest_sha256, map_at_rest_err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #843 — `readable_by_nobody` is a ROSTER fact: true when every member
+    /// is absent (nothing enumerated, nothing excluded) exactly as when every
+    /// occurrence is bare; and `false` at the plaintext tier, where there is
+    /// no fan-out and everyone can read.
+    #[test]
+    fn readable_by_nobody_is_a_roster_fact_843() {
+        use crate::federation::types::cohort_scope::CryptoTier;
+        use crate::federation::{PutBlobScopedResult, RosterPartition};
+        assert!(
+            RosterPartition::default().readable_by_nobody(),
+            "an empty roster grants nobody"
+        );
+
+        let plain = PutBlobScopedResult {
+            at_rest_sha256: [0; 32],
+            tier: CryptoTier::Plaintext,
+            epoch: None,
+            granted: vec![],
+            excluded: vec![],
+            roster: RosterPartition::default(),
+            key_grant_emission: None,
+        };
+        assert!(
+            !plain.readable_by_nobody(),
+            "a plaintext row has no fan-out and is readable by everyone"
+        );
+        let sealed = PutBlobScopedResult {
+            tier: CryptoTier::CommunityDek,
+            ..plain.clone()
+        };
+        assert!(
+            sealed.readable_by_nobody(),
+            "the same empty roster at a sealed tier"
+        );
+        let sealed_self = PutBlobScopedResult {
+            tier: CryptoTier::InvisibleEncrypted,
+            ..plain
+        };
+        assert!(sealed_self.readable_by_nobody());
+    }
+
+    #[test]
+    fn envelope_round_trips_through_bytes() {
+        let env = AtRestEnvelope {
+            nonce: [0x11; NONCE_LEN],
+            ciphertext: vec![1, 2, 3, 4, 5],
+        };
+        let bytes = env.to_bytes();
+        assert!(AtRestEnvelope::has_magic(&bytes));
+        let back = AtRestEnvelope::from_bytes(&bytes).unwrap();
+        assert_eq!(env, back);
+    }
+
+    #[test]
+    fn plaintext_body_is_not_mistaken_for_an_envelope() {
+        let plain = b"a perfectly ordinary plaintext note about the cat";
+        assert!(!AtRestEnvelope::has_magic(plain));
+        let err = AtRestEnvelope::from_bytes(plain).unwrap_err();
+        assert!(matches!(err, AtRestError::Decode(_)));
+    }
+
+    #[test]
+    fn from_bytes_rejects_truncated_header() {
+        let err = AtRestEnvelope::from_bytes(&AT_REST_ENVELOPE_MAGIC[..4]).unwrap_err();
+        assert!(matches!(err, AtRestError::Decode(_)));
+    }
+
+    #[test]
+    fn seal_open_round_trip_recovers_plaintext() {
+        let dek = fresh_dek().unwrap();
+        let pt = b"family photo bytes";
+        let env = seal(&dek, pt, None).unwrap();
+        // The sealed envelope must NOT equal the plaintext.
+        assert_ne!(env.to_bytes(), pt.to_vec());
+        let back = open(&dek, &env, None).unwrap();
+        assert_eq!(back, pt);
+        assert_eq!(
+            env.to_bytes().len(),
+            pt.len() + AT_REST_ENVELOPE_OVERHEAD,
+            "the overhead constant IS the envelope's overhead"
+        );
+        assert_eq!(
+            sealed_plaintext_len(env.to_bytes().len() as u64),
+            Some(pt.len() as u64)
+        );
+        assert_eq!(
+            sealed_plaintext_len(AT_REST_ENVELOPE_OVERHEAD as u64 - 1),
+            None
+        );
+    }
+
+    #[test]
+    fn open_rejects_wrong_dek() {
+        let dek = fresh_dek().unwrap();
+        let env = seal(&dek, b"secret", None).unwrap();
+        let wrong = [0x99u8; DEK_LEN];
+        assert!(matches!(
+            open(&wrong, &env, None),
+            Err(AtRestError::SealDidNotOpen(_))
+        ));
+    }
+
+    /// #831 — the twins bind the data and refuse across entry points.
+    #[test]
+    fn seal_aad_binds_the_data_and_refuses_across_entry_points() {
+        let dek = fresh_dek().unwrap();
+        let pt = b"alice's message";
+        let row_a: &[u8] = b"alice\n2026-09-09T00:00:00.000Z\n1";
+        let row_m: &[u8] = b"mallory\n2026-09-09T00:00:01.000Z\n1";
+        let env = seal_aad(&dek, Some(row_a), pt).unwrap();
+        assert_ne!(env.to_bytes(), pt.to_vec());
+        assert!(
+            !env.to_bytes().windows(row_a.len()).any(|w| w == row_a),
+            "the data is bound, not stored"
+        );
+        assert_eq!(open_aad(&dek, Some(row_a), &env).unwrap(), pt);
+        assert!(matches!(
+            open_aad(&dek, Some(row_m), &env),
+            Err(AtRestError::SealDidNotOpen(_))
+        ));
+        assert!(matches!(
+            open_aad(&dek, None, &env),
+            Err(AtRestError::SealDidNotOpen(_))
+        ));
+        assert!(matches!(
+            open(&dek, &env, None),
+            Err(AtRestError::SealDidNotOpen(_))
+        ));
+        let msg = open_aad(&dek, Some(row_m), &env).unwrap_err().to_string();
+        assert!(msg.contains("did not belong to the row"), "{msg}");
+        assert!(!msg.contains("alice") && !msg.contains("mallory"), "{msg}");
+
+        // `None` is exactly seal/open; data against an AAD-less seal refuses.
+        let plain = seal_aad(&dek, None, pt).unwrap();
+        assert_eq!(open(&dek, &plain, None).unwrap(), pt);
+        assert_eq!(open_aad(&dek, None, &plain).unwrap(), pt);
+        assert!(matches!(
+            open_aad(&dek, Some(row_a), &plain),
+            Err(AtRestError::SealDidNotOpen(_))
+        ));
+        // `Some(b"")` ≡ `None` — verify pins encrypt_aad(.., b"", ..) ≡ encrypt.
+        let empty = seal_aad(&dek, Some(b""), pt).unwrap();
+        assert_eq!(open(&dek, &empty, None).unwrap(), pt);
+    }
+
+    #[test]
+    fn persist_self_wrap_round_trip() {
+        let master = [0x42u8; DEK_LEN];
+        let dek = fresh_dek().unwrap();
+        let wrapped = wrap_dek_for_persist(&master, &dek).unwrap();
+        let back = unwrap_dek_for_persist(&master, &wrapped).unwrap();
+        assert_eq!(back, dek);
+    }
+
+    #[test]
+    fn persist_self_unwrap_rejects_wrong_master() {
+        let master = [0x42u8; DEK_LEN];
+        let dek = fresh_dek().unwrap();
+        let wrapped = wrap_dek_for_persist(&master, &dek).unwrap();
+        let wrong = [0x43u8; DEK_LEN];
+        assert!(matches!(
+            unwrap_dek_for_persist(&wrong, &wrapped),
+            Err(AtRestError::Crypto(_))
+        ));
+    }
+
+    #[test]
+    fn recipient_v2_wrap_round_trips_via_ciris_crypto() {
+        use ciris_crypto::x25519;
+        let x_priv: [u8; 32] = [0x42; 32];
+        let x_pub = x25519::public_from_secret(&x_priv);
+        let (ml_priv, ml_pub) = ciris_crypto::ml_kem::generate_keypair().unwrap();
+        let dek = fresh_dek().unwrap();
+
+        let json = wrap_dek_v2(&B64.encode(x_pub), &B64.encode(&ml_pub), &dek).unwrap();
+        // v25.1.0 (#582, CC 5.1 / CIRISVerify#234) — assert against the
+        // CONSTANT, not a spelling. The literal used to be pinned here, so the
+        // v11.1.0 hyphenated→snake_case re-cut turned an unrelated crypto
+        // round-trip test into a red. What this test owns is "the envelope
+        // advertises the algorithm the wrap actually used"; which string that
+        // is belongs to verify, and CC 5.1 is where it is ratified.
+        assert!(json.contains(ciris_crypto::key_grant::KEY_GRANT_ALGORITHM_V2));
+        assert!(
+            !json.contains(crate::federation::key_grant::KEY_GRANT_ALGORITHM_V2_LEGACY_HYPHENATED),
+            "the non-conformant hyphenated alias must never be EMITTED: {json}"
+        );
+
+        // Recover via the wheel_key_grant unwrap surface shape.
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let eph: [u8; 32] = B64
+            .decode(v["ephemeral_x25519_public_key_b64"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let ml_ct = B64
+            .decode(v["ml_kem_ciphertext_b64"].as_str().unwrap())
+            .unwrap();
+        let nonce: [u8; 12] = B64
+            .decode(v["nonce_b64"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let ct = B64.decode(v["ciphertext_b64"].as_str().unwrap()).unwrap();
+        let wrap = ciris_crypto::key_grant::KeyGrantWrapV2 {
+            ephemeral_x25519_public_key: eph,
+            ml_kem_ciphertext: ml_ct,
+            nonce,
+            ciphertext: ct,
+        };
+        let back =
+            ciris_crypto::key_grant::unwrap_dek_v2(&x_priv, &ml_priv, &ml_pub, &wrap).unwrap();
+        assert_eq!(back, dek);
+    }
+}
+
+#[cfg(test)]
+mod content_master_root_tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD as B64;
+
+    /// v43.0.0 (§10.2) — a `software` row is used verbatim.
+    #[test]
+    fn software_row_yields_its_own_bytes() {
+        let key = [7u8; 32];
+        let got = resolve_persisted_content_master("software", Some(&B64.encode(key)))
+            .expect("software row resolves");
+        assert_eq!(
+            got, key,
+            "the stored bytes ARE the master; nothing re-derives"
+        );
+    }
+
+    /// The failure this function exists to make loud.
+    ///
+    /// A `hardware` row carries no key bytes, so it must re-derive. When the
+    /// sealed seed is unreachable the ONLY safe answer is an error: minting a
+    /// replacement would report success over a corpus that can no longer be
+    /// decrypted — including the content-KEM private halves, which are
+    /// themselves sealed under this key.
+    ///
+    /// Under `cfg(not(feature = "secrets"))` the derivation is structurally
+    /// unavailable, so this is exactly the production shape of "seed gone".
+    #[test]
+    #[cfg(not(feature = "secrets"))]
+    fn hardware_row_without_a_reachable_seed_is_a_hard_error_never_a_fallback() {
+        let err = resolve_persisted_content_master("hardware", None)
+            .expect_err("a hardware row with no reachable seed must NOT resolve");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("hardware-rooted") && msg.contains("unreachable"),
+            "error must name the cause, got: {msg}"
+        );
+        assert!(
+            msg.contains("Refusing to mint a replacement"),
+            "error must say why it refuses rather than falling back, got: {msg}"
+        );
+    }
+
+    /// Malformed rows fail rather than defaulting.
+    #[test]
+    fn malformed_rows_refuse() {
+        assert!(resolve_persisted_content_master("software", None).is_err());
+        assert!(resolve_persisted_content_master("nonsense", None).is_err());
+        // wrong length
+        assert!(
+            resolve_persisted_content_master("software", Some(&B64.encode([1u8; 16]))).is_err()
+        );
+        // not base64
+        assert!(resolve_persisted_content_master("software", Some("!!!not b64!!!")).is_err());
+    }
+
+    /// `ContentMasterSource` must never let a caller record a software master
+    /// as hardware: the two carry different payloads by construction, so the
+    /// mistake is not expressible rather than merely discouraged.
+    #[test]
+    fn the_source_variants_cannot_be_confused() {
+        match content_master_key(true) {
+            // On a host with no TPM (CI, dev) this is the expected arm.
+            ContentMasterSource::SoftwareFallback { reason } => {
+                assert!(!reason.is_empty(), "a software fallback must say WHY");
+            }
+            // On a hardware host, the key is present and there is nothing to
+            // persist — the row records provenance only.
+            ContentMasterSource::Hardware { key, descriptor } => {
+                assert_eq!(key.len(), 32);
+                assert!(
+                    descriptor.contains("context="),
+                    "descriptor must name the HKDF context it derived under, got: {descriptor}"
+                );
+            }
+        }
+    }
+}
+
+/// `FSD/BLOB_ENCRYPTION_AT_REST.md` §11.10 — **the blob-encryption invariants,
+/// each falsifiable through a door a consumer holds.**
+///
+/// Written BEFORE the §11 rebuild and confirmed RED on `fd43e74` (the first
+/// implementation, PR #827). Cross-backend by construction: one function per
+/// invariant, called from every backend's test module, so a backend that
+/// diverges cannot pass by carrying its own copy. Generic rather than `&dyn`
+/// because [`BlobStorage`] returns `impl Future`.
+///
+/// The discipline these encode: **a mutation test proves the function
+/// refuses; it says nothing about whether any shipping path calls it.** Every
+/// exercise here therefore asserts through the read/write door itself, never
+/// by calling a gate function directly.
+#[cfg(any(test, feature = "test-anchor"))]
+#[allow(dead_code)]
+pub mod blob_invariants {
+    use crate::federation::blobs::BlobBody;
+    use crate::federation::{BlobError, BlobStorage, DekKeyState, FederationDirectory};
+
+    fn sha(bytes: &[u8]) -> [u8; 32] {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(bytes).into()
+    }
+
+    // ── I21 ──────────────────────────────────────────────────────────────
+    /// A matcher double that records every body it is shown.
+    pub struct RecordingMatcher {
+        /// Every body `check` was shown, in order.
+        pub seen: std::sync::Mutex<Vec<Vec<u8>>>,
+        /// Report a match (policy: refuse) for every body.
+        pub refuse: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::federation::PerceptualHashMatcher for RecordingMatcher {
+        async fn check(
+            &self,
+            _sha256: &[u8; 32],
+            body: &[u8],
+        ) -> Result<crate::federation::HashMatchResult, crate::federation::HashMatchError> {
+            self.seen.lock().unwrap().push(body.to_vec());
+            Ok(if self.refuse {
+                crate::federation::HashMatchResult::Match {
+                    database: crate::federation::HashDatabaseId("i21".into()),
+                    score: 0.99,
+                    threshold: 0.5,
+                }
+            } else {
+                crate::federation::HashMatchResult::NoMatch
+            })
+        }
+        fn databases(&self) -> &[crate::federation::HashDatabaseId] {
+            &[]
+        }
+        fn on_match_policy(&self) -> crate::federation::OnMatchPolicy {
+            crate::federation::OnMatchPolicy::Refuse
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════════════
+    // #846 (`FSD/BLOB_REPLICATION.md` §7) — I47..I52, the holder plane.
+    // ═════════════════════════════════════════════════════════════════════
+
+    /// #846 — a [`HoldContext`](crate::federation::HoldContext) for one case:
+    /// `stop` selects the Stop-tier snapshot, `family` the keys the operator
+    /// predicate treats as family. The Engine builds the production one from
+    /// its signer and its disk-pressure monitor; this is the same shape.
+    pub fn hold_ctx<'a>(
+        stop: bool,
+        our_key_id: &'a str,
+        family: &'a [String],
+    ) -> crate::federation::HoldContext<'a, impl Fn(&str) -> bool + 'a> {
+        use crate::federation::{DiskPressureSnapshot, PressureTier};
+        let pressure = if stop {
+            DiskPressureSnapshot {
+                free_bytes: 0,
+                tier: PressureTier::Stop,
+                refuses_proxy_writes: true,
+                refuses_proxy_serves: true,
+                force_evicts_proxy: true,
+            }
+        } else {
+            DiskPressureSnapshot::normal()
+        };
+        crate::federation::HoldContext {
+            pressure,
+            is_local_or_family: move |k: &str| k == our_key_id || family.iter().any(|f| f == k),
+            our_key_id,
+        }
+    }
+
+    fn community_provenance(
+        author: &str,
+        comm: &str,
+        epoch: u64,
+    ) -> crate::federation::BlobProvenance {
+        crate::federation::BlobProvenance {
+            author_key_id: author.to_owned(),
+            cohort_scope: crate::federation::types::cohort_scope::COMMUNITY.to_owned(),
+            community_key_id: Some(comm.to_owned()),
+            epoch: Some(epoch),
+            tier: crate::federation::types::cohort_scope::CryptoTier::CommunityDek,
+            minter_key_id: None,
+        }
+    }
+}
+
+/// Fixture-only access to the storage floor for [`blob_invariants`].
+#[cfg(any(test, feature = "test-anchor"))]
+#[allow(dead_code)]
+pub mod blob_invariants_fixture {
+    use crate::federation::blobs::BlobBody;
+    use crate::federation::BlobStorage;
+}
+
+#[cfg(test)]
+mod cache_policy_tests {
+    use super::remember_only_success;
+
+    /// I29 — a failed derivation is not remembered; the next one is.
+    #[test]
+    fn i29_the_cache_remembers_only_success() {
+        static CACHE: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+        assert_eq!(remember_only_success(&CACHE, None), None);
+        assert!(
+            CACHE.get().is_none(),
+            "I29: a transient failure was CACHED — the corpus stays unavailable until restart"
+        );
+        assert_eq!(
+            remember_only_success(&CACHE, Some([7u8; 32])),
+            Some([7u8; 32])
+        );
+        // Once derived, a later failure cannot evict the good value either.
+        assert_eq!(remember_only_success(&CACHE, None), None);
+        assert_eq!(CACHE.get(), Some(&[7u8; 32]));
+    }
+}
