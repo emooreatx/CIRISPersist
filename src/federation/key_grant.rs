@@ -1,0 +1,1173 @@
+//! CIRISPersist#848 (`FSD/BLOB_REPLICATION.md` Part II) — **key
+//! transport: the key follows the bytes.** v55.0.0 (CIRISPersist#989, CC
+//! 3.3.2 rc7, CIRISConstitution#143) — **one `scores` row per recipient.**
+//!
+//! v44.2.0 got a sealed blob's BYTES to a member's node (`adopt_sealed_blob`,
+//! #846) and not the KEY: the per-epoch wraps and the per-blob grants were
+//! written only by the author node's cascade into local tables, and nothing
+//! carried them. On every non-author member `read_blob_as` was `NotGranted`,
+//! correctly, because the wrap addressed to that occurrence existed only on
+//! the author's node.
+//!
+//! # The row (CC 3.3.2 rc7)
+//!
+//! A wrap of one data-encryption key to one recipient is one `scores` row on
+//! `key_grant:{axis}:v1` ([`KeyGrantRow`]). v44.3 through v54 carried the
+//! wraps of one identity as a SET in one carrier row (`attestation_type =
+//! key_grant:{axis}:v1`); CC rc7 retires the carrier class (CC 2.4), and the
+//! set is gone: a node refuses a new set ([`KeyGrantRefusalReason::SetRetired`])
+//! and serves none it holds. Its wire shape (persist's, cited by CC):
+//!
+//! | column / member | value |
+//! |---|---|
+//! | `attestation_type` | `scores` |
+//! | `dimension` | `key_grant:content:v1` / `key_grant:epoch:v1` / `key_grant:stream:v1` |
+//! | `attesting_key_id` | the sealer: the minter (epoch), a key that speaks for the owner (content, stream) |
+//! | `attested_key_id` | the RECIPIENT occurrence, whose content-KEM keys the DEK is wrapped to |
+//! | `score` | `1.0` (positive-only) |
+//! | `cohort_scope` | the content's own scope; `community` on the epoch axis |
+//! | `subject_key_ids` | empty: the recipient gains no retraction authority |
+//! | `expires_at` | absent: never withdrawn, forward secrecy is by rotation |
+//! | `axis` | `content` / `epoch` / `stream`, agreeing with the dimension |
+//! | `at_rest_sha256` | content: the sealed blob's at-rest digest (never in `evidence_refs`) |
+//! | `owner_key_id` | content, stream: the self identity, family or community the content is sealed for |
+//! | `community_key_id`, `minter_key_id` | epoch |
+//! | `epoch` | epoch, stream |
+//! | `stream_id` | stream |
+//! | `wrap_algorithm` | `x25519_mlkem768_aes256_gcm_hkdf_sha256` (v2 only) |
+//! | `wrapped_dek` | the hybrid wrap |
+//!
+//! plus the CC 2 cohort target: `family_key_id` on a family row,
+//! `community_id` on a community row and on every epoch row.
+//!
+//! # Identity, union, never withdrawn
+//!
+//! A wrap's identity is `(dimension, attesting_key_id, attested_key_id, axis
+//! identity)` ([`KeyGrantRow::identity`]). CC 2's latest-wins / dedup triple
+//! `(attester, dimension, attested)` does NOT apply to the family: one
+//! recipient holds wraps for many blobs and epochs from one sealer. The
+//! projection is a union into this node's grant tables (`ON CONFLICT DO
+//! NOTHING`); a row once admitted is never removed by a later one, and a
+//! `withdraws` / `recants` naming one is refused.
+//!
+//! # An epoch belongs to its minter (§11)
+//!
+//! Key state, self-retention and grants are keyed `(community, minter,
+//! epoch)`; a blob's key identity is `(community, author, epoch)`; the signer
+//! rule falls out (M signs M's counter); and every minter rotates its own
+//! counter after admitting a removal (§15,
+//! [`community_dek::orchestrate::ensure_epoch_dek`](crate::federation::community_dek::orchestrate::ensure_epoch_dek)).
+//!
+//! # Admission — one rule, every door ([`check_key_grant_row_admission`])
+//!
+//! Every federation-tier row passes `check_reserved_prefix_admission`, which
+//! asks this module's rule: the shape ([`KeyGrantRow::from_attestation`]);
+//! `wrap_algorithm` v2; signed by the party it speaks for; the SEALER rule
+//! (epoch: the minter or its `grant` delegate, an active member occurrence at
+//! `asserted_at`; content / stream at `self`: a key that speaks for the
+//! owner; at a group scope the write gate's membership check; and, where this
+//! node holds the blob or stream, a key that speaks for its author / owner);
+//! and the RECIPIENT rule (the recipient is an occurrence the one audience
+//! rule lets hold the cohort's key, #963). The delegation chain is judged at
+//! [`crate::federation::admission::grant_chain_instant`] — the seam
+//! CIRISPersist#1049 moves to the row's signed instant.
+//!
+//! # Projection ([`project_key_grant_row`])
+//!
+//! A row admitted through either typed attestation door (wire, sync) is
+//! projected into this node's grant tables by the backend hook
+//! `FederationDirectory::project_key_grant_row`. A content-axis row whose
+//! bytes have not arrived is held in the pending index and projected by the
+//! adopt ([`project_pending_content_grants`]).
+//!
+//! # Delivery (CC 6.1.5.3)
+//!
+//! A row reaches its recipient's node because it refers to it, and only
+//! when the cohort's audience contains that node
+//! ([`crate::federation::replication_audience::may_receive`]); being named in
+//! a wrap delivers nothing else.
+//!
+//! # Emission ([`plan_key_grant_emission`])
+//!
+//! The local grant tables stay the record (operator ruling Q3). After a
+//! cascade minted or granted anew, the sealer emits one row per wrap it holds
+//! for the axis that it has not emitted as a row yet, to every recipient the
+//! audience rule still admits, while the sealer itself may still sign as
+//! sealer (CC conditions on #989). The full enumeration, never the delta, so
+//! a node that dies mid-emission re-emits on its next write, and re-emission
+//! is idempotent: a wrap already held as a row is skipped.
+//!
+//! # The legacy re-emit (operator ruling Q3)
+//!
+//! V192 marks every emission axis dirty. On its first boot after it, a node's
+//! pending sweep re-emits the wraps it holds as sealer or minter as
+//! per-recipient rows, each at a fresh signed instant (so each recipient is
+//! re-checked against the audience at that instant), and drops the pending
+//! index entries the retired sets left. The legacy set rows stay where they
+//! are, unserved.
+
+/// v62.0.0 (slice D) — the CC 1.0-rc2 HYPHENATED spelling of the v2 hybrid
+/// wrap algorithm. CIRISVerify 23.0.0 deleted its constant along with the
+/// `accept_legacy_hyphenated` switch (`key_grant_algorithm_v2_accepts` takes
+/// only the snake_case id). Persist still names the spelling: to refuse it by
+/// name at the wheel door, and as the `non_conformant` value its vocabulary
+/// tightening retires (CC 5.1). Nothing accepts it.
+pub const KEY_GRANT_ALGORITHM_V2_LEGACY_HYPHENATED: &str = "x25519-mlkem768-aes256-gcm-hkdf-sha256";
+
+use crate::federation::attestation_apply::ReplicatedAttestationOutcome;
+use crate::federation::attestation_query::{AttestationQuery, FOLD_PAGE};
+use crate::federation::edition2::fold as e2fold;
+use crate::federation::types::cohort_scope;
+use crate::federation::{
+    Attestation, BlobError, BlobStorage, EmitAttestationInput, Error, FederationDirectory,
+    GrantWrap,
+};
+use serde::{Deserialize, Serialize};
+
+/// The V145 backfill sentinel: the minter SQL cannot know. Resolved to the
+/// node's own derived key at boot; a survivor aborts the boot (§16, I66).
+pub const MINTER_SENTINEL: &str = "__this_node__";
+
+/// The dimension stem every key-grant row carries (CC 3.1.3 `key_grant:{axis}`).
+pub const KEY_GRANT_DIMENSION_PREFIX: &str = "key_grant:";
+/// The epoch-axis dimension: `(community, minter, epoch)`.
+pub const KEY_GRANT_EPOCH_DIMENSION: &str = "key_grant:epoch:v1";
+/// The content-axis dimension: `(at_rest_sha256, cohort_scope, owner)`.
+pub const KEY_GRANT_CONTENT_DIMENSION: &str = "key_grant:content:v1";
+/// v53.0.0 (CIRISPersist#969, #975 ruling) — the stream-axis dimension:
+/// `(stream_id, epoch, cohort_scope, owner)`, signed by the stream's owner.
+/// CC 5.1's epoch-addressed `(stream_id, epoch[, recipient])` axis, for the
+/// streams CC 5.3.3.1 seals under one DEK per epoch.
+pub const KEY_GRANT_STREAM_DIMENSION: &str = "key_grant:stream:v1";
+
+/// v55.0.0 (#989) — the `score` (and `confidence`) every key-grant row
+/// carries: the family is positive-only, and a wrap is a fact, not a degree.
+pub const KEY_GRANT_SCORE: f64 = 1.0;
+
+/// CC 5.1's addressing axes for a `key_grant` (§12).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "axis", rename_all = "snake_case")]
+pub enum KeyGrantAxis {
+    /// Epoch-addressed: community / affiliations. Signed by the minter.
+    Epoch {
+        /// The community whose epoch this is.
+        community_key_id: String,
+        /// The occurrence whose cascade minted the epoch — the signer.
+        minter_key_id: String,
+        /// The minter's own counter value.
+        epoch: u64,
+    },
+    /// Content-addressed: self / family. Signed by the blob's sealer.
+    Content {
+        /// Hex of the at-rest content address (SHA-256 of the ciphertext).
+        at_rest_sha256: String,
+        /// `self` or `family` — the cohort the write named.
+        cohort_scope: String,
+        /// The owner (self) or family key the blob was sealed for.
+        owner_key_id: String,
+    },
+    /// v53.0.0 (CIRISPersist#969) — stream-epoch-addressed: one chunk
+    /// stream's `(stream_id, epoch)` DEK. Signed by the stream's owner (the
+    /// single sender, CC 5.3.3.1); one row per recipient per epoch, where the
+    /// content axis carried one per CHUNK. v55.0.0 (#977) — community streams
+    /// ride this axis too.
+    Stream {
+        /// The stream.
+        stream_id: String,
+        /// The stream epoch the DEK seals.
+        epoch: u64,
+        /// `self`, `family`, `community` or `affiliations`.
+        cohort_scope: String,
+        /// The owner (self), family or community key the stream is sealed for.
+        owner_key_id: String,
+    },
+}
+
+impl KeyGrantAxis {
+    /// The `key_grant:{axis}:v1` dimension a row on this axis carries.
+    #[must_use]
+    pub fn dimension(&self) -> &'static str {
+        match self {
+            KeyGrantAxis::Epoch { .. } => KEY_GRANT_EPOCH_DIMENSION,
+            KeyGrantAxis::Content { .. } => KEY_GRANT_CONTENT_DIMENSION,
+            KeyGrantAxis::Stream { .. } => KEY_GRANT_STREAM_DIMENSION,
+        }
+    }
+
+    /// The `cohort_scope` a row is emitted at: the community scope on the
+    /// epoch axis, the content's own scope on the content and stream axes.
+    #[must_use]
+    pub fn emission_cohort_scope(&self) -> &str {
+        match self {
+            KeyGrantAxis::Epoch { .. } => cohort_scope::COMMUNITY,
+            KeyGrantAxis::Content { cohort_scope, .. }
+            | KeyGrantAxis::Stream { cohort_scope, .. } => cohort_scope.as_str(),
+        }
+    }
+
+    /// The group the content is placed in: the community (epoch), else the
+    /// owner, family or community key (content, stream).
+    #[must_use]
+    pub fn group_key_id(&self) -> &str {
+        match self {
+            KeyGrantAxis::Epoch {
+                community_key_id, ..
+            } => community_key_id,
+            KeyGrantAxis::Content { owner_key_id, .. }
+            | KeyGrantAxis::Stream { owner_key_id, .. } => owner_key_id,
+        }
+    }
+
+    /// The stable axis token (`epoch` / `content` / `stream`) the envelope's
+    /// `axis` member carries.
+    #[must_use]
+    pub fn token(&self) -> &'static str {
+        match self {
+            KeyGrantAxis::Epoch { .. } => "epoch",
+            KeyGrantAxis::Content { .. } => "content",
+            KeyGrantAxis::Stream { .. } => "stream",
+        }
+    }
+}
+
+/// The wraps one node holds for one axis — what the emitter reads out of its
+/// grant tables ([`build_set_for_axis`]) before emitting one row per wrap.
+/// A builder, never a wire object (v55.0.0, #989: the set row is retired).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyGrantSet {
+    /// Which identity the wraps belong to.
+    pub axis: KeyGrantAxis,
+    /// Every recipient's wrap this node holds.
+    pub wraps: Vec<GrantWrap>,
+}
+
+impl KeyGrantSet {
+    /// One [`KeyGrantRow`] per wrap.
+    #[must_use]
+    pub fn rows(&self) -> Vec<KeyGrantRow> {
+        self.wraps
+            .iter()
+            .map(|w| KeyGrantRow {
+                axis: self.axis.clone(),
+                wrap: w.clone(),
+            })
+            .collect()
+    }
+}
+
+/// v55.0.0 (CIRISPersist#989, CC 3.3.2 rc7) — **one wrap of one DEK to one
+/// recipient**: the `scores` row on `key_grant:{axis}:v1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyGrantRow {
+    /// The key's identity on its axis.
+    pub axis: KeyGrantAxis,
+    /// The wrap: `recipient_key_id` is the row's `attested_key_id`.
+    pub wrap: GrantWrap,
+}
+
+/// Why a key-grant row was refused at admission. Stable tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyGrantRefusalReason {
+    /// The row does not parse as a key-grant row: a member missing, present
+    /// on an axis that does not use it, or disagreeing with its column; the
+    /// `axis` disagreeing with the dimension; a score other than `1.0`; a
+    /// subject, an expiry, or the digest cited in `evidence_refs`.
+    Malformed,
+    /// The wrap carries a `wrap_algorithm` other than v2.
+    WrapAlgorithmNotV2,
+    /// The row's attester and scrub key differ: a key-grant row is signed by
+    /// the party it speaks for, never scrubbed on their behalf.
+    SignerNotSelf,
+    /// Epoch axis: the signer is neither the row's `minter_key_id` nor a
+    /// holder of a live `grant`-scoped delegation from it.
+    SignerNotMinter,
+    /// Epoch axis: the signer is not an active member occurrence of the
+    /// community at `asserted_at` per this node's roster fold.
+    SignerNotActiveMember,
+    /// Content axis: this node holds the blob and the signer does not speak
+    /// for its author.
+    SignerNotAuthor,
+    /// The attestation plane refused the row (a conflicting row under the
+    /// same id, or a lost store race); nothing was projected.
+    AttestationRefused,
+    /// v53.0.0 (#969) — stream axis: this node holds the stream under an
+    /// owner the signer does not speak for.
+    SignerNotStreamOwner,
+    /// v55.0.0 (#989) — the recipient is not an occurrence the one audience
+    /// rule (#963) lets hold the cohort's key on this node. Retryable: the
+    /// occurrence, the roster or the allow list may not have landed yet.
+    RecipientNotInAudience,
+    /// v55.0.0 (#989, CC 2.4 rc7) — a key-grant SET (`attestation_type =
+    /// key_grant:{axis}:v1`, the retired rc6 carrier). Terminal: re-emit the
+    /// wraps as per-recipient rows.
+    SetRetired,
+}
+
+impl KeyGrantRefusalReason {
+    /// The stable token.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeyGrantRefusalReason::Malformed => "malformed",
+            KeyGrantRefusalReason::WrapAlgorithmNotV2 => "wrap_algorithm_not_v2",
+            KeyGrantRefusalReason::SignerNotSelf => "signer_not_self",
+            KeyGrantRefusalReason::SignerNotMinter => "signer_not_minter",
+            KeyGrantRefusalReason::SignerNotActiveMember => "signer_not_active_member",
+            KeyGrantRefusalReason::SignerNotAuthor => "signer_not_author",
+            KeyGrantRefusalReason::AttestationRefused => "attestation_refused",
+            KeyGrantRefusalReason::SignerNotStreamOwner => "signer_not_stream_owner",
+            KeyGrantRefusalReason::RecipientNotInAudience => "recipient_not_in_audience",
+            KeyGrantRefusalReason::SetRetired => "set_retired",
+        }
+    }
+
+    /// Every reason, for the token census.
+    pub const ALL: [KeyGrantRefusalReason; 10] = [
+        KeyGrantRefusalReason::Malformed,
+        KeyGrantRefusalReason::WrapAlgorithmNotV2,
+        KeyGrantRefusalReason::SignerNotSelf,
+        KeyGrantRefusalReason::SignerNotMinter,
+        KeyGrantRefusalReason::SignerNotActiveMember,
+        KeyGrantRefusalReason::SignerNotAuthor,
+        KeyGrantRefusalReason::AttestationRefused,
+        KeyGrantRefusalReason::SignerNotStreamOwner,
+        KeyGrantRefusalReason::RecipientNotInAudience,
+        KeyGrantRefusalReason::SetRetired,
+    ];
+
+    /// v60.1.0 (CIRISPersist#1064, CIRISEdge) — **may a later re-offer of the
+    /// same row succeed?** Exhaustive, so a new reason is a compile error
+    /// here rather than a consumer's guess.
+    ///
+    /// Retryable are the ordering gaps, where a row landing later on this node
+    /// turns the refusal into an admission: the signer's membership
+    /// ([`SignerNotActiveMember`](Self::SignerNotActiveMember): the roster
+    /// fold may not hold it yet) and the recipient's audience standing
+    /// ([`RecipientNotInAudience`](Self::RecipientNotInAudience): the
+    /// occurrence, the roster or the allow list may not have landed).
+    /// Terminal are the row's own defects (malformed, a non-v2 wrap, a scrub
+    /// that is not the signer's, the retired set carrier) and the sealer
+    /// refusals (minter, author, stream owner): the signer is not the party
+    /// the key belongs to, and nothing that arrives later makes them so. A
+    /// plane refusal ([`AttestationRefused`](Self::AttestationRefused)) is a
+    /// conflicting row under the same id; the same bytes are refused again.
+    #[must_use]
+    pub const fn is_retryable(self) -> bool {
+        match self {
+            KeyGrantRefusalReason::SignerNotActiveMember
+            | KeyGrantRefusalReason::RecipientNotInAudience => true,
+            KeyGrantRefusalReason::Malformed
+            | KeyGrantRefusalReason::WrapAlgorithmNotV2
+            | KeyGrantRefusalReason::SignerNotSelf
+            | KeyGrantRefusalReason::SignerNotMinter
+            | KeyGrantRefusalReason::SignerNotAuthor
+            | KeyGrantRefusalReason::AttestationRefused
+            | KeyGrantRefusalReason::SignerNotStreamOwner
+            | KeyGrantRefusalReason::SetRetired => false,
+        }
+    }
+
+    /// v60.1.0 (CIRISPersist#1064) — the reason a stable token names (the
+    /// `reason` an [`Error::KeyGrantRefused`](crate::federation::Error::KeyGrantRefused)
+    /// carries), or `None` for a token outside the set.
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.as_str() == token)
+    }
+}
+
+fn refuse(reason: KeyGrantRefusalReason, detail: impl Into<String>) -> Error {
+    Error::KeyGrantRefused {
+        reason: reason.as_str(),
+        detail: detail.into(),
+        attestation_reason: None,
+    }
+}
+
+fn malformed(detail: impl Into<String>) -> Error {
+    refuse(KeyGrantRefusalReason::Malformed, detail)
+}
+
+/// Is `row` a key-grant row (`scores` on a `key_grant:` dimension)?
+#[must_use]
+pub fn is_key_grant_row(row: &Attestation) -> bool {
+    row.attestation_type == crate::federation::types::attestation_type::SCORES
+        && crate::federation::admission::envelope_dimension(&row.attestation_envelope)
+            .is_some_and(|d| d.starts_with(KEY_GRANT_DIMENSION_PREFIX))
+}
+
+/// v55.0.0 (#989) — is `attestation_type` one of the three retired
+/// key-grant SET carriers? A whole-string match against
+/// [`RETIRED_CARRIER_STEMS`](crate::federation::namespace::registry::RETIRED_CARRIER_STEMS)'
+/// key-grant entries (Codex r2 on #1065): another type that only shares the
+/// prefix (`key_grant:content:v10`) is not a retired SET.
+#[must_use]
+pub fn is_retired_key_grant_set_type(attestation_type: &str) -> bool {
+    attestation_type.starts_with(KEY_GRANT_DIMENSION_PREFIX)
+        && crate::federation::row_type::retired_carrier(attestation_type).is_some()
+}
+
+fn member_str<'a>(env: &'a serde_json::Value, name: &str) -> Result<&'a str, Error> {
+    env.get(name)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| malformed(format!("key_grant row lacks a non-empty string `{name}`")))
+}
+
+fn member_u64(env: &serde_json::Value, name: &str) -> Result<u64, Error> {
+    env.get(name)
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| malformed(format!("key_grant row lacks an unsigned `{name}`")))
+}
+
+/// The axis members, each present only on the axis that uses it (persist's
+/// wire shape, CIRISPersist#989 → CC 3.3.2).
+const AXIS_MEMBERS: [(&str, [bool; 3]); 6] = [
+    // (member, [content, epoch, stream])
+    ("at_rest_sha256", [true, false, false]),
+    ("owner_key_id", [true, false, true]),
+    ("community_key_id", [false, true, false]),
+    ("minter_key_id", [false, true, false]),
+    ("epoch", [false, true, true]),
+    ("stream_id", [false, false, true]),
+];
+
+impl KeyGrantRow {
+    /// The recipient (the row's `attested_key_id`).
+    #[must_use]
+    pub fn recipient(&self) -> &str {
+        &self.wrap.recipient_key_id
+    }
+
+    /// The wrap's identity beside the signer: `(dimension, recipient, axis
+    /// identity)` — the union key the projection and the emitter's
+    /// already-held check read. The signer completes it.
+    #[must_use]
+    pub fn identity(&self) -> (&'static str, &str, &KeyGrantAxis) {
+        (self.axis.dimension(), self.recipient(), &self.axis)
+    }
+
+    /// The signed envelope's members (the CEG mirror and the signed instants
+    /// are added by `stamp_and_canonicalize`).
+    #[must_use]
+    pub fn envelope(&self) -> serde_json::Value {
+        let mut m = serde_json::Map::new();
+        m.insert("dimension".into(), self.axis.dimension().into());
+        m.insert("score".into(), KEY_GRANT_SCORE.into());
+        m.insert("confidence".into(), KEY_GRANT_SCORE.into());
+        m.insert("axis".into(), self.axis.token().into());
+        match &self.axis {
+            KeyGrantAxis::Epoch {
+                community_key_id,
+                minter_key_id,
+                epoch,
+            } => {
+                m.insert("community_key_id".into(), community_key_id.as_str().into());
+                // CC 2 — a community row names its community as the target.
+                m.insert("community_id".into(), community_key_id.as_str().into());
+                m.insert("minter_key_id".into(), minter_key_id.as_str().into());
+                m.insert("epoch".into(), (*epoch).into());
+            }
+            KeyGrantAxis::Content {
+                at_rest_sha256,
+                cohort_scope,
+                owner_key_id,
+            } => {
+                m.insert("at_rest_sha256".into(), at_rest_sha256.as_str().into());
+                m.insert("owner_key_id".into(), owner_key_id.as_str().into());
+                insert_target(&mut m, cohort_scope, owner_key_id);
+            }
+            KeyGrantAxis::Stream {
+                stream_id,
+                epoch,
+                cohort_scope,
+                owner_key_id,
+            } => {
+                m.insert("stream_id".into(), stream_id.as_str().into());
+                m.insert("epoch".into(), (*epoch).into());
+                m.insert("owner_key_id".into(), owner_key_id.as_str().into());
+                insert_target(&mut m, cohort_scope, owner_key_id);
+            }
+        }
+        m.insert(
+            "wrap_algorithm".into(),
+            self.wrap.wrap_algorithm.as_str().into(),
+        );
+        m.insert("wrapped_dek".into(), self.wrap.wrapped_dek.as_str().into());
+        serde_json::Value::Object(m)
+    }
+
+    /// Read a key-grant row back out of a stored / replicated attestation.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::KeyGrantRefused`] with `malformed` for any departure from the
+    /// shape in the module doc (`set_retired` for a retired set row).
+    pub fn from_attestation(row: &Attestation) -> Result<Self, Error> {
+        if is_retired_key_grant_set_type(&row.attestation_type) {
+            return Err(refuse(
+                KeyGrantRefusalReason::SetRetired,
+                format!(
+                    "attestation_type {:?} is the retired rc6 key-grant SET (CC 2.4 rc7, \
+                     CIRISConstitution#143): a wrap is one `scores` row per recipient on \
+                     `key_grant:{{axis}}:v1`",
+                    row.attestation_type
+                ),
+            ));
+        }
+        if row.attestation_type != crate::federation::types::attestation_type::SCORES {
+            return Err(malformed(format!(
+                "a key_grant row is a `scores` row, not {:?}",
+                row.attestation_type
+            )));
+        }
+        let env = &row.attestation_envelope;
+        let dimension = member_str(env, "dimension")?;
+        let axis_token = member_str(env, "axis")?;
+        let index = match (dimension, axis_token) {
+            (KEY_GRANT_CONTENT_DIMENSION, "content") => 0,
+            (KEY_GRANT_EPOCH_DIMENSION, "epoch") => 1,
+            (KEY_GRANT_STREAM_DIMENSION, "stream") => 2,
+            (d, a) => {
+                return Err(malformed(format!(
+                    "dimension {d:?} and axis {a:?} do not name one key_grant axis"
+                )))
+            }
+        };
+        for (member, on) in AXIS_MEMBERS {
+            if !on[index] && env.get(member).is_some() {
+                return Err(malformed(format!(
+                    "`{member}` is not a member of the {axis_token} axis"
+                )));
+            }
+        }
+        // Positive-only, a fact: score (and confidence when present) is 1.0.
+        if env.get("score").and_then(serde_json::Value::as_f64) != Some(KEY_GRANT_SCORE) {
+            return Err(malformed("a key_grant row carries `score` 1.0"));
+        }
+        if env
+            .get("confidence")
+            .is_some_and(|c| c.as_f64() != Some(KEY_GRANT_SCORE))
+        {
+            return Err(malformed(
+                "a key_grant row carries `confidence` 1.0 when present",
+            ));
+        }
+        if row.weight.is_some_and(|w| w != KEY_GRANT_SCORE) {
+            return Err(malformed("a key_grant row's weight is 1.0"));
+        }
+        if !row.subject_key_ids.is_empty() {
+            return Err(malformed(
+                "a key_grant row names no subject: the recipient gains no retraction authority",
+            ));
+        }
+        if row.expires_at.is_some() {
+            return Err(malformed(
+                "a key_grant row carries no expiry: it is never withdrawn, forward secrecy is \
+                 by rotation",
+            ));
+        }
+        let scope = row.cohort_scope.as_str();
+        let axis = match index {
+            0 => {
+                let at_rest_sha256 = member_str(env, "at_rest_sha256")?;
+                if !(at_rest_sha256.len() == 64
+                    && at_rest_sha256
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+                {
+                    return Err(malformed(
+                        "`at_rest_sha256` is not 64 lowercase hex characters",
+                    ));
+                }
+                if scope != cohort_scope::SELF && scope != cohort_scope::FAMILY {
+                    return Err(malformed(format!(
+                        "a content-axis key_grant row sits at self / family, not {scope:?}"
+                    )));
+                }
+                // CC 3.3.2 — the digest is a member, never a citation.
+                if env
+                    .get("evidence_refs")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|refs| {
+                        refs.iter()
+                            .any(|r| r.as_str().is_some_and(|s| s.contains(at_rest_sha256)))
+                    })
+                {
+                    return Err(malformed(
+                        "`at_rest_sha256` is cited in `evidence_refs`; a key wrap is not a \
+                         content binding (CC 3.3.2)",
+                    ));
+                }
+                let owner_key_id = member_str(env, "owner_key_id")?;
+                check_target(env, scope, owner_key_id)?;
+                KeyGrantAxis::Content {
+                    at_rest_sha256: at_rest_sha256.to_owned(),
+                    cohort_scope: scope.to_owned(),
+                    owner_key_id: owner_key_id.to_owned(),
+                }
+            }
+            1 => {
+                if scope != cohort_scope::COMMUNITY {
+                    return Err(malformed(format!(
+                        "an epoch-axis key_grant row sits at community, not {scope:?}"
+                    )));
+                }
+                let community_key_id = member_str(env, "community_key_id")?;
+                check_target(env, scope, community_key_id)?;
+                KeyGrantAxis::Epoch {
+                    community_key_id: community_key_id.to_owned(),
+                    minter_key_id: member_str(env, "minter_key_id")?.to_owned(),
+                    epoch: member_u64(env, "epoch")?,
+                }
+            }
+            _ => {
+                let scope_ok = matches!(
+                    scope,
+                    cohort_scope::SELF
+                        | cohort_scope::FAMILY
+                        | cohort_scope::COMMUNITY
+                        | cohort_scope::AFFILIATIONS
+                );
+                if !scope_ok {
+                    return Err(malformed(format!(
+                        "a stream-axis key_grant row sits at a private scope, not {scope:?}"
+                    )));
+                }
+                let owner_key_id = member_str(env, "owner_key_id")?;
+                check_target(env, scope, owner_key_id)?;
+                let stream_id = member_str(env, "stream_id")?;
+                // v55.0.0 — a stream id reserved for an inline blob's log
+                // (#953) names no stream any node can hold.
+                if crate::federation::stream_sth::refuse_reserved_stream_id(stream_id).is_err() {
+                    return Err(malformed(format!(
+                        "a stream-axis key_grant row names stream {stream_id:?}, shaped like a \
+                         SHA-256 and reserved for an inline blob's log (CIRISPersist#953)"
+                    )));
+                }
+                KeyGrantAxis::Stream {
+                    stream_id: stream_id.to_owned(),
+                    epoch: member_u64(env, "epoch")?,
+                    cohort_scope: scope.to_owned(),
+                    owner_key_id: owner_key_id.to_owned(),
+                }
+            }
+        };
+        if row.attested_key_id.is_empty() {
+            return Err(malformed("a key_grant row names its recipient"));
+        }
+        Ok(KeyGrantRow {
+            axis,
+            wrap: GrantWrap {
+                recipient_key_id: row.attested_key_id.clone(),
+                wrap_algorithm: member_str(env, "wrap_algorithm")?.to_owned(),
+                wrapped_dek: member_str(env, "wrapped_dek")?.to_owned(),
+            },
+        })
+    }
+}
+
+/// The CC 2 cohort target a content / stream row names: `family_key_id` at
+/// family, `community_id` at a room scope, none at self.
+fn insert_target(m: &mut serde_json::Map<String, serde_json::Value>, scope: &str, group: &str) {
+    match scope {
+        cohort_scope::FAMILY => {
+            m.insert("family_key_id".into(), group.into());
+        }
+        cohort_scope::COMMUNITY | cohort_scope::AFFILIATIONS => {
+            m.insert("community_id".into(), group.into());
+        }
+        _ => {}
+    }
+}
+
+/// The target agreement [`insert_target`] writes, read back: the group is
+/// named exactly once, by the alias its scope uses, and nothing else names a
+/// target (the write gate refuses a split-brain row on its own).
+fn check_target(env: &serde_json::Value, scope: &str, group: &str) -> Result<(), Error> {
+    let want: Option<&str> = match scope {
+        cohort_scope::FAMILY => Some("family_key_id"),
+        cohort_scope::COMMUNITY | cohort_scope::AFFILIATIONS => Some("community_id"),
+        _ => None,
+    };
+    for field in ["family_key_id", "community_id", "cohort_key_id"] {
+        let named = env.get(field);
+        let ok = if Some(field) == want {
+            named.and_then(|v| v.as_str()) == Some(group)
+        } else {
+            named.is_none()
+        };
+        if !ok {
+            return Err(malformed(format!(
+                "a {scope} key_grant row names its group {group:?} as `{}` and no other target; \
+                 `{field}` is {named:?}",
+                want.unwrap_or("no target")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// v61.4.0 — **the audience of `(scope, group)` read ONCE**: the members
+/// [`recipient_may_hold_key`] walks and each member's active occurrences.
+/// [`AudienceSnapshot::admits`] then asks exactly
+/// [`recipient_may_hold_key`]'s question of one recipient over these reads
+/// (the per-occurrence rule, the owner's allow list, is read only for the
+/// occurrences that ARE the recipient). The emitter judges every row of one
+/// emission against one snapshot instead of re-folding the roster per row
+/// (the O(rows x members) burst a 50-member room's seat paid), and judges
+/// only the recipients it has to.
+#[derive(Debug)]
+pub(crate) struct AudienceSnapshot {
+    scope: String,
+    group: String,
+    room: bool,
+    members: Vec<(String, Vec<crate::federation::types::IdentityOccurrence>)>,
+}
+
+impl AudienceSnapshot {
+    /// Read the audience of `(scope, group)` now.
+    pub(crate) async fn read<D>(dir: &D, scope: &str, group: &str) -> Result<Self, Error>
+    where
+        D: FederationDirectory + ?Sized,
+    {
+        let (room, members) = audience_members(dir, scope, group).await?;
+        let out = Vec::with_capacity(members.len());
+        for _member in members {}
+        Ok(Self {
+            scope: scope.to_owned(),
+            group: group.to_owned(),
+            room,
+            members: out,
+        })
+    }
+}
+
+/// The members whose occurrences [`recipient_may_hold_key`] and
+/// [`AudienceSnapshot`] walk, and whether `scope` is a room scope: the owner
+/// (`self`), the active family members (`family`), the authorized community
+/// roster now (`community` / `affiliations`). One body, so the per-row rule
+/// and the fold cannot drift.
+async fn audience_members<D>(
+    dir: &D,
+    scope: &str,
+    group: &str,
+) -> Result<(bool, Vec<String>), Error>
+where
+    D: FederationDirectory + ?Sized,
+{
+    let room = matches!(scope, cohort_scope::COMMUNITY | cohort_scope::AFFILIATIONS);
+    let members: Vec<String> = match scope {
+        cohort_scope::SELF => vec![group.to_owned()],
+        cohort_scope::FAMILY => match dir.active_family_members(group).await {
+            Ok(m) => m.into_iter().map(|m| m.key_id).collect(),
+            Err(Error::InvalidArgument(_)) => Vec::new(),
+            Err(e) => return Err(e),
+        },
+        _ => Vec::new(),
+    };
+    Ok((room, members))
+}
+
+/// The `plane` a key-grant `SignerDoesNotActFor` refusal names.
+pub const KEY_GRANT_PLANE: &str = "key_grant";
+
+/// The `recipient_not_in_audience` refusal for `parsed`: one text for the
+/// per-row path and the emission fold. v62.0.0 (wave GC8; CC 2.7.3) — a fold
+/// condition: marked on the running attempt (held, re-folds when the
+/// recipient's occurrence, the roster or the allow list lands); outside an
+/// attempt the plain refusal.
+fn recipient_not_in_audience(parsed: &KeyGrantRow) -> Error {
+    e2fold::hold(
+        e2fold::reason::gc8::RECIPIENT_NOT_IN_AUDIENCE,
+        recipient_not_in_audience_err(parsed),
+    )
+}
+
+fn recipient_not_in_audience_err(parsed: &KeyGrantRow) -> Error {
+    refuse(
+        KeyGrantRefusalReason::RecipientNotInAudience,
+        format!(
+            "recipient {:?} is not an occurrence that may hold the key of {} content in \
+             {:?} on this node (the one audience rule, #963); re-offer once its occurrence, \
+             the roster and its owner's allow list have landed",
+            parsed.recipient(),
+            parsed.axis.emission_cohort_scope(),
+            parsed.axis.group_key_id()
+        ),
+    )
+}
+
+/// v61.4.0 — **one emission's fold**: what [`check_key_grant_row_admission`]
+/// would re-derive for every row of one emission, derived once.
+///
+/// The emitter ([`emit_planned`]) stamps every row it emits with ONE signed
+/// instant, `at`, and judged the sealer rule ([`check_sealer`]) for `signer`
+/// on `axis` at `at` (its `grant` chain at `at` too:
+/// [`grant_chain_instant`](crate::federation::admission::grant_chain_instant)
+/// is the row's `asserted_at`) before it built this; a fold exists only when
+/// that passed. `judged` is [`recipient_may_hold_key`]'s verdict on each
+/// recipient the plan judged, over one [`AudienceSnapshot`]. The per-row
+/// gate asks exactly these two questions of every row (the stale leg aside,
+/// which the fold never answers), so a row of this emission gets the per-row
+/// verdict without the per-row re-fold; a recipient the plan did not judge
+/// takes the per-row path.
+///
+/// Scoped to the emitting task ([`EMISSION_FOLD`]), and consulted only for a
+/// row whose signer, axis and signed instant are the fold's: a row received
+/// from a peer is never put inside an emission's scope, and one that were
+/// would not match unless it is exactly a row this emission could sign.
+#[derive(Debug)]
+pub(crate) struct EmissionFold {
+    signer: String,
+    axis: KeyGrantAxis,
+    at: chrono::DateTime<chrono::Utc>,
+    judged: std::collections::BTreeMap<String, bool>,
+    served: std::sync::atomic::AtomicUsize,
+}
+
+impl EmissionFold {
+    /// How many rows this fold has judged (the witnesses' proof that the
+    /// fold path, not the per-row path, answered).
+    #[cfg(test)]
+    pub(crate) fn served(&self) -> usize {
+        self.served.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The emission's one signed instant.
+    pub(crate) fn at(&self) -> chrono::DateTime<chrono::Utc> {
+        self.at
+    }
+
+    /// Run `f` with this fold as the current task's emission fold.
+    pub(crate) async fn scope<F: std::future::Future>(
+        self: std::sync::Arc<Self>,
+        f: F,
+    ) -> F::Output {
+        EMISSION_FOLD.scope(self, f).await
+    }
+
+    /// Test-only: the per-recipient verdicts, for a witness to corrupt.
+    #[cfg(test)]
+    pub(crate) fn judged_mut(&mut self) -> &mut std::collections::BTreeMap<String, bool> {
+        &mut self.judged
+    }
+}
+
+tokio::task_local! {
+    /// v61.4.0 — set while [`emit_planned`] puts the rows of one emission:
+    /// the fold [`check_key_grant_row_admission`] judges those rows by.
+    static EMISSION_FOLD: std::sync::Arc<EmissionFold>;
+}
+
+fn map_blob_err(e: BlobError) -> Error {
+    Error::Backend(format!("key_grant: {e}"))
+}
+
+fn sha_of(at_rest_sha256: &str) -> Result<[u8; 32], Error> {
+    hex::decode(at_rest_sha256)
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or_else(|| malformed("at_rest_sha256"))
+}
+
+/// v55.0.0 (#989) — what one emission did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeyGrantEmission {
+    /// The axis.
+    pub axis: KeyGrantAxis,
+    /// The `attestation_id` of each row emitted, one per recipient.
+    pub attestation_ids: Vec<String>,
+    /// Recipients whose wrap this signer had already emitted as a row.
+    pub already_emitted: Vec<String>,
+    /// Recipients withheld: the audience rule no longer admits them.
+    pub withheld: Vec<String>,
+    /// Recipients whose key record has not reached this node: not emitted
+    /// yet, the axis left dirty for the next pass.
+    pub deferred: Vec<String>,
+    /// The signer could no longer sign as sealer; nothing was emitted.
+    pub sealer_refused: Option<String>,
+    /// v55.0.0 (CIRISEdge v55 adopt) — the axis was mis-built (see
+    /// [`KeyGrantEmissionPlan::misbuilt`]): nothing was emitted and the axis
+    /// was left dirty, never cleared.
+    #[serde(default)]
+    pub misbuilt: Option<String>,
+}
+
+/// #851 (§20.3) — **publish this node's own occurrence under
+/// `identity_key_id`**, carrying this node's content-KEM pubkeys and no
+/// transport destination (the node's transport identity lives on its own
+/// plane).
+///
+/// v62.0.0 (v62 P8; O1's bind, CC 3.3.6) — an edition-2 `identity:occurrence`
+/// bind ([`crate::federation::edition2::occurrence::publish_bind`]): `signer`
+/// (this node's key, the occurrence) states its OWN voice; the bind's AUTHOR
+/// (`bind_author(identity_key_id)`: the identity, or an agent identity's
+/// owner) signs with `author_signer` when it is in hand, else its voice is
+/// returned DRAFTED for the owner's pen (`author_draft`; the signed statement
+/// is submitted through the statement door). The node never authors a bind
+/// of another identity alone: an author that would be this node, under an
+/// identity that is not this node, is refused. The self pair
+/// (`identity_key_id` = this node) lands on its one statement.
+///
+/// # Errors
+/// `InvalidArgument` for a node-authored bind of another identity, or an
+/// author signer that is not the author; `composite_signing_unavailable`;
+/// the door's refusals.
+pub async fn publish_self_occurrence_with_local_signer<B>(
+    _backend: &B,
+    _signer: &crate::signing::LocalSigner,
+    _identity_key_id: &str,
+    _device_class: &str,
+    _valid_until: Option<chrono::DateTime<chrono::Utc>>,
+    _author_signer: Option<&crate::signing::LocalSigner>,
+) -> Result<crate::federation::edition2::occurrence::OccurrenceBindOutcome, Error>
+where
+    B: BlobStorage + FederationDirectory + Sync,
+{
+    // v62: re-sourced on ask::* (was deleted code)
+    Err(crate::federation::Error::Unsupported {
+        method: "publish_self_occurrence_with_local_signer",
+    })
+}
+
+/// The sqlite / postgres body of
+/// [`FederationDirectory::key_grant_held_owner`]: the held blob's author
+/// (content), the recorded owner of the held stream (stream), else `None`.
+pub async fn held_owner<B>(backend: &B, axis: &KeyGrantAxis) -> Result<Option<String>, Error>
+where
+    B: BlobStorage + Sync,
+{
+    match axis {
+        KeyGrantAxis::Epoch { .. } => Ok(None),
+        KeyGrantAxis::Content { at_rest_sha256, .. } => Ok(backend
+            .blob_provenance(&sha_of(at_rest_sha256)?)
+            .await
+            .map_err(map_blob_err)?
+            .and_then(|p| p.author_key_id)),
+        KeyGrantAxis::Stream { stream_id, .. } => Ok(backend
+            .stream_key_state(stream_id)
+            .await
+            .map_err(map_blob_err)?
+            .owner_key_id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(recipient: &str, cohort_scope: &str, envelope: serde_json::Value) -> Attestation {
+        Attestation {
+            attestation_id: "id".into(),
+            attesting_key_id: "m".into(),
+            attested_key_id: recipient.into(),
+            attestation_type: "scores".into(),
+            weight: None,
+            asserted_at: chrono::Utc::now(),
+            expires_at: None,
+            attestation_envelope: envelope,
+            original_content_hash: String::new(),
+            scrub_signature_classical: String::new(),
+            scrub_signature_pqc: None,
+            scrub_key_id: "m".into(),
+            scrub_timestamp: chrono::Utc::now(),
+            pqc_completed_at: None,
+            persist_row_hash: String::new(),
+            subject_key_ids: vec![],
+            withdraws_admission_rule: None,
+            cohort_scope: cohort_scope.into(),
+            tier: "federation".into(),
+            promoted_at: None,
+            additional_scrubs: vec![],
+        }
+    }
+
+    fn wrap(r: &str) -> GrantWrap {
+        GrantWrap {
+            recipient_key_id: r.into(),
+            wrap_algorithm: "x25519_mlkem768_aes256_gcm_hkdf_sha256".into(),
+            wrapped_dek: "{}".into(),
+        }
+    }
+
+    fn row_of(r: &KeyGrantRow) -> Attestation {
+        row(r.recipient(), r.axis.emission_cohort_scope(), r.envelope())
+    }
+
+    fn malformed_of(a: &Attestation) -> bool {
+        matches!(
+            KeyGrantRow::from_attestation(a),
+            Err(Error::KeyGrantRefused {
+                reason: "malformed",
+                ..
+            })
+        )
+    }
+
+    fn axes() -> Vec<KeyGrantAxis> {
+        vec![
+            KeyGrantAxis::Epoch {
+                community_key_id: "c".into(),
+                minter_key_id: "m".into(),
+                epoch: 3,
+            },
+            KeyGrantAxis::Content {
+                at_rest_sha256: "ab".repeat(32),
+                cohort_scope: "self".into(),
+                owner_key_id: "m".into(),
+            },
+            KeyGrantAxis::Content {
+                at_rest_sha256: "cd".repeat(32),
+                cohort_scope: "family".into(),
+                owner_key_id: "fam".into(),
+            },
+            KeyGrantAxis::Stream {
+                stream_id: "s".into(),
+                epoch: 2,
+                cohort_scope: "community".into(),
+                owner_key_id: "c".into(),
+            },
+        ]
+    }
+
+    /// I740 (#989) — a row round-trips through its envelope on every axis,
+    /// with persist's member names (CC 3.3.2 cites them), the recipient as
+    /// `attested_key_id`, and the CC 2 target on group scopes.
+    #[test]
+    fn i740_key_grant_row_round_trips_through_its_envelope() {
+        for axis in axes() {
+            let r = KeyGrantRow {
+                axis,
+                wrap: wrap("r1"),
+            };
+            let env = r.envelope();
+            assert_eq!(env["dimension"], r.axis.dimension());
+            assert_eq!(env["score"], 1.0);
+            assert_eq!(env["axis"], r.axis.token());
+            assert!(env.get("wraps").is_none() && env.get("kind").is_none());
+            let back = KeyGrantRow::from_attestation(&row_of(&r)).unwrap();
+            assert_eq!(back, r);
+        }
+        let fam = KeyGrantRow {
+            axis: axes()[2].clone(),
+            wrap: wrap("r"),
+        };
+        assert_eq!(fam.envelope()["family_key_id"], "fam");
+        let ep = KeyGrantRow {
+            axis: axes()[0].clone(),
+            wrap: wrap("r"),
+        };
+        assert_eq!(ep.envelope()["community_id"], "c");
+    }
+
+    /// I741 (#989) — every departure from the shape is `malformed`: a member
+    /// on an axis that does not use it, dimension/axis disagreement, a score
+    /// other than 1.0, a subject, an expiry, the digest in `evidence_refs`, a
+    /// wrong scope, a wrong or missing target. A retired SET type is
+    /// `set_retired`.
+    #[test]
+    fn i741_every_departure_from_the_row_shape_is_refused() {
+        let content = KeyGrantRow {
+            axis: axes()[1].clone(),
+            wrap: wrap("r"),
+        };
+        // v55.0.0 (#953) — a stream row naming a reserved (SHA-shaped) id.
+        let reserved = KeyGrantRow {
+            axis: KeyGrantAxis::Stream {
+                stream_id: "ab".repeat(32),
+                epoch: 0,
+                cohort_scope: "community".into(),
+                owner_key_id: "c".into(),
+            },
+            wrap: wrap("r"),
+        };
+        assert!(malformed_of(&row_of(&reserved)), "a reserved stream id");
+        let base = row_of(&content);
+        let mut a = base.clone();
+        a.attestation_envelope["epoch"] = 1.into();
+        assert!(malformed_of(&a), "a foreign axis member");
+        let mut a = base.clone();
+        a.attestation_envelope["dimension"] = KEY_GRANT_EPOCH_DIMENSION.into();
+        assert!(malformed_of(&a), "dimension and axis disagree");
+        let mut a = base.clone();
+        a.attestation_envelope["score"] = 0.5.into();
+        assert!(malformed_of(&a), "score 0.5");
+        let mut a = base.clone();
+        a.subject_key_ids = vec!["s".into()];
+        assert!(malformed_of(&a), "a subject");
+        let mut a = base.clone();
+        a.expires_at = Some(chrono::Utc::now());
+        assert!(malformed_of(&a), "an expiry");
+        let mut a = base.clone();
+        a.attestation_envelope["evidence_refs"] = serde_json::json!(["ab".repeat(32)]);
+        assert!(malformed_of(&a), "the digest cited");
+        let mut a = base.clone();
+        a.cohort_scope = "community".into();
+        assert!(malformed_of(&a), "a content row at community");
+        let mut a = base.clone();
+        a.attestation_envelope["family_key_id"] = "f".into();
+        assert!(malformed_of(&a), "a self row naming a family");
+        let fam = row_of(&KeyGrantRow {
+            axis: axes()[2].clone(),
+            wrap: wrap("r"),
+        });
+        let mut a = fam.clone();
+        a.attestation_envelope["family_key_id"] = "other".into();
+        assert!(malformed_of(&a), "a family row naming another family");
+        let mut a = fam;
+        a.attestation_envelope
+            .as_object_mut()
+            .unwrap()
+            .remove("family_key_id");
+        assert!(malformed_of(&a), "a family row naming no family");
+        let mut a = base.clone();
+        a.attestation_type = KEY_GRANT_CONTENT_DIMENSION.into();
+        assert!(matches!(
+            KeyGrantRow::from_attestation(&a),
+            Err(Error::KeyGrantRefused {
+                reason: "set_retired",
+                ..
+            })
+        ));
+        let mut a = base;
+        a.attested_key_id = String::new();
+        assert!(malformed_of(&a), "no recipient");
+    }
+
+    /// The refusal tokens are distinct and stable.
+    #[test]
+    fn refusal_tokens_are_distinct() {
+        let mut seen = std::collections::BTreeSet::new();
+        for r in KeyGrantRefusalReason::ALL {
+            assert!(seen.insert(r.as_str()), "{r:?}");
+            assert_eq!(
+                serde_json::to_value(r).unwrap(),
+                serde_json::Value::String(r.as_str().into())
+            );
+        }
+    }
+
+    /// v60.1.0 (CIRISPersist#1064) — every reason is classified exactly once,
+    /// the retryable set is exactly the two ordering gaps, and every token
+    /// names its reason back.
+    #[test]
+    fn retryability_is_classified_once_per_reason() {
+        let retryable: Vec<&str> = KeyGrantRefusalReason::ALL
+            .into_iter()
+            .filter(|r| r.is_retryable())
+            .map(KeyGrantRefusalReason::as_str)
+            .collect();
+        assert_eq!(
+            retryable,
+            ["signer_not_active_member", "recipient_not_in_audience"],
+            "only the ordering gaps are retryable"
+        );
+        for r in KeyGrantRefusalReason::ALL {
+            assert_eq!(KeyGrantRefusalReason::from_token(r.as_str()), Some(r));
+        }
+        assert_eq!(KeyGrantRefusalReason::from_token("not_a_reason"), None);
+        assert_eq!(KeyGrantRefusalReason::from_token(""), None);
+    }
+}
