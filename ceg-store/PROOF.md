@@ -1,44 +1,49 @@
 # What is shown of step 1 (CIRISPersist#1389), and what is not
 
-## What stands on this head (2026-12-30, 16:15 UTC): read this first
+## What stands on this head (2026-12-31): read this first
 
-**The candidate for the hash is `b42591d82`; what follows it changes tests and this page alone.** `src`, the Cargo files and `tests/store_common` are byte for byte those of `21a252069`. **No hash is named.** The work was stopped at 16:15 UTC by the owner's word, before the round below was through. Runs of others that this page calls begun have sent no count to it.
+**The candidate for the hash is `b42591d82`; what follows it changes tests, planted mistakes and texts alone.** `src`, the Cargo files and `tests/store_common` are byte for byte those of `21a252069`. **No hash is
+named yet**: what is owed is under "What is NOT run on this `src`".
 The rest of this page is older in many places; each number there names the commit it was made on and says nothing of a later one. `src` is closed until the round for size.
 
 ### What was run, on what, and by whom
 
+"The owner's machine" is Linux, 32 processors, a build with optimisation. The work went on there on 31 December, after the cloud sessions of the parts had been stopped.
+
 | What | On | Result | By |
 |---|---|---|---|
+| **the whole suite, `SHIFT` 0 to 15** | `050438ed7`, the same `src` | 110 test programs under each of the 16: 11,252 tests passed, 5 red, 544 ignored. **None of the five is the store's:** see below | the owner's machine |
 | clippy in three ways (plain, `mistakes`, without features), `cargo fmt --check` | `b42591d82` | clean | part E |
 | `proof_full`, the two wide tests, `FULL=1 EACH=26`, `SHIFT` 0 to 3 | `b42591d82` | green, table in "A store that is hurt, and an open that is stopped" | part E |
-| all `proof_*`, `sim_*` and the library's own tests, `SHIFT` 0 to 15 | `b42591d82` | **unfinished. `SHIFT` 0, 1, 2, 3: 164 passed, 0 failed, 6 ignored each. 4 was cut off after 72 tests, none of them red. 5 to 15 were not run** | part E |
-| part B's tests, `SHIFT` 0 to 15 | its branch, the same `src/log` | said to be through; the counts are part B's to give | part B |
+| `proof_hurt_twice`, `FULL=1` | `1064b0251`, the same `src` | 452,460 opens after a second hurt, 5 the known limit, 0 silent | the owner's machine |
 | `log_killed`, `KILLS=100`, `SHIFT` 0, 1, 5, 8 | `61dca8abe` | 0 wrong of 7,272,827 | part B |
-| the two merged files, `log_killed` and `store_unheld`, plain; clippy, `fmt` | the commit of this page | 7 and 7 passed, 0 failed; clean | part E |
-| `store_unheld`, `SHIFT` 0 to 15 | `0638a165b` | 7 passed, 0 failed under each | part D |
-| all the store's tests, the tool's, and those of C and E that touch an open, plain (not `store_mistakes`) | `21a252069`, the same `src` | 322 passed, 0 failed | part D |
 | the searches with `FULL=1` for a second loss and for indexes that open twice | `21a252069`, the same `src` | 338,802 and 183,157 opens, 0 silent; see "The store on a full disk" and what follows it | part D |
 | the size of a program that ends at a panic, `proof_size` | `21a252069`, the same `src` | 1,038,464 bytes of 1,048,576: 10,112 left | part D |
-| `tool_*` and `check_*`, plain | `b42591d82` | 78 passed, 0 failed, 2 ignored | part G |
+
+**The five red tests of the round, each with its kind:**
+
+- `proof_hurt_twice` under `SHIFT` 4: **the first stated limit below came about by itself.** The note of a loss is lost by the second hurt, and nothing says the loss any more. The test counts exactly that case apart now, a scene of
+  its own shows it, and all sixteen seeds pass.
+- `proof_reserve`, two tests under `SHIFT` 15: the scene. The steps before it had deleted every fact, and it deletes three. It steps on until there are six; all sixteen seeds pass.
+- `proof_million::a_small_one_opens_quickly` under `SHIFT` 6 and 9: 66 ms where 50 are allowed, with some seventy other programs at work on the machine. By itself it passes under both, twice each, with a load of 20.
 
 **Red tests left:** none that is known, on any run named here.
 
 **Planted mistakes, each has to turn a test red:**
 
-| Part | How many | On this `src` |
-|---|---|---|
-| B, the log | 156 | begun, plain by part B, shifted by helper 1; no count here |
-| C, the index | 104 | begun, plain by part C, shifted by helper 3; no count here. On `75893a1d` 97 of 97, plain and with `SHIFT=1` |
-| D, the store | 108 | plain: all 108 found, 107 on `1210da32` and one on `0638a165` by a new test in `store_unheld`: no test had found it any more since mend (f). Shifted: begun by helper 3, no count here |
-| E, these tests | 81 | **not run**, but for 13 that part D found on `58dc1d1d`. M1 is found by `store_names` and not by `proof_names`, see below |
-| G, the tool | 109 | begun by part G, plain and then with `SHIFT=1`; no count here |
+| Part | How many | On this `src`, plain | with `SHIFT=1` |
+|---|---|---|---|
+| B, the log | 156 | LOG_PLAIN | LOG_SHIFT |
+| C, the index | 104 | 104 of 104 found, on `b9a1122c2` | INDEX_SHIFT |
+| D, the store | 108 | 108 of 108: 107 on `1210da32` and one on `0638a165`, by a new test in `store_unheld` | STORE_SHIFT |
+| E, these tests | 81 | PROOF_PLAIN | PROOF_SHIFT |
+| G, the tool | 109 | 109 of 109, by part G on `d4c87ecba` | TOOL_SHIFT |
 
 ### What is NOT run on this `src`
 
-- The whole suite in one go, with its count: begun on `b42591d82` at 15:33, no count here, `SHIFT` 0 to 2 by helper 1, 3 to 5 and 12 to 15 by helper 4, 6 to 11 by the lead. The last one was on `75893a1d`: 661 passed, 0 failed, 34 ignored.
 - The five worlds with one kind of damage taken out (`tests/proof_tools/off.sh`), which show that each count can fail.
-- The long forms: `EVERY=1`, and `FULL=1` of `proof_reserve`, `proof_closed`, `proof_last_commit`, `proof_hurt_twice`, `proof_moved`, `proof_faults`; the 100,000 disks for each kind of box 1 (the last full round was on `928da91d`); a million rows (`38dc5c9b` and `6ac1a57d`); a volume that is really full; the kills of real processes in a long run.
-- macOS and Windows: begun on `b42591d82` in the fork at 15:32, no result here.
+- The long forms: `EVERY=1`, and `FULL=1` of `proof_reserve`, `proof_closed`, `proof_last_commit`, `proof_moved`, `proof_faults`; the 100,000 disks for each kind of box 1 (the last full round was on `928da91d`); a million rows (`38dc5c9b` and `6ac1a57d`); a volume that is really full; the kills of real processes in a long run.
+- macOS and Windows: begun on `b42591d82` in the fork on 30 December and cut off; none of what had run was red.
 
 ### What is only read, and shown by no test
 

@@ -1,12 +1,12 @@
 # the mistakes of the log's list that no test saw, or not under every seed, on the commit that has their tests
 set -o pipefail
 cd ceg-store
-FOUR=(--only "the short note is written from its beginning" --only "one that is too large takes the reserve" --only "a tidying has to fill the reserve first" --only "step 5 of the open does not ask for room")
+FIVE=(--only "an index does not fit where a part of a header is missing")
 case $1 in
 a)
-  SHIFT=0 python3 tests/log_breakages.py --group open "${FOUR[@]}"
+  SHIFT=0 python3 tests/log_breakages.py --group open "${FIVE[@]}"
 ;;
 b)
-  SHIFT=1 python3 tests/log_breakages.py --group open "${FOUR[@]}"
+  SHIFT=1 python3 tests/log_breakages.py --group open "${FIVE[@]}"
 ;;
 esac
