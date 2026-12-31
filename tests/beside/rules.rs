@@ -5,6 +5,7 @@
 use super::bytes;
 use super::reads::{known, Ans, Read, CANNOT_SAY, NAMES, OLD_OPEN};
 use super::world::{Door, Op, Step};
+use ciris_persist::federation::edition2::names::RowId;
 use std::collections::BTreeSet;
 
 /// What the new store's functions answer before they are written; the
