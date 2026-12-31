@@ -247,6 +247,7 @@ async fn pair_with(dsn: &str, dsn_b: &str, general: BindingScope<'_>) -> Pair {
             group: &group,
             member: &rb.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: 1_400,
             asserted_at_ms: 1_400,
             voice: RoomVoice::Private(&head_a.0),
@@ -630,6 +631,7 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
                 group: &w.group,
                 member,
                 head: over,
+                further_heads: &[],
                 effective_at_ms: at,
                 asserted_at_ms: at,
                 // RA's voice at its current head: the add of rk moved it
@@ -669,6 +671,10 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
         async move {
             use ciris_persist::ask::blobs::has;
             if let Some(b) = node.sqlite_backend() {
+                return has(b.as_ref(), &[sha]).await.unwrap()[0];
+            }
+            #[cfg(feature = "ceg")]
+            if let ciris_persist::BackendDispatch::Ceg(b) = node.backend() {
                 return has(b.as_ref(), &[sha]).await.unwrap()[0];
             }
             #[cfg(feature = "postgres")]
