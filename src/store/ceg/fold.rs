@@ -199,8 +199,11 @@ fn row_of_hex(id: &str) -> Option<[u8; 32]> {
     (lower && hex::decode_to_slice(id, &mut row).is_ok()).then_some(row)
 }
 
-/// Every receipt, each with its row id, and whether one was left out because its value is damaged (the read says so, by its own name).
-fn proposals(store: &CegStore) -> Result<(Vec<([u8; 32], Proposal)>, bool), StoreError> {
+/// Receipts, each with its row id.
+type Proposals = Vec<([u8; 32], Proposal)>;
+
+/// Every receipt, and whether one was left out because its value is damaged (the read says so, by its own name).
+fn proposals(store: &CegStore) -> Result<(Proposals, bool), StoreError> {
     let (mut all, mut from, mut damaged) = (vec![], vec![], false);
     loop {
         let keys = store.facts(spaces::ROSTER_PROPOSALS, &from, MAX_HELD_PAGE as usize)?;

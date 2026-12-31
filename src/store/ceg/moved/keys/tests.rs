@@ -43,7 +43,7 @@ fn key(n: u8, signer: u8) -> KeyProjection {
         identity_type: "agent".into(),
         valid_from: at(0),
         // an end for the even ones
-        valid_until: (n % 2 == 0).then(|| at(400)),
+        valid_until: n.is_multiple_of(2).then(|| at(400)),
         registration_envelope: serde_json::Value::Null,
         original_content_hash: hex::encode([n; 32]),
         scrub_signature_classical: String::new(),
@@ -66,7 +66,7 @@ fn revocation(n: u8, subject: u8, effective: DateTime<Utc>) -> RevocationProject
         revocation_id: hx(n),
         revoked_key_id: format!("key-{subject}"),
         revoking_key_id: "key-1".into(),
-        reason: (n % 2 == 0).then(|| "a reason".into()),
+        reason: n.is_multiple_of(2).then(|| "a reason".into()),
         revoked_at: at(2),
         effective_at: effective,
         revoked_after: (n % 2 == 1).then_some(effective),
@@ -114,7 +114,7 @@ fn fold(n: u8, slot: &str, held: Option<(&str, &str)>, reads: &[&str]) -> FoldRe
         row_id: RowId([n; 32]),
         family: format!("family {n}"),
         tier: "federation".into(),
-        replicated: n % 2 == 0,
+        replicated: n.is_multiple_of(2),
         plane: "plane".into(),
         slot: slot.into(),
         held: held.map(|(r, d)| (r.to_owned(), d.to_owned())),
@@ -958,7 +958,7 @@ async fn what_does_not_read_is_an_error() {
             .filter_map(|(_, facts)| facts.err())
             .collect();
         assert!(
-            wrong.contains(&NotRead(*names)),
+            wrong.contains(&NotRead(names)),
             "{table}.{column}: {wrong:?}"
         );
         // and no error names a value

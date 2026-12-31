@@ -58,6 +58,9 @@ impl Given {
     }
 }
 
+/// The bytes that a line carries, or `None` for a line without.
+type PieceOf = fn(&Row<'_>) -> Result<Option<Piece>, NotRead>;
+
 /// How the lines of one table become facts.
 pub(crate) struct Table {
     /// The table, as `tables.rs` names it.
@@ -70,7 +73,7 @@ pub(crate) struct Table {
     /// The facts of a line. All of them or none: of a line that is left out nothing is written.
     pub(crate) facts: fn(&Row<'_>, &Given) -> Result<Vec<Fact>, NotRead>,
     /// The bytes that a line carries, where the table has such.
-    pub(crate) piece: Option<fn(&Row<'_>) -> Result<Option<Piece>, NotRead>>,
+    pub(crate) piece: Option<PieceOf>,
     /// Whether [`Self::facts`] asks for [`Given::master`].
     pub(crate) needs_the_master: bool,
 }

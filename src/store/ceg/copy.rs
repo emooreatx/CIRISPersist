@@ -538,7 +538,7 @@ mod tests {
                     .await
                     .unwrap()
                     .news();
-                assert_eq!(news.left_at_move, [left.clone()]);
+                assert_eq!(news.left_at_move, std::slice::from_ref(&left));
                 assert_eq!(news.records_lost, is_fact, "{table}");
                 assert_eq!(news.records_lost_since, is_fact.then_some(left.at));
             }
