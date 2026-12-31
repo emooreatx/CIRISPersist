@@ -52,7 +52,7 @@ jobs:
         run: rustup toolchain install 1.97.0 --profile minimal --component clippy --no-self-update
       - run: cargo clippy --features "$(python3 scripts/ci_feature_matrix.py set ${{ matrix.set }})" ${{ matrix.targets }} -- -D warnings
 
-  # The whole suite on the new store, a tenth of the test files in each part; part 0 has the library, the programs and the examples.
+  # The whole suite on the new store, an eighth of the test files in each part; part 0 has the library, the programs and the examples.
   suite:
     name: suite, ${{ matrix.part }} of 8
     runs-on: ubuntu-latest

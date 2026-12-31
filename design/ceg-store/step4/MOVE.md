@@ -17,11 +17,17 @@ It moves the SQLite store of Persist 63.10.0 into the CEG store, once and one wa
 | the wipe of a copy | `ceg-store/src/files/mover.rs`, feature `mover`, in step 1 |
 | what was left out, told at each open | the space `LEFT_AT_MOVE` (55), `News::left_at_move`, `Signal::LeftAtMove` |
 
-RESULTS
+**What ran on 31 December** (Linux; section 8c has the numbers): the move of a store with something in every table that is moved; every kind of fact taken away, changed and added once more in a finished copy, each time found; a kill at each step and from
+outside, and power cuts under the new store; and SQLite beside a store that was moved in the middle of a random world, compared to its end.
 
 **The issue's boxes for step 4:**
 
-BOXES
+| the box | |
+|---|---|
+| One way, from the SQLite store of the release it follows, going on where it was stopped, at any point | done, from 63.10.0's store |
+| Every answer compared before the old file goes. Until then nothing is deleted | done: every read of the store that can tell, then every line of every moved table both ways |
+| A phone's shape (17,000 rows, no folder for temporary files, a read-only root), 100,000 rows, and a disk with too little room, which must leave the old store working | the shape and 100,000 ran with statements alone (section 8b); too little room is a test. With facts: section 8c |
+| What was erased stays erased | done, as far as files go: section 8b, "the limit of writing over" |
 
 **Not tried:** a phone, Windows, a Mac, a store of a real node. See section 9.
 
@@ -264,9 +270,10 @@ The way is the same whether the file is to stay or to go, and each step is a tra
 
 1. Drop the empty tables and those with at most 500 short lines, in one commit. Of each larger one, and of the statements and the blobs: drop its triggers and indexes, then delete its lines, 500 at a time, with `secure_delete` on. Cut the write-ahead file after each step. Then drop the table.
 2. Fill the free pages with zeros: a table of zeros is written until no page is free, and deleted. This reaches the text from before v62.0.5, which step 1 does not.
-3. `VACUUM`, with its temporary data in memory. By then only what stays is left.
+3. Write down that the file is emptied. From then on it is only about room.
+4. `VACUUM`, with its temporary data in memory, where at most 16 MB stay: SQLite builds all that stays anew in memory and writes it into the write-ahead file. With more in it the file keeps its length. Its free pages are zeros, and what the host writes there later takes them first.
 
-Ran: a file of 633 MB with 100,000 rows had no trace of their text after step 1, and 2.9 MB after step 3. The write-ahead file was never above 19 MB, where dropping a table in one step makes it as large as the table. Free pages with text from a time without
+Ran: a file of 633 MB with 100,000 rows had no trace of their text after step 1, and 2.9 MB after the `VACUUM`. The write-ahead file was never above 19 MB, where dropping a table in one step makes it as large as the table. Free pages with text from a time without
 `secure_delete` had none after step 2.
 
 If nothing of lists (e) and (f) is left, the rest is a small file with the mark. **It stays there** and is not deleted: an older Persist that is started again finds the mark and stops. Without the file it would begin an empty node with a new content key.
@@ -274,7 +281,9 @@ If nothing of lists (e) and (f) is left, the rest is a small file with the mark.
 **What the design promises:** when the call returns with "moved", no moved text is in the old file, its write-ahead file, or free pages of it, and no power cut brings it back.
 **What it cannot promise:** old cells of flash, blocks that a file system or an earlier `VACUUM` gave back, snapshots and backups. Persist does not promise that for any erasure today. A backup of the old file is the host's to delete, and the answer of the call says that.
 
-If the emptying fails for good (a bad disk), the node serves from the new store, and says loudly at every open that the old file still holds text. The next start tries again.
+If the emptying fails for good (a bad disk), the node serves from the new store, and says loudly at every open that the old file still holds text. The next start tries again. The same where somebody has the old file open, or it does not read any more: **what is left of it
+stops no node that was moved.** Only an old file that can be seen to have no mark does: that one was put back, and nobody but the host can say which store is meant. An engine that is opened on the old address without asking the move is refused as long as the new store is
+beside it, also where the old file is gone.
 
 ## 5. The three shapes
 
@@ -383,7 +392,7 @@ Open: which groups the Server and the Agent in use still call, and what the Serv
 - 10 more were planted with the later parts (left-over rows, the full disk, the power cut). Nine were seen at once. The tenth, a statement written before what belongs to it, passed the short run and was seen only with every cut; so the short run now also cuts a small store at every operation.
 - **What now catches the three mistakes that the first tests let through:** the old file emptied before the mark, by the kill test, which asks the old store for its answers after each kill before the mark; no comparison, by `a_copy_that_is_not_the_same_changes_nothing`, which changes one bit of the copy behind its last batch; free pages left, by the kill test, which looks for the word in the file
   at the one step where no page is free.
-- **A power cut under the new store** (simulated disk): `a_power_cut_under_the_new_store`. The ordinary run takes every operation on a store of 12 statements, then every third one on 300, and all kinds of disk around the mark. `CIRIS_MOVE_CUTS=all` takes every one of both. The old file is a real one, as it was before the mark or behind it.
+- **A power cut under the new store** (simulated disk): `a_power_cut_under_the_new_store`. The ordinary run takes some of the operations on a store of 12 statements and on one of 300, and all kinds of disk around the mark (until 31 December every one of the first and every third of the second). `CIRIS_MOVE_CUTS=all` takes every one of both. The old file is a real one, as it was before the mark or behind it.
 - **A full disk** (simulated): too little room at the start, where nothing is written; and a disk that becomes full at nine points, after which the old store is in use and nothing of the copy is left. It found that a disk which is full while the index is written was told to the host as "the index is broken". It is told as "full" now. And a disk that became full just behind the mark was answered with "the old store is in use", which was wrong: that error has a name of its own now (`AfterTheChange`), and the old file is emptied first, which makes room.
 - **A power cut under the files of both stores**, SQLite's too: `measure/power_cuts.sh`. It writes down all that a real move does to its files, and cuts at operations all along, with what was not safe there, missing or torn. After each cut one store is in use with every answer, the next call ends the move, and no text is left in the old file or beside it.
   A new, renamed or deleted name counts as safe at once there. On a store of 12 statements a move has 7,179 operations, nearly all in the emptying; every second one was cut, 3,589, and all went well. Later the move got more operations, since it writes over the `-wal` file: 2,824 of 8,472 were cut, and all 466 of a rehearsal. It begins with a store as a killed node leaves it, with many commits in the `-wal` file.
@@ -423,7 +432,36 @@ The questions are not in it, nor facts and bytes.
 
 ## 8c. Facts, bytes and questions
 
-EIGHTC
+**Each moved table has a part that says what its lines become** (`src/store/ceg/moved/`: `blobs`, `keys`, `erase`, `agent`, `rows`), in one form (`src/store/moving/facts.rs`): the lines by a `SELECT` with a fixed order, the columns by which a line is named to the
+host, the facts, the bytes. So the copy, the comparison and the list of what does not read are one loop over all tables. Each part has a test that fills its tables with every kind of line, moves them, asks both stores, and checks that **no column is without a
+fact**: it changes each column in turn, and some fact has to change.
+
+**What the tests found, and how it is now:**
+
+- **A read that writes.** Some of SQLite's reads write when they are asked: a blob's last use is noted, the pair of this device's keys is made at the first look. Asked of the old store they would have changed it. They are not asked; a test (`every_read_is_asked_or_named`)
+  has the list with the reasons, and the connection refuses writes while the others are asked.
+- **A question that made a master.** The graph asks for the content master and makes one where there is none, in the copy. The comparison behind the questions found it, which is why it comes last. The graph is asked only where the old store has a master.
+- **Rows that the host left out by name still answered on the old side.** Both stores are shown without them now: in the old one inside a transaction that is taken back.
+- **Times after the year 9999 and trees without an order** are answered by SQLite otherwise at each call. They are asked twice, and what SQLite itself does not repeat is not compared.
+- **A graph on a device that never had a master.** The names of the graph are made with it, so such a store waits: the host goes on with the old one, opens the room state there, which makes the master, and moves at its next start. The random worlds met it.
+
+**The ordinary run** (`tests/move_look.rs`, `tests/move_over.rs`, `store::moving` and `store::ceg::moved` in the library; about three minutes on one machine of GitHub's): 15 kills before the mark and every third of 156 steps behind it, 40 kills from outside, 124
+power cuts under the new store, and in `store::moving::tests` one fact gone, one changed and one too many in each of the spaces. No question sees a wrong fact in some of them (`BLOB_ROOM`, `STREAM_COUNT`, `ROOT_CHILD`, `HALTS`, `CONTENT_KEM`, `ROUTES`); the
+comparison line by line sees all.
+
+**In full, in the fork** (`ceg-store/ci/fork-move.yml`; it starts on a branch `move/...` there): every cut and every kill on Linux, macOS and Windows; the phone's shape with 17,000 statements and facts; power cuts in the files of both stores; forty random worlds with
+a moved side; and all planted mistakes: 72 in the move, 63 in what becomes of a line, 23 in the wipe. The numbers come in here when that run is through, and with them how much room a line of facts takes: the look reckons with 1,000 bytes for each, which is a guess.
+
+**What an independent review found on 31 December**, by reading, with SQLite asked beside it. Each has a test now, and a planted mistake that the test sees:
+
+- **A store with rows from v62.0.0 to v62.0.2 would never have moved.** SQLite's columns for the place that a row states and for whom it is came with v62.0.3 and are empty for such rows, so two of its answers are wrong about them: it gives a row that states `self` as open, and does
+  not find one that is addressed. The new store reads the bytes. The questions reckon with it: SQLite's two answers are taken as they are with the columns filled, and any other difference still stops the move.
+- **One question asked both stores for every statement at once**, some 150 MB for 17,000 rows. It is not asked any more; each statement is asked for by its id.
+- **The `VACUUM` at the end built all in memory that the host keeps.** With much of it a phone would have been killed there at every start, behind the mark. See section 4.
+- **An old file that was put back could be opened and written beside the new store** by somebody who does not ask the move first, and where the old file was gone an empty store was made in its place. Both are refused.
+- **A reader of what the host keeps in the old file, or damage in it, stopped a node whose new store was sound.** It is told, and stops nothing.
+- **A path that is a link to the file**: what stands beside the file was looked for beside the link, and stayed.
+- And one that is small: an update of the old store that was killed in the middle left rows without their entries, and the difference counted for this version for good. The move waits now until the old store was opened to the end.
 
 ## 9. What was run and what was only read
 

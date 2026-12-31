@@ -18,6 +18,6 @@ unshare --mount bash -c '
     done
     for d in /tmp /var/tmp /usr/tmp . /dev/shm; do ! touch "$d/probe" 2>/dev/null || { rm -f "$d/probe"; [ "$d" = /dev/shm ] || { echo "$d can be written"; exit 1; }; }; done
     unset TMPDIR SQLITE_TMPDIR
-    cd /; CIRIS_MOVE_IN=$0/v "$3" --ignored --exact moves_it_and_says_how_long --nocapture | grep -E " s |VmHWM|panicked"
+    cd /; CIRIS_MOVE_IN=$0/v "$3" --ignored --exact moves_it_and_says_how_long --nocapture | grep -E " s |VmHWM|room asked|panicked"
     echo "left in the volume:"; ls -la "$0/v" | tail -n +4 | awk "{print \$5, \$9}"; du -sm "$0/v/old.db.ceg" 2>/dev/null || true
 ' "$MADE" "$SIZE" "$ROOM" "$PROG"

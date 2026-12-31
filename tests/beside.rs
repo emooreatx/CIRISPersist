@@ -207,7 +207,7 @@ fn the_disk_is_full_for_a_while() {
 fn a_moved_store_goes_on_as_the_one_that_stayed() {
     deep(|| {
         let first = number("BESIDE_SEED", 1);
-        let steps = number("BESIDE_WORLD", 300);
+        let steps = number("BESIDE_WORLD", 200);
         let seeds: Vec<u64> = (first..first + number("BESIDE_WORLDS", 10)).collect();
         let found = Mutex::new(Vec::new());
         let sum = Mutex::new(Totals::default());

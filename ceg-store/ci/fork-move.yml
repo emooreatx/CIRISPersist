@@ -86,7 +86,8 @@ jobs:
       - uses: actions/checkout@v5
       - *room
       - *rust
-      - run: cargo test --features "$(python3 scripts/ci_feature_matrix.py set ceg-shipped)" --test beside a_moved_store -- --nocapture
+      # forty worlds, longer than in a plain run
+      - run: BESIDE_WORLDS=40 BESIDE_WORLD=400 cargo test --features "$(python3 scripts/ci_feature_matrix.py set ceg-shipped)" --test beside a_moved_store -- --nocapture
 
   mistakes:
     name: mistakes, ${{ matrix.list }}
