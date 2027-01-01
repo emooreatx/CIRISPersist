@@ -1,0 +1,2 @@
+--lib --test tables_secrets
+test(secrets) | binary(tables_secrets) | test(no_read_is_forgotten) | test(the_table_has_every_read)
