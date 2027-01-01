@@ -14,7 +14,7 @@ use super::look::{beside, file_of, itself};
 use super::old::{with_zeros, Old};
 use super::over::point;
 pub(crate) use super::over::Refused;
-use crate::encrypted_kv::Sealed;
+use crate::encrypted_kv::{Keys, Sealed};
 
 /// The pairs' table before the mark, and behind it.
 const BEFORE: &str = "encrypted_kv";
@@ -40,11 +40,29 @@ pub(crate) enum Stage {
     /// It has no mark.
     InUse,
     /// It has the mark, and all that was in it.
-    Marked([u8; 32]),
+    Marked(Mark),
     /// Something may have gone out of it: the store had all of it, and was told that it is in use.
-    Emptying([u8; 32]),
+    Emptying(Mark),
     /// Nothing is in it any more.
-    Emptied([u8; 32]),
+    Emptied(Mark),
+}
+
+/// What the mark says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Mark {
+    /// The store's name for these pairs.
+    pub(crate) store: [u8; 32],
+    /// The random number of this move, which the store has too.
+    pub(crate) number: [u8; 32],
+}
+
+impl Stage {
+    pub(crate) fn mark(self) -> Option<Mark> {
+        match self {
+            Self::InUse => None,
+            Self::Marked(mark) | Self::Emptying(mark) | Self::Emptied(mark) => Some(mark),
+        }
+    }
 }
 
 /// The file, held by this process alone.
@@ -53,6 +71,27 @@ pub(crate) struct KeyFile(Old);
 /// The file that SQLite opens for this path, behind every link.
 pub(crate) fn file_at(path: &Path) -> PathBuf {
     itself(&path.to_str().map_or_else(|| path.to_owned(), file_of))
+}
+
+/// Whether SQLite keeps what it opens for this path in memory, or in a file without a name: it is gone with the connection.
+pub(crate) fn is_in_memory(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    let name = file_of(text);
+    if name.as_os_str().is_empty() || name == Path::new(":memory:") {
+        return true;
+    }
+    let address = text.strip_prefix("file:").unwrap_or_default();
+    let address = address.split('#').next().unwrap_or_default();
+    let (_, asks) = address.split_once('?').unwrap_or_default();
+    asks.split('&').any(|ask| {
+        // `%41` for an `A`, here too
+        let ask = file_of(&format!("file:{ask}"));
+        ["mode=memory", "vfs=memdb"]
+            .iter()
+            .any(|m| ask == Path::new(m))
+    })
 }
 
 /// A place where a test can end the process, for the steps in the store.
@@ -100,20 +139,24 @@ impl KeyFile {
             if !is_there(c, MARK)? {
                 return Ok(Stage::InUse);
             }
-            let mark = format!("SELECT store, stage FROM {MARK}");
+            let mark = format!("SELECT store, number, stage FROM {MARK}");
             c.query_row(&mark, [], |r| {
-                let store = r.get(0)?;
-                Ok(match r.get::<_, i64>(1)? {
-                    0 => Stage::Marked(store),
-                    1 => Stage::Emptying(store),
-                    _ => Stage::Emptied(store),
+                let mark = Mark {
+                    store: r.get(0)?,
+                    number: r.get(1)?,
+                };
+                Ok(match r.get::<_, i64>(2)? {
+                    0 => Stage::Marked(mark),
+                    1 => Stage::Emptying(mark),
+                    _ => Stage::Emptied(mark),
                 })
             })
         };
         Ok(self.0.with(of)?)
     }
 
-    /// Each pair, in the order of its key. The table can be missing: a process that was killed early leaves such a file.
+    /// Each pair, **read from the table itself**: an index can lack a line that the table has. An error if they are not as many as the table has lines. The table can be missing:
+    /// a process that was killed early leaves such a file.
     pub(crate) fn each(
         &self,
         each: &mut dyn FnMut(Sealed) -> Result<(), Refused>,
@@ -124,15 +167,22 @@ impl KeyFile {
                 if !is_there(c, table)? {
                     continue;
                 }
-                let mut lines = c.prepare(&format!(
-                    "SELECT * FROM {table} ORDER BY ns_blind, key_blind"
-                ))?;
+                let count = format!("SELECT count(*) FROM {table} NOT INDEXED");
+                let mut left: i64 = c.query_row(&count, [], |r| r.get(0))?;
+                let mut lines =
+                    c.prepare(&format!("SELECT * FROM {table} NOT INDEXED ORDER BY rowid"))?;
                 let mut lines = lines.query([])?;
                 while let Some(line) = lines.next()? {
                     failed = each(pair(line)?);
                     if failed.is_err() {
                         return Ok(());
                     }
+                    left -= 1;
+                }
+                if left != 0 {
+                    let why = format!("{left} lines of its table were not read");
+                    failed = Err(Refused::FileDamaged(why));
+                    return Ok(());
                 }
             }
             Ok(())
@@ -140,14 +190,15 @@ impl KeyFile {
         failed
     }
 
-    /// The pair with this key.
-    pub(crate) fn get(&self, ns_blind: &[u8], key_blind: &[u8]) -> Result<Option<Sealed>, Refused> {
+    /// The pair that tells the right key from a wrong one, read from the table itself.
+    pub(crate) fn verifier(&self) -> Result<Option<Sealed>, Refused> {
         Ok(self.0.with(|c| {
             for table in [BEFORE, BEHIND] {
                 if is_there(c, table)? {
-                    let one =
-                        format!("SELECT * FROM {table} WHERE ns_blind = ?1 AND key_blind = ?2");
-                    return c.query_row(&one, [ns_blind, key_blind], pair).optional();
+                    let one = format!(
+                        "SELECT * FROM {table} NOT INDEXED WHERE ns_blind = ?1 AND key_blind = ?2"
+                    );
+                    return c.query_row(&one, Keys::VERIFIER_AT, pair).optional();
                 }
             }
             Ok(None)
@@ -159,7 +210,7 @@ impl KeyFile {
         Ok(self.0.with(|c| {
             for table in [BEFORE, BEHIND] {
                 if is_there(c, table)? {
-                    let any = format!("SELECT EXISTS (SELECT 1 FROM {table})");
+                    let any = format!("SELECT EXISTS (SELECT 1 FROM {table} NOT INDEXED)");
                     some |= c.query_row(&any, [], |r| r.get::<_, bool>(0))?;
                 }
             }
@@ -167,18 +218,24 @@ impl KeyFile {
         })?)
     }
 
-    /// An error if SQLite finds its own file damaged: then pairs could be missing in what it gives.
+    /// An error if SQLite finds its own file damaged: then pairs could be missing in what it gives. **The whole look**: the quick one does not compare an index with
+    /// its table.
     pub(crate) fn is_whole(&self) -> Result<(), Refused> {
-        match self.0.says_of_its_file()? {
-            said if said == "ok" => Ok(()),
-            said => Err(Refused::FileDamaged(said)),
+        let look = "PRAGMA integrity_check(1)";
+        let said = self
+            .0
+            .with(|c| c.query_row(look, [], |r| r.get::<_, String>(0)))?;
+        if said == "ok" {
+            Ok(())
+        } else {
+            Err(Refused::FileDamaged(said))
         }
     }
 
     /// **The moment of the change**: one commit. From here on no older Persist opens the file.
     ///
     /// The file is changed to a write-ahead file before it, for that one is written over when it is cut. A rollback journal is deleted as it is.
-    pub(crate) fn mark(&self, store: &[u8; 32]) -> Result<(), Refused> {
+    pub(crate) fn mark(&self, mark: Mark) -> Result<(), Refused> {
         let file = self.0.with(|c| {
             let file = "SELECT file FROM pragma_database_list WHERE name = 'main'";
             c.query_row(file, [], |r| r.get::<_, String>(0))
@@ -194,11 +251,11 @@ impl KeyFile {
             }
             tx.execute_batch(&format!(
                 "CREATE VIEW {BEFORE} AS SELECT * FROM \"{SAYS}\"; \
-                 CREATE TABLE {MARK} (only INTEGER PRIMARY KEY CHECK (only = 0), store BLOB NOT NULL, stage INTEGER NOT NULL)"
+                 CREATE TABLE {MARK} (only INTEGER PRIMARY KEY CHECK (only = 0), store BLOB NOT NULL, number BLOB NOT NULL, stage INTEGER NOT NULL)"
             ))?;
             tx.execute(
-                &format!("INSERT INTO {MARK} (only, store, stage) VALUES (0, ?1, 0)"),
-                [&store[..]],
+                &format!("INSERT INTO {MARK} (only, store, number, stage) VALUES (0, ?1, ?2, 0)"),
+                [mark.store, mark.number],
             )?;
             tx.commit()
         })?;
@@ -218,23 +275,21 @@ impl KeyFile {
         }
     }
 
-    fn set_stage(&self, store: &[u8; 32], stage: i64) -> Result<(), Refused> {
-        self.0.with(|c| {
-            let sql = format!("UPDATE {MARK} SET store = ?1, stage = ?2");
-            c.execute(&sql, rusqlite::params![&store[..], stage])
-        })?;
+    fn set_stage(&self, stage: i64) -> Result<(), Refused> {
+        self.0
+            .with(|c| c.execute(&format!("UPDATE {MARK} SET stage = ?1"), [stage]))?;
         self.0.cut_wal()
     }
 
     /// Take the pairs out of the file, and every trace of them out of its pages. Each step is a commit of its own, so this goes on where it was stopped. Tables of
     /// somebody else in the file stay.
-    pub(crate) fn empty(&self, store: &[u8; 32]) -> Result<(), Refused> {
+    pub(crate) fn empty(&self) -> Result<(), Refused> {
         if let Stage::Emptied(_) = self.stage()? {
             return Ok(());
         }
         self.journal("wal")?;
         self.0.wipe_beside()?;
-        self.set_stage(store, 1)?;
+        self.set_stage(1)?;
         point("the file is being emptied");
         let step = || -> Result<(), Refused> {
             self.0.cut_wal()?;
@@ -266,7 +321,7 @@ impl KeyFile {
         step()?;
         self.0.with(|c| c.execute_batch("VACUUM"))?;
         step()?;
-        self.set_stage(store, 2)?;
+        self.set_stage(2)?;
         point("the file is empty");
         // so that the next open makes no file beside it
         self.journal("delete")
@@ -289,4 +344,69 @@ fn next_lines(c: &Connection) -> Sql<Option<i64>> {
         last = Some(line.get(0)?);
     }
     Ok(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bit turns over in the index entry of the newest line: the table has it, and a read through the index does not find it.
+    fn with_a_bad_index() -> (tempfile::TempDir, PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("rooms.db");
+        drop(crate::encrypted_kv::XChaChaKvStore::open(&path, b"any").unwrap());
+        let c = Connection::open(&path).unwrap();
+        let root = "SELECT rootpage FROM sqlite_master WHERE type = 'index'";
+        let root = c.query_row(root, [], |r| r.get::<_, i64>(0)).unwrap() as usize;
+        drop(c);
+        let mut b = std::fs::read(&path).unwrap();
+        let page = (root - 1) * usize::from(u16::from_be_bytes([b[16], b[17]]));
+        let first = usize::from(u16::from_be_bytes([b[page + 5], b[page + 6]]));
+        b[page + first + 20] ^= 1;
+        std::fs::write(&path, b).unwrap();
+        (home, path)
+    }
+
+    #[test]
+    fn the_table_itself_is_read() {
+        let (_home, path) = with_a_bad_index();
+        let c = Connection::open(&path).unwrap();
+        let by_index = "SELECT count(*) FROM encrypted_kv WHERE ns_blind = ?1 AND key_blind = ?2";
+        let by_index: i64 = c
+            .query_row(by_index, Keys::VERIFIER_AT, |r| r.get(0))
+            .unwrap();
+        assert_eq!(by_index, 0, "the index is whole");
+        drop(c);
+        let file = KeyFile::take(&path).unwrap().unwrap();
+        assert!(file.verifier().unwrap().is_some());
+        let mut n = 0;
+        let each = file.each(&mut |_| {
+            n += 1;
+            Ok(())
+        });
+        assert!(each.is_ok());
+        assert_eq!(n, 1);
+        assert!(matches!(file.is_whole(), Err(Refused::FileDamaged(_))));
+    }
+
+    #[test]
+    fn which_paths_are_in_memory() {
+        for (path, is) in [
+            ("", true),
+            (":memory:", true),
+            ("file:", true),
+            ("file::memory:", true),
+            ("file::memory:?cache=shared", true),
+            ("file:rooms?mode=memory", true),
+            ("file:rooms?cache=shared&mode=%6demory#x", true),
+            ("file:/rooms?vfs=memdb", true),
+            ("file:rooms.db?mode=rw", false),
+            ("file:rooms.db#?mode=memory", false),
+            ("rooms.db?mode=memory", false),
+            ("/a/:memory:", false),
+            ("mode=memory", false),
+        ] {
+            assert_eq!(is_in_memory(Path::new(path)), is, "{path}");
+        }
+    }
 }

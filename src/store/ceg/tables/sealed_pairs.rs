@@ -3,25 +3,31 @@
 //!
 //! - `SEALED_PAIRS`, key: the store's name, the blind of the namespace, the blind of the key. Value: the two nonces and the two sealed texts ([`written`]). So a
 //!   reader of the files sees what one of SQLite's file saw: blinds, lengths and counts.
-//! - `SEALED_PAIRS_LISTED`, key: the store's name. Value: [`Kept`], with a second copy of the pair that tells the right key from a wrong one.
+//! - `SEALED_PAIRS_LISTED`, key: the store's name and 0, and once more with 1, so that one damaged record does not lose a store. Value: [`Kept`], with a second
+//!   copy of the pair that tells the right key from a wrong one.
 //!
-//! **A store's name is a hash of the way from this store's folder to the host's path.** A phone gives an app another folder at each update, with all that is in it, so
-//! the whole path would not do. Where that way changed and the whole path did not, the whole path finds it, and last the name that is in the file's mark.
+//! **A store's name is a random number.** Which path is its path stands in its record, as hashes that each open brings up to date: the whole path, the way from this
+//! store's folder to it, and the file's own name. The whole path finds it first, then the way, for a phone gives an app another folder at each update, with all that is in
+//! it; and last the name that is in the file's mark.
 //!
 //! **The move of a SQLite file** is made by the open that finds one ([`take_over`]): every pair is copied, all are compared, the file gets its mark, the store is told that
 //! the pairs are in use, and the file is emptied. Each step is done again by the next call if it was cut off. Until the mark the file is the truth, and what is here is made the
-//! same as the file; behind it the pairs here are.
+//! same as the file; behind it the pairs here are. Each move has a random number, in the mark and in the record: a file is emptied only where that number and the pair that
+//! tells the key are the same in both.
 //!
-//! **No open gives an empty store where one was.** It is an error with a name at its beginning:
+//! **No open gives an empty store where one was, or may have been.** It is an error with a name at its beginning:
 //!
 //! | the file | not known here | being copied | in use here |
 //! |---|---|---|---|
-//! | none | a new one | `sealed_file_gone` | opens |
+//! | none, or nothing in it | a new one, or `sealed_store_unsure` ([`unsure`]) | `sealed_file_gone` | opens |
 //! | in use | is taken over | is taken over | `sealed_file_put_back` |
-//! | marked, with its pairs | is taken over | is taken over | opens, and the file is emptied |
-//! | emptied, or nearly | `sealed_store_gone` | `sealed_store_gone` | opens |
+//! | marked, with its pairs | is taken over | is taken over | opens, and the file is emptied; `sealed_file_put_back` if it is of another move |
+//! | partly emptied | `sealed_store_gone` | `sealed_store_gone` | the same |
+//! | emptied | `sealed_store_gone` | `sealed_store_gone` | opens |
 //! | held by somebody, damaged | its error | its error | opens |
-use std::collections::HashSet;
+//!
+//! Only the host ends a store ([`CegBackend::delete_sealed_pairs`]). No open and no error does it.
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,14 +40,15 @@ use serde::{Deserialize, Serialize};
 
 use super::named;
 use crate::encrypted_kv::{
-    with_key_of_row, HardwareRootResult, KVError, Keys, MlsStateCustody, Sealed, XChaChaKvStore,
+    delete_its_file, with_key_of_row, HardwareRootResult, KVError, Keys, MlsStateCustody, Sealed,
+    XChaChaKvStore,
 };
 use crate::federation::at_rest_cascade::ContentMasterRow;
 use crate::federation::BlobError;
 use crate::store::ceg::blobs::facts::{encode, get, is_there, key, under, Batch};
 use crate::store::ceg::held::Statements;
 use crate::store::ceg::{settings, spaces, BackendError, CegBackend, CegStore, Failed};
-use crate::store::moving::sealed::{file_at, step, KeyFile, Refused, Stage};
+use crate::store::moving::sealed::{file_at, step, KeyFile, Mark, Refused, Stage};
 
 const PAIRS: Space = spaces::SEALED_PAIRS;
 const STORES: Space = spaces::SEALED_PAIRS_LISTED;
@@ -61,22 +68,52 @@ impl BackendError for KVError {
     }
 }
 
-/// What is known here of a host's store.
-#[derive(Serialize, Deserialize)]
+/// How far a store is.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+enum Is {
+    /// The SQLite file is the truth.
+    Copying,
+    InUse,
+    /// The host has said that nothing is at this path: the next open begins anew.
+    Ended,
+}
+
+/// What is known here of a host's store. The paths are hashes, and of the last open.
+#[derive(Clone, Serialize, Deserialize)]
 struct Kept {
-    /// False: it is being copied, and the SQLite file is the truth.
-    in_use: bool,
-    /// A hash of its whole path, when it was last opened.
-    at: String,
+    is: Is,
+    #[serde(flatten)]
+    names: Names,
+    /// The whole paths that it had before, the last ones.
+    was: Vec<String>,
+    /// The number of the move that it came by. None: it began here.
+    moved: Option<String>,
     /// The pair that tells the right key, once more.
     verifier: Option<String>,
 }
 
+/// So many earlier paths are kept.
+const EARLIER: usize = 64;
+
+/// By what a host's store is found: hashes.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Names {
+    /// The whole path.
+    at: String,
+    /// The way from this store's folder. Empty: another store is there now.
+    way: String,
+    /// The last part of the path.
+    file: String,
+    /// This store's folder.
+    folder: String,
+}
+
 enum Known {
     Not,
-    Copying,
+    Copying(Kept),
     InUse(Kept),
-    /// There is one, and its record is lost or damaged. Its pairs are whole if the file has the mark or is gone.
+    Ended(Kept),
+    /// There is one, and its record is lost or damaged. The file's mark has its name, so its pairs were whole.
     Unread,
 }
 
@@ -85,15 +122,107 @@ fn has_some(store: &CegStore, id: &Id) -> Result<bool, StoreError> {
     Ok(first.first().is_some_and(|at| at.starts_with(id)))
 }
 
-fn known(store: &CegStore, id: &Id) -> Result<Known, StoreError> {
-    match get::<Kept>(store, STORES, id) {
-        Ok(Some(kept)) if kept.in_use => Ok(Known::InUse(kept)),
-        Ok(Some(_)) => Ok(Known::Copying),
-        Ok(None) if !has_some(store, id)? => Ok(Known::Not),
-        Ok(None) | Err(StoreError::Damaged { .. } | StoreError::Invalid(_)) => Ok(Known::Unread),
-        Err(e) => Err(e),
-    }
+/// Where the two copies of a store's record are.
+fn records_of(id: &Id) -> [Vec<u8>; 2] {
+    [0, 1].map(|n| key(&[id, &[n]]))
 }
+
+/// Every store here by its name. None: neither copy of its record can be read.
+fn records(store: &CegStore) -> Result<BTreeMap<Id, Option<Kept>>, StoreError> {
+    let mut all = BTreeMap::new();
+    for at in under(store, STORES, &[])? {
+        let Some(Ok(id)) = at.get(..32).map(Id::try_from) else {
+            continue;
+        };
+        let one = all.entry(id).or_insert(None);
+        if one.is_none() {
+            *one = match get::<Kept>(store, STORES, &at) {
+                Ok(kept) => kept,
+                Err(StoreError::Damaged { .. } | StoreError::Invalid(_)) => None,
+                Err(e) => return Err(e),
+            };
+        }
+    }
+    Ok(all)
+}
+
+/// Which of the stores here is the host's, and what is known of it.
+fn find(
+    store: &CegStore,
+    names: &Names,
+    mark: Option<Id>,
+) -> Result<(Option<Id>, Known), StoreError> {
+    let all = records(store)?;
+    let by = |is_it: &dyn Fn(&Names) -> bool| {
+        let mut read = all
+            .iter()
+            .filter_map(|(id, kept)| Some((*id, kept.as_ref()?)));
+        read.find(|(_, kept)| is_it(&kept.names))
+    };
+    // a host that says the same whole path as before means the same store
+    let found = by(&|n| n.at == names.at).or_else(|| by(&|n| n.way == names.way));
+    let found = match (found, mark) {
+        (Some((id, kept)), _) => Some((id, Some(kept))),
+        (None, Some(id)) => match all.get(&id) {
+            Some(kept) => Some((id, kept.as_ref())),
+            None => has_some(store, &id)?.then_some((id, None)),
+        },
+        (None, None) => None,
+    };
+    let Some((id, kept)) = found else {
+        return Ok((None, Known::Not));
+    };
+    let known = match kept.cloned() {
+        None => Known::Unread,
+        Some(kept) => match kept.is {
+            Is::Copying => Known::Copying(kept),
+            Is::InUse => Known::InUse(kept),
+            Is::Ended => Known::Ended(kept),
+        },
+    };
+    Ok((Some(id), known))
+}
+
+/// **Why a path that no store here is known for may have had one all the same.** None: it is a new one. `but` is not looked at.
+fn unsure(
+    store: &CegStore,
+    names: &Names,
+    but: Option<&Id>,
+) -> Result<Option<&'static str>, StoreError> {
+    let all = records(store)?;
+    for (id, kept) in &all {
+        let why = match kept {
+            _ if Some(id) == but => continue,
+            None => "the record of a store here cannot be read, and it may be this one",
+            Some(kept) if kept.is == Is::Ended => continue,
+            Some(kept) if kept.was.contains(&names.at) => {
+                "the store that this path had was opened by another path since"
+            }
+            Some(kept) if kept.names.folder != names.folder && kept.names.file == names.file => {
+                "this store's folder has moved, and a store here whose file has the same name was not opened since"
+            }
+            Some(_) => continue,
+        };
+        return Ok(Some(why));
+    }
+    let mut from = vec![];
+    while let Some(at) = store.facts(PAIRS, &from, 1)?.pop() {
+        let Some(Ok(id)) = at.get(..32).map(Id::try_from) else {
+            return Err(StoreError::Invalid("the key of a sealed pair"));
+        };
+        if Some(&id) != but && !all.contains_key(&id) {
+            return Ok(Some("sealed pairs are here whose store has no record"));
+        }
+        // behind every pair of this one
+        from = key(&[&id, &[0xFF; 65]]);
+    }
+    let lost = !store.absence().sure();
+    Ok(lost.then_some("records of this store were lost, and that of this path may be among them"))
+}
+
+/// What a host can do where a store cannot be had any more.
+const BEGIN_ANEW: &str =
+    "Where its keys are gone for good, Engine::delete_mls_state lets this path begin anew";
 
 /// A pair as the value of its fact: the lengths of the first three, each in four bytes with the high one first, then all four.
 fn written(pair: &Sealed) -> Result<Vec<u8>, StoreError> {
@@ -147,6 +276,64 @@ fn pair_at(store: &CegStore, at: &[u8]) -> Done<Option<Sealed>> {
 pub(crate) struct SealedPairs {
     backend: CegBackend,
     id: Id,
+    /// The file that its pairs came from, as long as they may be in it still.
+    left: Left,
+}
+
+type Left = Arc<Mutex<Option<Behind>>>;
+
+struct Behind {
+    path: PathBuf,
+    /// The log has it.
+    said: bool,
+}
+
+/// A handle goes on after the host has deleted the store. SQLite's wrote into a file without a name then; here it is an error.
+fn is_not_deleted(store: &CegStore, id: &Id) -> Done<()> {
+    for at in records_of(id) {
+        if is_there(store, STORES, &at)? {
+            return Ok(());
+        }
+    }
+    Err(says(
+        "sealed_store_deleted",
+        "this store was deleted while it was open",
+    )
+    .into())
+}
+
+/// **Before a pair is deleted or written over: empty the file that it came from**, for what goes here would stay there. Where that cannot be done the
+/// change is made all the same, and the log says so, once for each handle.
+fn empty_first(s: &Statements, id: &Id, left: &Left, at: &[u8]) -> Done<()> {
+    let mut left = left.lock();
+    let Some(behind) = &mut *left else {
+        return Ok(());
+    };
+    if !is_there(s.store, PAIRS, at)? {
+        return Ok(());
+    }
+    let _one = ONE.lock();
+    let stays = match KeyFile::take(&behind.path) {
+        Err(e) => Err(Stays::ForNow(e.to_string())),
+        Ok(None) => Ok(()),
+        Ok(Some(file)) => empty_later(s, id, &file),
+    };
+    let (why, for_good) = match stays {
+        Ok(()) => {
+            *left = None;
+            return Ok(());
+        }
+        Err(Stays::ForNow(why)) => (why, false),
+        Err(Stays::ForGood(why)) => (why, true),
+    };
+    if !behind.said {
+        tracing::warn!(%why, "a sealed pair is deleted or written over, and the file that it was moved from still has it");
+        behind.said = true;
+    }
+    if for_good {
+        *left = None;
+    }
+    Ok(())
 }
 
 // Not `async fn`s: those in this folder are the backend's, and each has to be in a list of `lost.rs`.
@@ -158,9 +345,11 @@ impl SealedPairs {
     ) -> impl Future<Output = Result<Option<Sealed>, KVError>> + Send + '_ {
         let at = key(&[&self.id, ns_blind, key_blind]);
         let absence = self.backend.absence();
+        let id = self.id;
         self.backend.store("sealed_pair", move |store| {
             let pair = pair_at(store, &at)?;
             if pair.is_none() {
+                is_not_deleted(store, &id)?;
                 absence.may_lack("sealed_pair");
             }
             Ok(pair)
@@ -172,10 +361,13 @@ impl SealedPairs {
         pair: Sealed,
     ) -> impl Future<Output = Result<(), KVError>> + Send + '_ {
         let at = key(&[&self.id, &pair.ns_blind, &pair.key_blind]);
+        let (id, left) = (self.id, Arc::clone(&self.left));
         self.backend.statements("put_sealed_pair", move |s| {
+            empty_first(&s, &id, &left, &at)?;
             let mut batch = Batch::default();
             batch.put(PAIRS, at, written(&pair)?);
             let _alone = s.lock();
+            is_not_deleted(s.store, &id)?;
             Ok(batch.write(s.store)?)
         })
     }
@@ -186,8 +378,11 @@ impl SealedPairs {
         key_blind: &[u8],
     ) -> impl Future<Output = Result<(), KVError>> + Send + '_ {
         let at = key(&[&self.id, ns_blind, key_blind]);
+        let (id, left) = (self.id, Arc::clone(&self.left));
         self.backend.statements("delete_sealed_pair", move |s| {
+            empty_first(&s, &id, &left, &at)?;
             let _alone = s.lock();
+            is_not_deleted(s.store, &id)?;
             if !is_there(s.store, PAIRS, &at)? {
                 return Ok(());
             }
@@ -204,9 +399,10 @@ impl SealedPairs {
         ns_blind: &[u8],
     ) -> impl Future<Output = Result<Vec<Sealed>, KVError>> + Send + '_ {
         let of = key(&[&self.id, ns_blind]);
-        let absence = self.backend.absence();
+        let (id, absence) = (self.id, self.backend.absence());
         self.backend.statements("sealed_pairs", move |s| {
             let _alone = s.lock();
+            is_not_deleted(s.store, &id)?;
             let mut pairs = vec![];
             for at in under(s.store, PAIRS, &of)? {
                 pairs.extend(pair_at(s.store, &at)?);
@@ -237,15 +433,76 @@ impl CegBackend {
         };
         self.statements("open_sealed_pairs", move |s| {
             let _one = ONE.lock();
-            let (id, keys, custody) = open(&s, &folder, &path, row, hardware, older)?;
-            let pairs = SealedPairs { backend, id };
+            let (id, keys, custody, is_left) = open(&s, &folder, &path, row, hardware, older)?;
+            let left = is_left.then_some(Behind { path, said: false });
+            let left = Arc::new(Mutex::new(left));
+            let pairs = SealedPairs { backend, id, left };
             Ok((XChaChaKvStore::in_the_store(pairs, keys), custody))
+        })
+    }
+
+    /// **The host ends the store of `path`**: the file there goes, with what SQLite has beside it, and then every pair and the record, in one commit. No key is needed. Whether
+    /// there was anything.
+    ///
+    /// The file goes first: one that stayed would be taken over by the next open. Cut off between the two, the store is there as before, and the same call ends it.
+    pub(crate) fn delete_sealed_pairs(
+        &self,
+        path: PathBuf,
+    ) -> impl Future<Output = Result<bool, KVError>> + Send + '_ {
+        let folder = self.open.path.clone();
+        self.statements("delete_sealed_pairs", move |s| {
+            let _one = ONE.lock();
+            let names = names(&folder, &path);
+            // what cannot be read has no mark to go by
+            let mark = match KeyFile::take(&path) {
+                Err(Refused::InUse) => return Err(of_the_file(Refused::InUse).into()),
+                Ok(Some(file)) => file.stage().ok().and_then(Stage::mark),
+                _ => None,
+            };
+            let store = s.store;
+            let (id, _) = find(store, &names, mark.map(|m| m.store))?;
+            let had_file = delete_its_file(&path)?;
+            step("its file is deleted");
+            let _alone = s.lock();
+            let mut batch = Batch::default();
+            if let Some(id) = &id {
+                under(store, PAIRS, id)?
+                    .into_iter()
+                    .for_each(|at| batch.delete(PAIRS, at));
+                for at in records_of(id) {
+                    if is_there(store, STORES, &at)? {
+                        batch.delete(STORES, at);
+                    }
+                }
+            }
+            // where the next open could not tell, the host has told it now
+            if unsure(store, &names, id.as_ref())?.is_some() {
+                let ended = Kept {
+                    is: Is::Ended,
+                    names,
+                    was: vec![],
+                    moved: None,
+                    verifier: None,
+                };
+                let ended = encode(&ended)?;
+                for at in records_of(&random()?) {
+                    batch.put(STORES, at, ended.clone());
+                }
+            }
+            batch.write(store)?;
+            Ok(had_file || id.is_some())
         })
     }
 }
 
-/// The name of the host's store, and the hash of its whole path.
-fn names(folder: &Path, path: &Path) -> (Id, Id) {
+fn random() -> Result<Id, StoreError> {
+    let mut id = [0; 32];
+    getrandom::getrandom(&mut id)
+        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+    Ok(id)
+}
+
+fn names(folder: &Path, path: &Path) -> Names {
     let file = file_at(path);
     let file = std::path::absolute(&file).unwrap_or(file);
     // The folder's own name by the system. The file itself is not asked for, for it can go
@@ -263,7 +520,7 @@ fn names(folder: &Path, path: &Path) -> (Id, Id) {
     let hash = |kind: &str, parts: &[Vec<u8>]| {
         let mut all = vec![kind.as_bytes()];
         all.extend(parts.iter().map(Vec::as_slice));
-        named(&all)
+        hex::encode(named(&all))
     };
     let (from, to) = (parts(folder), parts(&file));
     let same = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
@@ -274,29 +531,12 @@ fn names(folder: &Path, path: &Path) -> (Id, Id) {
             [&up[..], &to[same..]].concat()
         }
     };
-    (hash("way", &way), hash("path", &to))
-}
-
-/// Which of the stores here is the host's, and what is known of it.
-fn find(store: &CegStore, (id, at): (Id, Id), mark: Option<Id>) -> Result<(Id, Known), StoreError> {
-    match known(store, &id)? {
-        Known::Not => {}
-        known => return Ok((id, known)),
+    Names {
+        at: hash("path", &to),
+        way: hash("way", &way),
+        file: hash("file", to.last().map_or(&[], std::slice::from_ref)),
+        folder: hash("folder", &from),
     }
-    let at = hex::encode(at);
-    for other in under(store, STORES, &[])? {
-        let is_it = matches!(get::<Kept>(store, STORES, &other), Ok(Some(kept)) if kept.at == at);
-        if let (true, Ok(other)) = (is_it, Id::try_from(&other[..])) {
-            return Ok((other, known(store, &other)?));
-        }
-    }
-    if let Some(mark) = mark {
-        match known(store, &mark)? {
-            Known::Not => {}
-            known => return Ok((mark, known)),
-        }
-    }
-    Ok((id, Known::Not))
 }
 
 fn says(name: &str, why: impl std::fmt::Display) -> KVError {
@@ -320,6 +560,9 @@ fn of_the_file(why: Refused) -> KVError {
     }
 }
 
+/// What an open gives: the store's name, its keys, and whether the file that it came from may have its pairs still.
+type Opened = (Id, Keys, MlsStateCustody, bool);
+
 fn open(
     s: &Statements,
     folder: &Path,
@@ -327,7 +570,7 @@ fn open(
     row: ContentMasterRow,
     hardware: Hardware,
     older: Result<Vec<ContentMasterRow>, BlobError>,
-) -> Done<(Id, Keys, MlsStateCustody)> {
+) -> Done<Opened> {
     let store = s.store;
     let names = names(folder, path);
     let file = KeyFile::take(path).and_then(|file| {
@@ -335,44 +578,86 @@ fn open(
         Ok(Some((file.stage()?, file.has_pairs()?, file)))
     });
     let mark = match &file {
-        Ok(Some((Stage::Marked(id) | Stage::Emptying(id) | Stage::Emptied(id), ..))) => Some(*id),
+        Ok(Some((stage, ..))) => stage.mark(),
         _ => None,
     };
-    let (id, known) = find(store, names, mark)?;
+    let (id, known) = find(store, &names, mark.map(|m| m.store))?;
     let is_here = matches!(known, Known::InUse(_) | Known::Unread);
     // what is in use here does not wait for what is left of its file
+    let mut is_left = false;
     let file = match file {
         Err(e) if is_here => {
             tracing::warn!(error = %e, "what is left of a file of sealed pairs could not be looked at");
+            is_left = true;
             None
         }
         file => file.map_err(of_the_file)?,
     };
     match (&file, &known) {
-        (None, Known::Copying) => {
-            let why = "this file was being moved, and is not there any more. What was copied of it is not all";
+        (None | Some((Stage::InUse, false, _)), Known::Copying(_))
+            if file.is_none() || id.is_some_and(|id| has_some(store, &id).unwrap_or(true)) =>
+        {
+            let why = format!("this file was being moved, and is not there any more. What was copied of it is not all. {BEGIN_ANEW}");
             return Err(says("sealed_file_gone", why).into());
+        }
+        (None | Some((Stage::InUse, false, _)), Known::Not) => {
+            if let Some(why) = unsure(store, &names, None)? {
+                store.absence().left_out("sealed_store");
+                tracing::warn!(%why, "a path for sealed pairs is not opened: nobody can tell whether it had a store");
+                return Err(says("sealed_store_unsure", format!("{why}. {BEGIN_ANEW}")).into());
+            }
+            let others = records(store)?.len();
+            if others > 0 {
+                tracing::warn!(
+                    others,
+                    "a new store of sealed pairs begins at a path that none was known for, and others are here"
+                );
+            }
         }
         (Some((Stage::InUse, true, _)), Known::InUse(_) | Known::Unread) => {
             let why = "this file was moved, and another one is in its place now: was an old one put back? Neither was touched";
             return Err(says("sealed_file_put_back", why).into());
         }
-        (Some((Stage::Emptying(_) | Stage::Emptied(_), ..)), Known::Not | Known::Copying) => {
-            let why = "this file's keys were moved into a store, and this one does not have them: is it another store, or an old copy of it?";
+        (
+            Some((Stage::Emptying(_) | Stage::Emptied(_), ..)),
+            Known::Not | Known::Copying(_) | Known::Ended(_),
+        ) => {
+            let why = format!("this file's keys were moved into a store, and this one does not have them: is it another store, or an old copy of it? {BEGIN_ANEW}");
             return Err(says("sealed_store_gone", why).into());
         }
         _ => {}
     }
 
     // the key first: a file that it does not open is not touched
-    let verifier = match &file {
-        _ if is_here => Some(verifier_here(store, &id, &known)?),
-        Some((.., file)) => {
-            let [ns, key] = Keys::VERIFIER_AT;
-            file.get(&ns, &key).map_err(of_the_file)?
+    let verifier = match (&file, &id) {
+        (_, Some(id)) if is_here => Some(verifier_here(store, id, &known)?),
+        (Some((_, has_pairs, file)), _) => {
+            // before anything that it says is believed
+            file.is_whole().map_err(of_the_file)?;
+            let verifier = file.verifier().map_err(of_the_file)?;
+            if verifier.is_none() && *has_pairs {
+                let why = "it has pairs, and not the one that tells the right key from a wrong one";
+                return Err(of_the_file(Refused::FileDamaged(why.into())).into());
+            }
+            verifier
         }
-        None => None,
+        _ => None,
     };
+    if let (Some((stage, _, file)), true) = (&file, is_here) {
+        let is_its = is_of_this(file, *stage, &known, verifier.as_ref()).map_err(of_the_file)?;
+        match stage {
+            _ if is_its => {}
+            Stage::Emptied(_) => {
+                tracing::warn!(
+                    "an emptied file of sealed pairs is of another move than the store here"
+                )
+            }
+            _ => {
+                let why = "this file was moved by another store, or at another time, and the pairs here are not its. Neither was touched";
+                return Err(says("sealed_file_put_back", why).into());
+            }
+        }
+    }
     let under = |row: &ContentMasterRow, hardware: Hardware| {
         let key = row.master_key_b64.as_ref().map(|b64| b64.as_str());
         with_key_of_row(&row.key_kind, key, &row.descriptor, hardware, |key| {
@@ -396,40 +681,84 @@ fn open(
         }
     };
 
+    let id = match id {
+        Some(id) => id,
+        None => random()?,
+    };
+    let before = match &known {
+        Known::Copying(kept) | Known::InUse(kept) => Some(kept),
+        _ => None,
+    };
+    let mut was = before.map_or(vec![], |kept| kept.was.clone());
+    if let Some(before) = before.filter(|kept| kept.names.at != names.at) {
+        was.push(before.names.at.clone());
+        was.drain(..was.len().saturating_sub(EARLIER));
+    }
+    // a file that has a mark keeps its number, and so has the one that is marked now
+    let moved = match (&file, before) {
+        (_, Some(kept)) if is_here => kept.moved.clone(),
+        (None, _) => None,
+        (Some(_), _) => Some(hex::encode(match mark {
+            Some(mark) => mark.number,
+            None => random()?,
+        })),
+    };
     let here = Here {
         s,
         id,
-        at: hex::encode(names.1),
         keys: &keys,
+        kept: Kept {
+            is: Is::Copying,
+            names,
+            was,
+            moved,
+            verifier: None,
+        },
         verifier,
     };
-    match (&file, known) {
-        (Some((stage, _, file)), Known::Not | Known::Copying) => {
+    match (&file, &known) {
+        (Some((stage, _, file)), Known::Not | Known::Copying(_) | Known::Ended(_)) => {
             take_over(&here, file, *stage)?;
-            empty(&here, file);
+            is_left = is_told(empty_it(s, file));
         }
-        (_, Known::Not | Known::Copying) => {
-            store.absence().may_lack("sealed_store");
-            here.in_use()?;
-        }
+        (None, Known::Not | Known::Copying(_) | Known::Ended(_)) => here.in_use()?,
         (file, known) => {
-            if !matches!(&known, Known::InUse(kept) if kept.at == here.at) {
+            if !matches!(known, Known::InUse(kept) if kept.names == here.kept.names) {
                 // it is for a later open, and this one goes on without it
                 if let Err(e) = here.in_use() {
                     tracing::warn!(error = %e, "where a store of sealed pairs is was not noted");
                 }
             }
-            match file {
-                Some((Stage::Emptying(_), _, file)) => empty(&here, file),
-                Some((Stage::Marked(_), _, file)) if all_read(store, &id)? => empty(&here, file),
-                Some((Stage::Marked(_), ..)) => tracing::error!(
-                    "sealed pairs are lost or damaged in the store, so the file that they came from is not emptied: it may have them"
-                ),
-                _ => {}
+            if let Some((Stage::Marked(_) | Stage::Emptying(_), _, file)) = file {
+                is_left = is_told(empty_later(s, &id, file));
             }
         }
     }
-    Ok((id, keys, custody))
+    Ok((id, keys, custody, is_left))
+}
+
+/// Is this the file that the pairs here came from? By the number of the move and by the pair that tells the key: each of them is random.
+fn is_of_this(
+    file: &KeyFile,
+    stage: Stage,
+    known: &Known,
+    here: Option<&Sealed>,
+) -> Result<bool, Refused> {
+    let Some(mark) = stage.mark() else {
+        // nothing is in it
+        return Ok(true);
+    };
+    let same_number = match known {
+        Known::InUse(kept) => kept.moved.as_deref() == Some(&*hex::encode(mark.number)),
+        // found by the store's name in the mark, which is random too
+        _ => true,
+    };
+    let same_key = match file.verifier()? {
+        Some(there) => Some(&there) == here,
+        // it goes with the first ones
+        None => !matches!(stage, Stage::Marked(_)) || !file.has_pairs()?,
+    };
+    Ok(same_number && same_key)
 }
 
 /// The pair by which a key is known, of a store that is in use here. Without it no key can be told from another, and to seal a new one would be to begin anew.
@@ -447,7 +776,8 @@ fn verifier_here(store: &CegStore, id: &Id, known: &Known) -> Done<Sealed> {
     };
     let again = hex::decode(again).unwrap_or_default();
     read(&ns, &of, &again).ok_or_else(|| {
-        let why = format!("the record that tells the right key: {why}, nor is its copy");
+        let why =
+            format!("the record that tells the right key: {why}, nor is its copy. {BEGIN_ANEW}");
         says("sealed_store_damaged", why).into()
     })
 }
@@ -456,8 +786,9 @@ fn verifier_here(store: &CegStore, id: &Id, known: &Known) -> Done<Sealed> {
 struct Here<'a> {
     s: &'a Statements<'a>,
     id: Id,
-    at: String,
     keys: &'a Keys,
+    /// What is to be known of it: [`Self::says`] has the rest.
+    kept: Kept,
     verifier: Option<Sealed>,
 }
 
@@ -476,33 +807,49 @@ impl Here<'_> {
         batch.write(self.s.store)
     }
 
-    fn says(&self, in_use: bool, verifier: Option<&Sealed>) -> Result<Vec<u8>, StoreError> {
-        encode(&Kept {
-            in_use,
-            at: self.at.clone(),
+    /// The two copies of its record.
+    fn says(&self, batch: &mut Batch, is: Is, verifier: Option<&Sealed>) -> Result<(), StoreError> {
+        let kept = Kept {
+            is,
             verifier: verifier.map(written).transpose()?.map(hex::encode),
-        })
+            ..self.kept.clone()
+        };
+        let kept = encode(&kept)?;
+        for at in records_of(&self.id) {
+            batch.put(STORES, at, kept.clone());
+        }
+        Ok(())
     }
 
     /// **From now on the pairs here are the truth.** One commit, with the pair that tells the key where there is none.
     fn in_use(&self) -> Result<(), KVError> {
-        let failed = |e: StoreError| says("sealed_store_not_begun", e);
         let fresh = match &self.verifier {
             Some(_) => None,
             None => Some(self.keys.verifier()?),
         };
         let pair = self.verifier.as_ref().or(fresh.as_ref());
-        let mut batch = Batch::default();
-        batch.put(
-            STORES,
-            self.id.to_vec(),
-            self.says(true, pair).map_err(failed)?,
-        );
-        if let Some(pair) = pair {
-            let at = key(&[&self.id, &pair.ns_blind, &pair.key_blind]);
-            batch.put(PAIRS, at, written(pair).map_err(failed)?);
-        }
-        self.write(batch).map_err(failed)
+        let batch = || {
+            let mut batch = Batch::default();
+            self.says(&mut batch, Is::InUse, pair)?;
+            if let Some(pair) = pair {
+                let at = key(&[&self.id, &pair.ns_blind, &pair.key_blind]);
+                batch.put(PAIRS, at, written(pair)?);
+            }
+            // one way leads to one store: another that had it from an earlier place of this store's folder is found by its whole path
+            for (id, other) in records(self.s.store)? {
+                if let Some(mut other) =
+                    other.filter(|o| id != self.id && o.names.way == self.kept.names.way)
+                {
+                    other.names.way.clear();
+                    let other = encode(&other)?;
+                    for at in records_of(&id) {
+                        batch.put(STORES, at, other.clone());
+                    }
+                }
+            }
+            self.write(batch)
+        };
+        batch().map_err(|e: StoreError| says("sealed_store_not_begun", e))
     }
 }
 
@@ -511,7 +858,11 @@ fn take_over(here: &Here, file: &KeyFile, stage: Stage) -> Done<()> {
     copy(here, file).map_err(of_the_file)?;
     step("before the mark");
     if stage == Stage::InUse {
-        file.mark(&here.id).map_err(of_the_file)?;
+        let number = here.kept.moved.as_deref().unwrap_or_default();
+        let number = hex::decode(number).ok().and_then(|n| n.try_into().ok());
+        let number = number.ok_or(StoreError::Invalid("the number of a move"))?;
+        let store = here.id;
+        file.mark(Mark { store, number }).map_err(of_the_file)?;
     }
     step("after the mark");
     here.in_use()?;
@@ -519,12 +870,11 @@ fn take_over(here: &Here, file: &KeyFile, stage: Stage) -> Done<()> {
     Ok(())
 }
 
-/// Make what is here the same as what the file has, and compare all of it. A copy from a call before can be of another state of the file.
+/// Make what is here the same as what the file has, and compare all of it. A copy from a call before can be of another state of the file, which was found whole.
 fn copy(here: &Here, file: &KeyFile) -> Result<(), Refused> {
-    file.is_whole()?;
     let store = here.s.store;
     let mut batch = Batch::default();
-    batch.put(STORES, here.id.to_vec(), here.says(false, None)?);
+    here.says(&mut batch, Is::Copying, None)?;
     let (mut many, mut bytes, mut all) = (0, 0, HashSet::new());
     file.each(&mut |pair| {
         let (at, value) = (here.key_of(&pair)?, written(&pair)?);
@@ -577,14 +927,53 @@ fn all_read(store: &CegStore, id: &Id) -> Result<bool, StoreError> {
     Ok(store.absence().sure())
 }
 
-/// Empty the file. If that fails the store opens all the same, and the next open tries again.
-fn empty(here: &Here, file: &KeyFile) {
+/// Why a file that was moved still has its pairs.
+enum Stays {
+    /// The next try can be another one.
+    ForNow(String),
+    ForGood(String),
+}
+
+/// Empty the file whose pairs were compared just now.
+fn empty_it(s: &Statements, file: &KeyFile) -> Result<(), Stays> {
     // a power cut could take what is here, and then the file is all there is
-    if here.s.store.durability() != Durability::Synced {
-        tracing::warn!("the store's volume does not keep syncs, so a file of sealed pairs that was moved into it keeps them too");
-        return;
+    if s.store.durability() != Durability::Synced {
+        let why = "the store's volume does not keep syncs, so the file keeps the pairs too";
+        return Err(Stays::ForGood(why.into()));
     }
-    if let Err(e) = file.empty(&here.id) {
-        tracing::error!(error = %e, "a file of sealed pairs was moved and could not be emptied. They are sealed");
+    file.empty().map_err(|e| Stays::ForNow(e.to_string()))
+}
+
+/// Whether the file has its pairs still, which the log is told. The store opens all the same, and the next open tries again.
+fn is_told(done: Result<(), Stays>) -> bool {
+    let Err(Stays::ForNow(why) | Stays::ForGood(why)) = &done else {
+        return false;
+    };
+    tracing::error!(%why, "a file of sealed pairs was moved and is not emptied. They are sealed");
+    true
+}
+
+/// Empty the file of a move that was made before: if it is of this store, and if nothing of it was lost here since.
+fn empty_later(s: &Statements, id: &Id, file: &KeyFile) -> Result<(), Stays> {
+    let for_now = |e: &dyn std::fmt::Display| Stays::ForNow(e.to_string());
+    let stage = file.stage().map_err(|e| for_now(&e))?;
+    if matches!(stage, Stage::Emptied(_)) {
+        return Ok(());
     }
+    let kept = records(s.store).map_err(|e| for_now(&e))?.remove(id);
+    let known = kept.flatten().map_or(Known::Unread, Known::InUse);
+    let here = verifier_here(s.store, id, &known).ok();
+    if !is_of_this(file, stage, &known, here.as_ref()).map_err(|e| for_now(&e))? {
+        return Err(Stays::ForGood(
+            "it is of another move than the pairs here".into(),
+        ));
+    }
+    if !all_read(s.store, id).map_err(|e| for_now(&e))? {
+        let why = "sealed pairs are lost or damaged in the store, and the file may have them";
+        return Err(Stays::ForGood(why.into()));
+    }
+    if matches!(stage, Stage::Marked(_)) {
+        file.is_whole().map_err(|e| Stays::ForGood(e.to_string()))?;
+    }
+    empty_it(s, file)
 }

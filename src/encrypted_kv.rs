@@ -512,6 +512,24 @@ impl Keys {
         Ok(Zeroizing::new(k))
     }
 
+    /// Whether the sealed key of this pair is the one that it stands at. A pair that was laid in another one's place has the other's
+    /// key with it.
+    #[cfg(feature = "ceg")]
+    fn is_in_its_place(
+        &self,
+        ns_bytes: &[u8],
+        k_value: &[u8; KEY_LEN],
+        pair: &Sealed,
+    ) -> Result<(), KVError> {
+        let key = Zeroizing::new(unseal(k_value, &pair.key_nonce, &pair.key_ct)?);
+        if self.key_blind(ns_bytes, &key)[..] == pair.key_blind[..] {
+            return Ok(());
+        }
+        Err(KVError::AuthFailure(
+            "this is the pair of another key".into(),
+        ))
+    }
+
     /// `ns_blind = HMAC-SHA3-256(K_blind, ns_bytes)`.
     fn ns_blind(&self, ns_bytes: &[u8]) -> [u8; 32] {
         ciris_crypto::hmac::sha3_256(&self.k_blind, ns_bytes)
@@ -779,6 +797,99 @@ impl XChaChaKvStore {
     }
 }
 
+/// **Delete a store's file**, and what SQLite has beside it. Whether there was anything. Zeros are written over each first; on a disk that
+/// writes elsewhere they can miss the old bytes, which are sealed.
+///
+/// Nothing is touched where somebody else has the file open, and where it has tables that are not this store's: then it is no file
+/// of ours alone. One that is damaged goes, for a host may want to be rid of just that.
+pub(crate) fn delete_its_file(path: &Path) -> Result<bool, KVError> {
+    use std::io::ErrorKind::NotFound;
+    let says = |name: &str, why: &dyn std::fmt::Display| KVError::Backend(format!("{name}: {why}"));
+    let unread = |why: &dyn std::fmt::Display| says("sealed_file_unread", why);
+    #[cfg(feature = "ceg")]
+    let file = crate::store::moving::sealed::file_at(path);
+    #[cfg(not(feature = "ceg"))]
+    let file = path.to_owned();
+    let is_link = path.is_symlink();
+    let file = match std::fs::metadata(&file) {
+        Ok(m) if m.is_file() => file.canonicalize().map_err(|e| unread(&e))?,
+        Ok(_) => return Err(unread(&"at its path is something else than a file")),
+        Err(e) if e.kind() == NotFound && is_link => {
+            return Err(unread(&"its path is a link to a file that is not there"))
+        }
+        Err(e) if e.kind() == NotFound => file,
+        Err(e) => return Err(unread(&e)),
+    };
+    if file.is_file() {
+        match tables_of_others(&file) {
+            Ok(0) => {}
+            Ok(_) => {
+                let why = "this file has tables that are not of sealed pairs. It was not touched";
+                return Err(says("sealed_file_shared", &why));
+            }
+            Err(e)
+                if matches!(
+                    e.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) =>
+            {
+                let why = "somebody else has this file open. It was not touched";
+                return Err(says("sealed_file_in_use", &why));
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "a file of sealed pairs that does not read is deleted")
+            }
+        }
+    }
+    let mut some = false;
+    for end in ["", "-journal", "-wal", "-shm"] {
+        let mut name = file.as_os_str().to_owned();
+        name.push(end);
+        some |= wiped(Path::new(&name)).map_err(|e| says("sealed_file_not_deleted", &e))?;
+    }
+    if is_link {
+        std::fs::remove_file(path).map_err(|e| says("sealed_file_not_deleted", &e))?;
+    }
+    // so that a power cut does not bring the names back
+    #[cfg(unix)]
+    if let Some(Ok(folder)) = file.parent().map(std::fs::File::open) {
+        _ = folder.sync_all();
+    }
+    Ok(some)
+}
+
+/// How many tables this file has that are not of sealed pairs. It holds the file alone while it looks.
+fn tables_of_others(file: &Path) -> rusqlite::Result<i64> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let c = Connection::open_with_flags(file, flags)?;
+    c.execute_batch(
+        "PRAGMA locking_mode = EXCLUSIVE; PRAGMA busy_timeout = 2000; BEGIN EXCLUSIVE; COMMIT",
+    )?;
+    c.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+         AND name NOT IN ('encrypted_kv', 'moved_pairs', 'moved_to_the_ceg_store', 'moved_zeros')",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Write zeros over this file and delete it. Whether it was there.
+fn wiped(file: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    let mut open = match std::fs::OpenOptions::new().write(true).open(file) {
+        Ok(open) => open,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let len = open.metadata()?.len();
+    std::io::copy(&mut std::io::repeat(0).take(len), &mut open)?;
+    open.sync_all()?;
+    drop(open);
+    std::fs::remove_file(file)?;
+    Ok(true)
+}
+
 /// The arms of [`XChaChaKvStore::open_mls_state_from_row`], which has the words
 /// for them, over whatever holds the pairs: `open` is called with the key that
 /// the row names, and where it answers [`KVError::WrongPassphrase`] under a
@@ -916,16 +1027,19 @@ impl EncryptedKVStore for XChaChaKvStore {
             let k_value = self.keys.k_value(&ns_bytes)?;
             Ok::<_, KVError>((ns_blind, key_blind, k_value))
         })();
+        #[cfg(feature = "ceg")]
+        let ns_bytes = ns.as_bytes().to_vec();
         async move {
             let (ns_blind, key_blind, k_value) = res?;
             let conn = match &self.place {
                 Place::Sqlite(conn) => conn,
                 #[cfg(feature = "ceg")]
                 Place::Ceg(pairs) => {
-                    let pair = pairs.get(&ns_blind, &key_blind).await?;
-                    return pair
-                        .map(|p| unseal(&k_value, &p.nonce, &p.value_ct))
-                        .transpose();
+                    let Some(pair) = pairs.get(&ns_blind, &key_blind).await? else {
+                        return Ok(None);
+                    };
+                    self.keys.is_in_its_place(&ns_bytes, &k_value, &pair)?;
+                    return unseal(&k_value, &pair.nonce, &pair.value_ct).map(Some);
                 }
             };
             let row: Option<(Vec<u8>, Vec<u8>)> = Self::blocking(conn, move |conn| {
@@ -1046,13 +1160,21 @@ impl EncryptedKVStore for XChaChaKvStore {
             Ok::<_, KVError>((ns_blind, k_value))
         })();
         let prefix = prefix.to_vec();
+        #[cfg(feature = "ceg")]
+        let ns_bytes = ns.as_bytes().to_vec();
         async move {
             let (ns_blind, k_value) = res?;
             // Pull every row in the namespace (exact ns_blind match), then
             // open + filter in this task. O(namespace size).
             let rows: Vec<Sealed> = match &self.place {
                 #[cfg(feature = "ceg")]
-                Place::Ceg(pairs) => pairs.all(&ns_blind).await?,
+                Place::Ceg(pairs) => {
+                    let all = pairs.all(&ns_blind).await?;
+                    for pair in &all {
+                        self.keys.is_in_its_place(&ns_bytes, &k_value, pair)?;
+                    }
+                    all
+                }
                 Place::Sqlite(conn) => {
                     Self::blocking(conn, move |conn| {
                         let mut stmt = conn.prepare(
