@@ -210,9 +210,12 @@ pub use engine::{
 };
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 pub use engine::{
-    GoneBecause, LocalDeviceKeys, OwnCopyAnswered, OwnCopyReading, OwnCopyWaiting, RemovalAsk,
-    Silence, WithdrawalSweep,
+    GoneBecause, KeptTables, LocalDeviceKeys, OwnCopyAnswered, OwnCopyReading, OwnCopyWaiting,
+    RemovalAsk, Silence, WithdrawalSweep,
 };
+// v63.8.0 — what the verbs over an agent's graph and its records answer.
+#[cfg(all(any(feature = "postgres", feature = "sqlite"), feature = "cirisgraph"))]
+pub use engine::{agent_rows_written, AgentPut, AgentRecordsError, AgentSync, GraphNodeAt};
 // v11.9.0 (CIRISPersist#337) — CC 0.7 wire-vocabulary range-steward surface
 // at the crate root so consumers `use ciris_persist::{TRACE_BATCH_KIND,
 // WIRE_VOCABULARY_HASH}` alongside `Engine`. CIRISServer/lens-core repins its
