@@ -368,7 +368,7 @@ pub(super) fn tell_spent() {
     all.sort_by_key(|(_, t)| std::cmp::Reverse(t.1 + t.2 + t.3));
     for (read, (n, old, new, print)) in all.iter().take(40) {
         let s = |t: &u128| *t as f64 / 1e9;
-        println!("SPENT {read}: {n} times, old {:.2} s, new {:.2} s, prints {:.2} s", s(old), s(new), s(print));
+        println!("SPENT {read}: {n} times; {:.2} s old; {:.2} s new; {:.2} s prints", s(old), s(new), s(print));
     }
 }
 
