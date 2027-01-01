@@ -29,7 +29,7 @@ jobs:
         echo '${{ matrix.do }}' | tr ';' '\n' | while read -r c; do echo "RUN $c"; sudo ./real-cuts run seeds=1..99999 cuts=400 keep=$PWD/kept $c > one.txt 2>&1 < /dev/null || [ $? = 1 ] || { echo NO RESULT; tail -20 one.txt; }; grep -A90 '^== ' one.txt | cut -c1-900; done | tee result-${{ matrix.group }}.txt; exit ${PIPESTATUS[0]}
     - name: make what is kept readable
       if: always()
-      run: sudo chown -R "$USER" kept 2>/dev/null; ls -la kept || true
+      run: sudo chown -R "$USER" kept 2>/dev/null; ls kept | head -50; sudo dmesg | grep -i f2fs | grep -viE 'recover|checkpoint version|invalid crc|Mounted' | cut -c1-200 | tail -60 || true
     - uses: actions/upload-artifact@v4
       if: always()
       with:
