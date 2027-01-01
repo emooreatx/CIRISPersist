@@ -1,0 +1,2 @@
+--lib --test tables_secrets --success-output immediate
+test(rev)
