@@ -195,13 +195,14 @@ async fn world(dsn: &str) -> World {
         })
         .collect();
     let nonce: [u8; 32] = sha2::Sha256::digest(b"mls-step").into();
+    let holder = [p.pen.iss.as_str()];
     let founded = found_room(
         &p.pen,
         &Founding {
             kind: GroupKind::Community,
             name: "mls step room",
             founders: &founders,
-            duty_holders: &[],
+            duty_holders: &[("moderate", &holder)],
             consensus_protocol: "majority",
             founded_at_ms: 1_000,
             nonce: &nonce,
@@ -895,20 +896,14 @@ async fn ends_name_trusted_through(dsn: &str) {
     let _ = rv_id;
 
     // the resignation names them, and a reason
-    let b_voice =
-        w.p.engine
-            .mls_signer_voice(&w.b.pen.iss)
-            .await
-            .expect("voice")
-            .expect("a roster key has a voice head");
     let r = resign(
         &w.b.pen,
         GroupKind::Community,
         &w.group,
         &ResignRefs::PublicRoom {
             head: &w.head,
-            voice: &b_voice.head,
-            voice_cites: &b_voice.cites,
+            voice: None,
+            cites: &[],
             trusted_through: &tt,
         },
         Some(3),
@@ -930,8 +925,8 @@ async fn ends_name_trusted_through(dsn: &str) {
         &w.group,
         &ResignRefs::PublicRoom {
             head: &w.head,
-            voice: &b_voice.head,
-            voice_cites: &b_voice.cites,
+            voice: None,
+            cites: &[],
             trusted_through: &many,
         },
         None,
@@ -2220,6 +2215,7 @@ async fn a_commit_names_two_admissions(dsn: &str) {
             &prop_row.0,
             None,
             &RoomVoice::Public,
+            &[],
             at + 10,
         )
         .expect("acceptance");
@@ -2233,6 +2229,7 @@ async fn a_commit_names_two_admissions(dsn: &str) {
                 group: &w.group,
                 member: &new.pen.iss,
                 head: &head,
+                further_heads: &[],
                 effective_at_ms: at + 20,
                 asserted_at_ms: at + 20,
                 voice: RoomVoice::Public,

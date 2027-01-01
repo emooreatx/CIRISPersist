@@ -1,0 +1,2 @@
+--test rev_sealed --no-capture --run-ignored all
+binary(rev_sealed) and not test(::rev)
