@@ -25,7 +25,11 @@ fn main() {
         ["write", work, folder, seed, steps, name] => {
             let work = work::Work::new(work, seed.parse().unwrap(), steps.parse().unwrap());
             let marker = sys::Marker::new(Some(name));
-            work.write(Path::new(folder), &mut |n| marker.mark(&format!("step-{n}")));
+            let pause = std::env::var("PAUSE").map_or(0, |ms| ms.parse().unwrap());
+            work.write(Path::new(folder), &mut |n| {
+                marker.mark(&format!("step-{n}"));
+                std::thread::sleep(std::time::Duration::from_millis(pause));
+            });
             marker.mark("written-0");
         }
         ["beside", folder, seed] => beside(Path::new(folder), seed.parse().unwrap()).unwrap(),

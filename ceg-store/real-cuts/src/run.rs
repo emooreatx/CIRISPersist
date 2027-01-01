@@ -98,6 +98,7 @@ fn write(s: &Settings, v: &Volume, dir: &Path, seed: u64, steps: usize) -> Optio
         .then(|| Command::new(&me).args(["beside", words(&mounted), &seed.to_string()]).spawn().unwrap());
     let mut writer = Command::new(&me);
     writer.args(["write", &s.get("work", "store"), words(&mounted), &seed.to_string(), &steps.to_string(), &logged.name]);
+    writer.env("PAUSE", s.number("pause", 0).to_string());
     match &s.get("mistake", "none")[..] {
         "none" => {}
         what => {
