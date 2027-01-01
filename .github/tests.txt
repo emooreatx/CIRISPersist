@@ -1,0 +1,2 @@
+--lib --test tables_tasks --test tables_thoughts --test tables_tickets --test rev_probes --test rev_mutants --no-capture --test-threads 2
+binary(rev_probes) | binary(rev_mutants) | (kind(lib) & test(/store::ceg::(lost|spaces|asks|unread)/))

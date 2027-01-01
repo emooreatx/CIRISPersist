@@ -151,6 +151,22 @@ impl std::fmt::Debug for ContentMasterRow {
     }
 }
 
+/// v63.12.0 (§11.7) — whether something in the store is under the seal's seed already: a sealed
+/// content master, or the sealed master of the secrets. Both come from ONE seed, so whoever would
+/// make one where it is missing asks this first: a new seed beside either of them is another root.
+#[cfg(feature = "sqlite")]
+pub(crate) const SEED_IN_USE_SQLITE: &str = "SELECT EXISTS ( \
+     SELECT 1 FROM cirislens_secrets_master_key_meta \
+     WHERE key_kind = 'hardware' AND activated_at IS NOT NULL AND deactivated_at IS NULL \
+ ) OR EXISTS (SELECT 1 FROM federation_content_master WHERE key_kind = 'hardware')";
+
+/// [`SEED_IN_USE_SQLITE`] for Postgres.
+#[cfg(feature = "postgres")]
+pub(crate) const SEED_IN_USE_POSTGRES: &str = "SELECT EXISTS ( \
+     SELECT 1 FROM cirislens_secrets.master_key_meta \
+     WHERE key_kind = 'hardware' AND activated_at IS NOT NULL AND deactivated_at IS NULL \
+ ) OR EXISTS (SELECT 1 FROM cirislens.federation_content_master WHERE key_kind = 'hardware')";
+
 /// v43.0.0 (§10.2) — **resolve the content-at-rest master key.**
 ///
 /// This is the function `at_rest_cascade`'s module header has always
@@ -990,12 +1006,12 @@ pub mod orchestrate {
         }
         // A NULL slot is confirmed, and no slot at all projects a grant that
         // concluded once its sealing row landed ([`sealed_slot`]).
+        // The voice says whose grants to look among; whether one concludes is read of the row.
         let viewer = viewer_key_id.to_owned();
-        let voice =
-            crate::ask::seats::person_of_key(backend, &viewer, crate::ask::seats::Reader::Everyone)
-                .await
-                .map_err(|e| BlobError::Backend(format!("viewer grant: {e}")))?
-                .unwrap_or(viewer);
+        let voice = crate::ask::seats::person_of_own_key(backend, &viewer)
+            .await
+            .map_err(|e| BlobError::Backend(format!("viewer grant: {e}")))?
+            .map_or(viewer, |(voice, _)| voice);
         crate::ask::content_grants::sealed_slot(backend, &voice, at_rest_sha256, viewer_key_id)
             .await
             .map_err(|e| BlobError::Backend(format!("viewer grant: {e}")))
@@ -1388,41 +1404,6 @@ pub mod blob_invariants {
     fn sha(bytes: &[u8]) -> [u8; 32] {
         use sha2::Digest as _;
         sha2::Sha256::digest(bytes).into()
-    }
-
-    // ── I21 ──────────────────────────────────────────────────────────────
-    /// A matcher double that records every body it is shown.
-    pub struct RecordingMatcher {
-        /// Every body `check` was shown, in order.
-        pub seen: std::sync::Mutex<Vec<Vec<u8>>>,
-        /// Report a match (policy: refuse) for every body.
-        pub refuse: bool,
-    }
-
-    #[async_trait::async_trait]
-    impl crate::federation::PerceptualHashMatcher for RecordingMatcher {
-        async fn check(
-            &self,
-            _sha256: &[u8; 32],
-            body: &[u8],
-        ) -> Result<crate::federation::HashMatchResult, crate::federation::HashMatchError> {
-            self.seen.lock().unwrap().push(body.to_vec());
-            Ok(if self.refuse {
-                crate::federation::HashMatchResult::Match {
-                    database: crate::federation::HashDatabaseId("i21".into()),
-                    score: 0.99,
-                    threshold: 0.5,
-                }
-            } else {
-                crate::federation::HashMatchResult::NoMatch
-            })
-        }
-        fn databases(&self) -> &[crate::federation::HashDatabaseId] {
-            &[]
-        }
-        fn on_match_policy(&self) -> crate::federation::OnMatchPolicy {
-            crate::federation::OnMatchPolicy::Refuse
-        }
     }
 
     // ═════════════════════════════════════════════════════════════════════
