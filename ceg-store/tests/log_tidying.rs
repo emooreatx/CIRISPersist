@@ -218,6 +218,7 @@ fn every_state_of_two_files() {
         println!("{state}, note {note:?}: {n} disks, damage told {told}");
     }
     assert_eq!(seen.len(), 4 * 5, "every state was met");
+    assert!(seen.values().all(|(n, _)| *n >= 30), "{seen:?}");
 }
 
 /// The log's word that the segment was tidied is the last commit and is damaged, so it is cut off as if it
@@ -250,7 +251,7 @@ fn the_last_word_of_a_tidying_is_damaged() {
 #[test]
 fn a_wrong_bit_at_every_step() {
     let mut rng = Rng(7);
-    let mut lost = 0;
+    let (mut lost, mut bits) = (0, 0);
     let s = story(true);
     for after in s.begun..=s.record.len() {
         for variant in 0..3 {
@@ -265,14 +266,18 @@ fn a_wrong_bit_at_every_step() {
                         spoil(&mut image, note);
                         image.get_mut(name).unwrap()[at] ^= 1 << rng.below(8);
                         let what = format!("after {after}, disk {variant}, byte {at} of {name}, {note:?}");
-                        lost += usize::from(!open_and_erase(&image, &s.before, 1, &what).is_empty());
+                        let mut without = cut.clone();
+                        spoil(&mut without, note);
+                        bits += usize::from(without != image);
+                        let told = !open_and_erase(&image, &s.before, 1, &what).is_empty();
+                        lost += usize::from(told);
                     }
                 }
             }
         }
     }
-    println!("{lost} times damage was told");
-    assert!(lost > 100);
+    println!("{bits} wrong bits, {lost} times damage was told");
+    assert!(lost > 100 && bits > 10_000, "{lost} {bits}");
 }
 
 /// A damaged note is written again by the open, so that damage to its other copy finds a sound one.
@@ -305,6 +310,9 @@ impl Files for Loose {
     fn delete(&self, name: &str) -> ceg_store::Result<()> {
         self.0.delete(name)
     }
+    fn names(&self, folder: &str) -> ceg_store::Result<Option<Vec<String>>> {
+        self.0.names(folder)
+    }
     fn free_space(&self) -> ceg_store::Result<Option<u64>> {
         Ok(None)
     }
@@ -331,6 +339,8 @@ fn an_old_file_comes_back() {
                 let files = Mem::from(image(&s.record, s.record.len(), 0));
                 let ((mut log, mut m), _) = open(&files, SETTINGS, s.after.clone()).unwrap();
                 m.add(&log.erase(&[2; 32], &m.voices(&[2; 32]), &TestRule).unwrap());
+                let four = m.rows.values().find(|e| e.statement == [4; 32]).unwrap().clone();
+                m.add(&log.erase_voice(&four.row, four.number, four.at, &TestRule).unwrap());
                 drop(log);
                 let mut back = files.image();
                 back.insert(OLD.into(), old.clone());
@@ -350,10 +360,10 @@ fn an_old_file_comes_back() {
                     let e = m.rows.values().find(|e| e.statement == [i; 32]).unwrap();
                     let bytes =
                         log.statement(e.at, &e.statement).unwrap_or_else(|e| panic!("{what}: row {i}: {e}")).bytes;
-                    assert_eq!(bytes, (i != 0 && i != 2).then(|| plain(i)), "{what}: row {i}");
+                    assert_eq!(bytes, (![0, 2, 4].contains(&i)).then(|| plain(i)), "{what}: row {i}");
                 }
                 m.add(&log.erase(&[1; 32], &m.voices(&[1; 32]), &TestRule).unwrap());
-                for i in [1, 2] {
+                for i in [1, 2, 4] {
                     let tag = &plain(i)[11..31];
                     let left = files.image().into_iter().find(|(_, f)| f.windows(20).any(|w| w == tag));
                     assert_eq!(left.map(|f| f.0), None, "{what}: text of row {i} is left");
@@ -414,6 +424,8 @@ fn the_new_file_is_lost_and_the_old_one_back() {
     let files = Mem::from(image(&s.record, s.record.len(), 0));
     let ((mut log, mut m), _) = open(&files, SETTINGS, s.after.clone()).unwrap();
     m.add(&log.erase(&[2; 32], &m.voices(&[2; 32]), &TestRule).unwrap());
+    let four = m.rows.values().find(|e| e.statement == [4; 32]).unwrap().clone();
+    m.add(&log.erase_voice(&four.row, four.number, four.at, &TestRule).unwrap());
     drop(log);
     let mut back = files.image();
     back.insert(OLD.into(), image(&s.record, s.ready, 0)[OLD].clone());
@@ -423,7 +435,11 @@ fn the_new_file_is_lost_and_the_old_one_back() {
     assert!(!damage.is_empty(), "nothing is told");
     for i in 0..15u8 {
         let e = m.rows.values().find(|e| e.statement == [i; 32]).unwrap();
-        assert_eq!(log.statement(e.at, &e.statement).unwrap().bytes, (i != 0 && i != 2).then(|| plain(i)), "row {i}");
+        assert_eq!(
+            log.statement(e.at, &e.statement).unwrap().bytes,
+            (![0, 2, 4].contains(&i)).then(|| plain(i)),
+            "row {i}"
+        );
     }
 }
 
@@ -450,13 +466,14 @@ fn an_erasure_cut_short_while_two_files_are_there() {
     let c = log.erase(&[1; 32], &m.voices(&[1; 32]), &TestRule).unwrap();
     drop((t, log));
     let record = files.record();
-    let mut two = 0;
+    let (mut two, mut others) = (0, Others::than(image(&record, record.len(), 1)));
     for after in from..=record.len() {
         for variant in 0..8 {
             for damaged in [false, true] {
                 for (kind, index) in [("told", &m), ("lagging", &before), ("none", &Model::default())] {
                     let what = format!("after {after}, disk {variant}, damaged {damaged}, index {kind}");
                     let mut image = image(&record, after, variant);
+                    others.see(&image);
                     two += usize::from(there(&image, OLD) && there(&image, NEW));
                     if damaged {
                         assert!(flip(&mut image, &format!("log-{:08}", hurt.segment), hurt.offset as usize + 5));
@@ -465,7 +482,7 @@ fn an_erasure_cut_short_while_two_files_are_there() {
                     let ((log, now), _) = open(&files, SETTINGS, index.clone()).unwrap();
                     let e = now.rows.values().find(|e| e.statement == [1; 32]).unwrap();
                     let bytes = log.statement(e.at, &e.statement).unwrap_or_else(|e| panic!("{what}: {e}")).bytes;
-                    assert_eq!(bytes.is_none(), now.erased.contains(&[1; 32]), "{what}: log and index differ");
+                    assert_eq!(bytes.is_none(), now.erased.contains(&e.number), "{what}: log and index differ");
                     assert!(after < from + 2 || bytes.is_none(), "{what}: the erasure was confirmed");
                     let tag = &plain(1)[11..31];
                     let left = files.image().values().any(|f| f.windows(20).any(|w| w == tag));
@@ -478,5 +495,55 @@ fn an_erasure_cut_short_while_two_files_are_there() {
             }
         }
     }
-    assert!(two > 100 && !c.erased.is_empty());
+    assert!(two > 100 && others.n > 50 && !c.erased.is_empty(), "{two} {}", others.n);
+}
+
+/// A tidying writes the records of erasures again, without what they erased. So a walk from the beginning tells of each erasure once, by its
+/// record, and finds no erased voice that no record speaks of: such a one would be told once more at the end, and held in memory until then.
+#[test]
+fn a_tidying_leaves_no_erased_voice_without_its_record() {
+    let files = Mem::default();
+    let (mut log, mut m) = open(&files, SETTINGS, Model::default()).unwrap().0;
+    let (mut rows, mut voices) = (0, vec![]);
+    for i in 0..60 {
+        let put = Put { statement: [i; 32], row: [i; 32], first_held: 1, bytes: &plain(i) };
+        m.add(&log.put(&[put], &TestRule).unwrap());
+        let old = i.saturating_sub(4);
+        match i % 5 {
+            _ if i < 5 => {}
+            0 => {
+                m.add(&log.erase(&[old; 32], &m.voices(&[old; 32]), &TestRule).unwrap());
+                rows += 1;
+            }
+            1 => {
+                let e = m.rows.values().find(|e| e.row == [old; 32]).unwrap().clone();
+                m.add(&log.erase_voice(&e.row, e.number, e.at, &TestRule).unwrap());
+                voices.push(e.number);
+            }
+            _ => {}
+        }
+    }
+    let tell = |log: &ceg_store::log::Log<Mem>| {
+        let (mut said, mut gone) = (vec![], vec![]);
+        let damage = log.walk(Default::default(), &TestRule, &mut |c| {
+            said.extend(c.erased_voices);
+            gone.extend(c.erased);
+            Ok(())
+        });
+        assert_eq!(damage.unwrap(), []);
+        (said, gone.len())
+    };
+    assert_eq!(tell(&log), (voices.clone(), rows));
+    // how many records of erasures are in the files from the tidying
+    let mut moved = 0;
+    for segment in 1..m.covers.0.segment {
+        let Some(c) = log.tidy(segment, m.covers.0).unwrap() else { continue };
+        m.add(&c);
+        let f = &files.image()[&format!("log-{segment:08}-b")];
+        // magic and kind, and the place of a record
+        moved += (1024..f.len()).step_by(8).filter(|at| f[*at] == 0xCE && [4, 5].contains(&f[at + 1])).count();
+    }
+    assert!(moved >= 10 && rows > 8 && voices.len() > 8, "{moved} {rows} {voices:?}");
+    assert_eq!(tell(&log), (voices, rows));
+    same(&made_again(&log).unwrap(), &m);
 }
