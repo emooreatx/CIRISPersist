@@ -1,0 +1,31 @@
+name: power cuts under real file systems, a try
+permissions: {contents: read}
+concurrency: {group: 'rc-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  try:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - run: ./prepare.sh
+    - run: ./mended-f2fs.sh module/f2fs
+    - name: a log alone
+      run: |
+        set +e
+        sudo rmmod f2fs; sudo insmod module/f2fs/mended.ko
+        wb() { echo $1 | sudo tee /proc/sys/vm/dirty_writeback_centisecs >/dev/null; echo $2 | sudo tee /proc/sys/vm/dirty_expire_centisecs > /dev/null; echo "#### writeback every $1, of what is older than $2"; }
+        for b in 0 1; do
+          wb 5 5; sudo ./real-cuts run volume=f2fs-noinline work=append steps=10000 seeds=1..7 beside=$b cuts=1000 second=0 minutes=7 2>&1 | grep -v '^   [A-Z].*ok' | cut -c1-300
+          wb 500 3000; sudo ./real-cuts run volume=f2fs-noinline work=append steps=10000 seeds=1..7 beside=$b cuts=1000 second=0 minutes=7 2>&1 | grep -v '^   [A-Z].*ok' | cut -c1-300
+        done
+        wb 5 5
+        T=/sys/kernel/tracing; echo 100000 | sudo tee $T/buffer_size_kb >/dev/null
+        for e in block/block_bio_queue f2fs/f2fs_sync_file_enter f2fs/f2fs_sync_file_exit f2fs/f2fs_writepage f2fs/f2fs_do_write_data_page f2fs/f2fs_write_begin writeback/writeback_write_inode_start writeback/writeback_write_inode writeback/writeback_single_inode_start writeback/writeback_single_inode; do echo 1 | sudo tee $T/events/$e/enable >/dev/null || echo "no $e"; done
+        sudo ./real-cuts run volume=f2fs-noinline work=append steps=10000 seeds=1 beside=0 cuts=1 second=0 minutes=7 2>&1 | tee t.txt | grep 'of .* syncs'
+        n=$(grep -o 'steps \[[0-9]*' t.txt | grep -o '[0-9]*$'); echo "step $n"
+        sudo grep -v 'log-write' $T/trace > trace.txt
+        awk -v a="step-$((n-3))\$" -v b="step-$((n+1))\$" '$0 ~ a {p=1} p {print} $0 ~ b {exit}' trace.txt | cut -c1-210 | head -120
