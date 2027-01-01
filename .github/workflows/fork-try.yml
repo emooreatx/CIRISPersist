@@ -35,6 +35,10 @@ jobs:
         run: |
           F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/${{ matrix.without }}/}"; echo "F=$F" >> "$GITHUB_ENV"; echo "$F"
           cargo nextest run --no-fail-fast --features "$F" $(sed -n 1p .github/tests.txt) -E "$(sed -n 2p .github/tests.txt)"
+      - name: the kills, many times
+        if: ${{ always() && matrix.on == 'the new store' }}
+        run: |
+          for i in $(seq 25); do cargo nextest run --features "$F" --test store_copy -E 'test(killed)' --success-output final 2>&1 | grep -E "FAIL|refused,|in the middle,|Summary|panicked"; done | sort | uniq -c
       - name: Clippy, without the one line of the base
         if: always()
         working-directory: .
