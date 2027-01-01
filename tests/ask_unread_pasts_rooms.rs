@@ -242,6 +242,7 @@ async fn invited_person_accepts(dsn: &str, how: Accepts) -> (bool, bool) {
         &prop_row.0,
         None,
         &voice,
+        &[],
         // After D1's add (2_000): a device signs from its addition on.
         2_100,
     )
@@ -284,6 +285,7 @@ async fn invited_person_accepts(dsn: &str, how: Accepts) -> (bool, bool) {
             group: &founded.group,
             member: &p.a.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: 2_200,
             asserted_at_ms: 2_200,
             voice: RoomVoice::Public,
