@@ -1,0 +1,536 @@
+//! CC 6.1.5.2 §Q storage-contention — persist's Python-wheel surface over the
+//! canonical verify-core shapes (CIRISPersist#356 / CIRISVerify#170).
+//!
+//! The signed shapes themselves live in
+//! [`ciris_verify_core::substrate::storage_contention`] (the canonical home for
+//! every §19/§Q signed object). persist does NOT redefine the crypto — it wraps
+//! it: serde **wire** structs that (de)serialize the JSON the PyO3 boundary
+//! carries, plus `build` (sign a payload with the engine's local signer) and
+//! `verify` (bound-hybrid verify at ingest) helpers. Same split as
+//! [`crate::fountain::aggregation::AggregationMetaVerifyInputsV1`] wrapping the
+//! verify-core `AggregationMetaV1`.
+//!
+//! `CorpusWantV1` remains **verified-at-ingest, not stored** (CC 6.1.3
+//! store-path): a consumer builds one to advertise / verifies one it received.
+//! `StorageBudgetV1` gained a pin-INSTALL surface in #370 (v13.0.0):
+//! `Engine::install_storage_budget_v1`
+//! verifies the bound-hybrid signature (PQC-mandatory — verify at the gate,
+//! BEFORE persistence) and upserts an [`InstalledStorageBudget`] row (V093,
+//! both backends) under the §Q B3 anti-rollback rule (a lower/equal
+//! `revision` from the same `node_id` is refused). The installed budget is
+//! what makes §Q B5 real for a capacity sweep: such a sweep (this crate runs
+//! none today: `Engine::sweep_evictions_once` was removed in 62.0, so the
+//! host's own pass reads the installed state) orders candidates **cache-before-pinned** against the installed
+//! `pinned_class` set and holds the `pin_reserve_bytes` floor.
+//!
+//! # §Q B6/N5 — pinning never defeats revocation (CIRISPersist#359 / #370)
+//!
+//! CC 6.1.5.2 §Q B6: *"Pinning never defeats consent: an active `withdraws` /
+//! `consent:state:revoked` still forces immediate descent below the noise floor
+//! **regardless of pin state**. A pin holds content above the floor against
+//! **capacity** pressure only — never against revocation."* (N5, under CC
+//! 6.1.5: revocation is a content-level dominating signal that never competes
+//! inside the priority/rarity ordering.)
+//!
+//! With #370 there IS persisted pin state — so B6 no longer holds by the mere
+//! absence of a pin table. It holds **structurally at the deletion path**:
+//!
+//! - The revocation path
+//!   [`crate::store::Backend::evict_fountain_content_hard_delete`] takes only
+//!   `(content_id, corpus_kind)`. It has **no §Q pin parameter and reads no
+//!   pin state** — no backend implementation touches
+//!   `storage_budget_installed` (it does not even consult
+//!   `retention_priority`). A pin covering that `subject_kind` therefore
+//!   cannot reach the delete, so it cannot shield the content.
+//! - Only a CAPACITY sweep consumes the installed pin state (the B5
+//!   candidate ordering; no such sweep runs in this crate today) — §Q is the positive inverse of N5 and is bounded
+//!   by it.
+//!
+//! The proof is locked by `tests/fountain_content.rs` sections (j) and (k):
+//! (j) a *verified* `StorageBudgetV1` whose `pinned_class` covers `trace`
+//! with `pin_reserve_bytes > 0`, and (k) the SAME budget **installed as
+//! durable pin state**, do not prevent a subsequent
+//! `evict_fountain_content_hard_delete` from removing `trace` content.
+
+use serde::{Deserialize, Serialize};
+
+use ciris_verify_core::substrate::storage_contention::{
+    verify_corpus_want_v1, verify_storage_budget_v1, CorpusWantV1, ScopeBudget, StorageBudgetV1,
+    StorageContentionVerification,
+};
+
+/// Why a §Q wheel-surface call failed. `kind()` gives a stable telemetry token.
+#[derive(Debug, thiserror::Error)]
+pub enum StorageContentionError {
+    /// The payload / wire JSON did not parse.
+    #[error("storage-contention: malformed JSON ({0})")]
+    MalformedJson(String),
+    /// Structural validation failed (suppressed scope, reserve>budget, unsorted).
+    #[error("storage-contention: structural validation failed ({0})")]
+    Invalid(String),
+    /// A base64 signature / pubkey field did not decode.
+    #[error("storage-contention: malformed base64 ({0})")]
+    MalformedBase64(&'static str),
+    /// The bound-hybrid signature failed to verify (bad/absent classical or
+    /// ML-DSA-65 half — PQC-mandatory).
+    #[error("storage-contention: bound-hybrid signature did not verify (PQC-mandatory)")]
+    SignatureFailed,
+    /// #370 (§Q B3 anti-rollback) — the candidate budget's `revision` does
+    /// not supersede the installed one for the same `node_id` (lower OR
+    /// equal ⇒ rejected; only a strictly-higher revision replaces).
+    #[error(
+        "storage-contention: anti-rollback — candidate revision {candidate} does not \
+         supersede installed revision {installed} for node {node_id:?} (§Q B3)"
+    )]
+    RevisionRollback {
+        /// The owner node both budgets bind.
+        node_id: String,
+        /// The revision currently installed.
+        installed: u64,
+        /// The refused candidate revision.
+        candidate: u64,
+    },
+    /// v62.0.0 — the node's signer failed (for a composite: no context-sign).
+    #[error("storage-contention: signer ({0})")]
+    Signer(String),
+    /// v62.0.0 — the wire carries the EARLIER (bound-hybrid) signature pair,
+    /// a pre-edition-2 object: a v62 node reads only CC 2.6.1.7 composites.
+    #[error("storage-contention: earlier-form (bound-hybrid) signature, pre-edition-2")]
+    EarlierForm,
+}
+
+impl StorageContentionError {
+    /// Stable string token for telemetry / structured logging.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::MalformedJson(_) => "storage_contention_malformed_json",
+            Self::Invalid(_) => "storage_contention_invalid",
+            Self::MalformedBase64(_) => "storage_contention_malformed_base64",
+            Self::SignatureFailed => "storage_contention_signature_failed",
+            Self::RevisionRollback { .. } => "storage_contention_revision_rollback",
+            Self::Signer(_) => "storage_contention_signer",
+            Self::EarlierForm => "storage_contention_earlier_form",
+        }
+    }
+}
+
+/// One `cohort_scope`'s allotment — wire mirror of verify-core [`ScopeBudget`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopeBudgetWire {
+    /// The `cohort_scope` (`community` | `affiliations` | …; never self/family).
+    pub cohort_scope: String,
+    /// Total byte ceiling for this scope.
+    pub budget_bytes: u64,
+    /// Byte floor reserved for pinned corpus (MUST be ≤ `budget_bytes`).
+    pub pin_reserve_bytes: u64,
+}
+
+/// The `StorageBudgetV1` payload (no signatures) — what a caller supplies to
+/// [`build_storage_budget_v1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageBudgetPayload {
+    /// The owner node this budget binds.
+    pub node_id: String,
+    /// Epoch keying (CC 5.1).
+    pub epoch_id: String,
+    /// Monotonic revision (anti-rollback).
+    pub revision: u64,
+    /// Per-`cohort_scope` allotments (sorted + deduped by `cohort_scope`).
+    pub scopes: Vec<ScopeBudgetWire>,
+    /// Corpus `subject_kind`s the owner elects to pin (sorted + deduped).
+    pub pinned_class: Vec<String>,
+}
+
+/// The signed `StorageBudgetV1` wire shape — payload + the bound-hybrid pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageBudgetWire {
+    /// The owner node this budget binds.
+    pub node_id: String,
+    /// Epoch keying (CC 5.1).
+    pub epoch_id: String,
+    /// Monotonic revision (anti-rollback).
+    pub revision: u64,
+    /// Per-`cohort_scope` allotments.
+    pub scopes: Vec<ScopeBudgetWire>,
+    /// Pinned `subject_kind`s.
+    pub pinned_class: Vec<String>,
+    /// The EARLIER form's (CC 8.11.12) Ed25519 half. v62.0.0: present only to
+    /// refuse a pre-edition-2 wire by name (`storage_contention_earlier_form`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub signature_ed25519_base64: String,
+    /// The EARLIER form's ML-DSA-65 half (refused by name, as above).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub signature_ml_dsa_65_base64: String,
+    /// v62.0.0 (CIRISVerify 23) — the CC 2.6.1.7 composite over the CC 6.1.3
+    /// preimage, base64 standard (3373 bytes). Required.
+    #[serde(default)]
+    pub signature_composite_base64: String,
+}
+
+impl From<&ScopeBudgetWire> for ScopeBudget {
+    fn from(s: &ScopeBudgetWire) -> Self {
+        ScopeBudget {
+            cohort_scope: s.cohort_scope.clone(),
+            budget_bytes: s.budget_bytes,
+            pin_reserve_bytes: s.pin_reserve_bytes,
+        }
+    }
+}
+
+impl StorageBudgetPayload {
+    /// The verify-core payload (for preimage / validate).
+    fn to_verify(&self) -> StorageBudgetV1 {
+        StorageBudgetV1 {
+            node_id: self.node_id.clone(),
+            epoch_id: self.epoch_id.clone(),
+            revision: self.revision,
+            scopes: self.scopes.iter().map(ScopeBudget::from).collect(),
+            pinned_class: self.pinned_class.clone(),
+        }
+    }
+}
+
+impl StorageBudgetWire {
+    /// The verify-core payload (for preimage / verify).
+    fn to_verify(&self) -> StorageBudgetV1 {
+        StorageBudgetV1 {
+            node_id: self.node_id.clone(),
+            epoch_id: self.epoch_id.clone(),
+            revision: self.revision,
+            scopes: self.scopes.iter().map(ScopeBudget::from).collect(),
+            pinned_class: self.pinned_class.clone(),
+        }
+    }
+
+    /// `true` iff `self` supersedes `other` (same node, strictly-higher
+    /// revision) — the §Q B3 anti-rollback rule.
+    #[must_use]
+    pub fn supersedes(&self, other: &StorageBudgetWire) -> bool {
+        self.to_verify().supersedes(&other.to_verify())
+    }
+}
+
+/// #370 (§Q B2/B3/B5) — an **installed** `StorageBudgetV1`: the durable pin
+/// STATE row the pin-INSTALL surface
+/// (`Engine::install_storage_budget_v1`)
+/// writes after the bound-hybrid signature verified, and the B5 capacity
+/// sweep reads back. One row per owner `node_id`; `wire_json` carries the
+/// signed wire VERBATIM so the installed budget stays re-verifiable
+/// end-to-end (persist never re-derives signed bytes).
+///
+/// The revocation path never reads this state — §Q B6 (see the module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledStorageBudget {
+    /// The owner node this budget binds.
+    pub node_id: String,
+    /// Monotonic revision; strictly-higher supersedes (anti-rollback).
+    pub revision: u64,
+    /// Epoch keying (CC 5.1).
+    pub epoch_id: String,
+    /// Per-`cohort_scope` allotments (denormalized from the wire).
+    pub scopes: Vec<ScopeBudgetWire>,
+    /// Corpus `subject_kind`s the owner elects to pin (B2-ii).
+    pub pinned_class: Vec<String>,
+    /// The signed `StorageBudgetV1` wire JSON, verbatim.
+    pub wire_json: String,
+    /// When this revision was accepted locally.
+    pub installed_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl InstalledStorageBudget {
+    /// Build the install row from a signed wire JSON. Parses AND
+    /// structurally re-validates the payload (defense in depth — the caller
+    /// must already have run [`verify_storage_budget_wire`]; this never
+    /// admits a shape `validate()` rejects even on a buggy call path).
+    ///
+    /// # Errors
+    /// [`StorageContentionError::MalformedJson`] /
+    /// [`StorageContentionError::Invalid`].
+    pub fn from_wire_json(
+        wire_json: &str,
+        installed_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Self, StorageContentionError> {
+        let wire: StorageBudgetWire = serde_json::from_str(wire_json)
+            .map_err(|e| StorageContentionError::MalformedJson(e.to_string()))?;
+        wire.to_verify()
+            .validate()
+            .map_err(|e| StorageContentionError::Invalid(e.to_string()))?;
+        Ok(InstalledStorageBudget {
+            node_id: wire.node_id,
+            revision: wire.revision,
+            epoch_id: wire.epoch_id,
+            scopes: wire.scopes,
+            pinned_class: wire.pinned_class,
+            wire_json: wire_json.to_owned(),
+            installed_at,
+        })
+    }
+
+    /// The total `pin_reserve_bytes` floor this budget declares (sum over
+    /// its per-scope allotments) — the bytes the B5 sweep holds for the
+    /// pinned classes under capacity pressure.
+    #[must_use]
+    pub fn pin_reserve_total(&self) -> u64 {
+        self.scopes
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.pin_reserve_bytes))
+    }
+}
+
+/// The `CorpusWantV1` payload (no signatures).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorpusWantPayload {
+    /// The advertising peer.
+    pub node_id: String,
+    /// Epoch keying (CC 5.1).
+    pub epoch_id: String,
+    /// The scope this want draws budget from (never self/family).
+    pub cohort_scope: String,
+    /// Max single-object size this peer will accept.
+    pub size_cap_bytes: u64,
+    /// Advertised headroom in the scope.
+    pub remaining_budget_bytes: u64,
+    /// Content-addressed ids wanted (sorted + deduped).
+    pub want: Vec<String>,
+}
+
+/// The signed `CorpusWantV1` wire shape — payload + the bound-hybrid pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorpusWantWire {
+    /// The advertising peer.
+    pub node_id: String,
+    /// Epoch keying (CC 5.1).
+    pub epoch_id: String,
+    /// The scope this want draws budget from.
+    pub cohort_scope: String,
+    /// Max single-object size accepted.
+    pub size_cap_bytes: u64,
+    /// Advertised headroom.
+    pub remaining_budget_bytes: u64,
+    /// Content-addressed ids wanted (sorted + deduped).
+    pub want: Vec<String>,
+    /// The EARLIER form's (CC 8.11.12) Ed25519 half. v62.0.0: present only to
+    /// refuse a pre-edition-2 wire by name (`storage_contention_earlier_form`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub signature_ed25519_base64: String,
+    /// The EARLIER form's ML-DSA-65 half (refused by name, as above).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub signature_ml_dsa_65_base64: String,
+    /// v62.0.0 (CIRISVerify 23) — the CC 2.6.1.7 composite over the CC 6.1.3
+    /// preimage, base64 standard (3373 bytes). Required.
+    #[serde(default)]
+    pub signature_composite_base64: String,
+}
+
+impl CorpusWantPayload {
+    fn to_verify(&self) -> CorpusWantV1 {
+        CorpusWantV1 {
+            node_id: self.node_id.clone(),
+            epoch_id: self.epoch_id.clone(),
+            cohort_scope: self.cohort_scope.clone(),
+            size_cap_bytes: self.size_cap_bytes,
+            remaining_budget_bytes: self.remaining_budget_bytes,
+            want: self.want.clone(),
+        }
+    }
+}
+
+impl CorpusWantWire {
+    fn to_verify(&self) -> CorpusWantV1 {
+        CorpusWantV1 {
+            node_id: self.node_id.clone(),
+            epoch_id: self.epoch_id.clone(),
+            cohort_scope: self.cohort_scope.clone(),
+            size_cap_bytes: self.size_cap_bytes,
+            remaining_budget_bytes: self.remaining_budget_bytes,
+            want: self.want.clone(),
+        }
+    }
+
+    /// `true` iff a producer may push `content_id` of `object_bytes` against
+    /// this want (B4 wanted-then-pulled: wanted AND within the size cap).
+    #[must_use]
+    pub fn admits(&self, content_id: &str, object_bytes: u64) -> bool {
+        self.to_verify().admits(content_id, object_bytes)
+    }
+}
+
+/// Parse + structurally-validate a `StorageBudgetPayload`, returning its CC
+/// 6.1.3 signing preimage (the bytes the caller must bound-hybrid sign).
+///
+/// # Errors
+/// [`StorageContentionError::MalformedJson`] / [`StorageContentionError::Invalid`].
+pub fn storage_budget_preimage(payload_json: &str) -> Result<Vec<u8>, StorageContentionError> {
+    let payload: StorageBudgetPayload = serde_json::from_str(payload_json)
+        .map_err(|e| StorageContentionError::MalformedJson(e.to_string()))?;
+    let v = payload.to_verify();
+    v.validate()
+        .map_err(|e| StorageContentionError::Invalid(e.to_string()))?;
+    Ok(v.signing_preimage())
+}
+
+/// Assemble a signed wire JSON from a payload + its base64 CC 2.6.1.7
+/// composite signature over the preimage. Re-validates before assembling
+/// (never emit a malformed shape). v62.0.0: the composite only.
+///
+/// # Errors
+/// [`StorageContentionError`] on parse / validation failure.
+pub fn assemble_storage_budget_wire(
+    payload_json: &str,
+    sig_composite_base64: String,
+) -> Result<String, StorageContentionError> {
+    assemble_storage_budget_wire_with(
+        payload_json,
+        WireSignature {
+            ed25519: String::new(),
+            ml_dsa_65: String::new(),
+            composite: sig_composite_base64,
+        },
+    )
+}
+
+fn assemble_storage_budget_wire_with(
+    payload_json: &str,
+    sig: WireSignature,
+) -> Result<String, StorageContentionError> {
+    let payload: StorageBudgetPayload = serde_json::from_str(payload_json)
+        .map_err(|e| StorageContentionError::MalformedJson(e.to_string()))?;
+    payload
+        .to_verify()
+        .validate()
+        .map_err(|e| StorageContentionError::Invalid(e.to_string()))?;
+    let wire = StorageBudgetWire {
+        node_id: payload.node_id,
+        epoch_id: payload.epoch_id,
+        revision: payload.revision,
+        scopes: payload.scopes,
+        pinned_class: payload.pinned_class,
+        signature_ed25519_base64: sig.ed25519,
+        signature_ml_dsa_65_base64: sig.ml_dsa_65,
+        signature_composite_base64: sig.composite,
+    };
+    serde_json::to_string(&wire).map_err(|e| StorageContentionError::MalformedJson(e.to_string()))
+}
+
+/// Verify a signed [`StorageBudgetWire`] JSON at ingest (structure + PQC-mandatory
+/// bound-hybrid signature) against the aggregator's raw pubkeys (base64).
+///
+/// # Errors
+/// [`StorageContentionError`] on malformed input, structural invalidity, or a
+/// failed signature.
+pub fn verify_storage_budget_wire(
+    wire_json: &str,
+    ed25519_pubkey_base64: &str,
+    ml_dsa_65_pubkey_base64: &str,
+) -> Result<(), StorageContentionError> {
+    let wire: StorageBudgetWire = serde_json::from_str(wire_json)
+        .map_err(|e| StorageContentionError::MalformedJson(e.to_string()))?;
+    let (ed_pub, mldsa_pub) = decode_pubkeys(ed25519_pubkey_base64, ml_dsa_65_pubkey_base64)?;
+    let shape = wire.to_verify();
+    // v62.0.0 — the composite only (CC 2.6.1.7); the earlier pair is
+    // refused by name.
+    let sig = wire_signature(
+        &wire.signature_ed25519_base64,
+        &wire.signature_ml_dsa_65_base64,
+        &wire.signature_composite_base64,
+    )?;
+    match verify_storage_budget_v1(
+        &shape,
+        &sig.0,
+        &crate::verify::sig19::composite_pubkey(&ed_pub, &mldsa_pub),
+    ) {
+        StorageContentionVerification::Verified => Ok(()),
+        StorageContentionVerification::Invalid(e) => {
+            Err(StorageContentionError::Invalid(e.to_string()))
+        }
+        StorageContentionVerification::SignatureFailed => {
+            Err(StorageContentionError::SignatureFailed)
+        }
+    }
+}
+
+fn b64_decode(s: &str, what: &'static str) -> Result<Vec<u8>, StorageContentionError> {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    B64.decode(s)
+        .map_err(|_| StorageContentionError::MalformedBase64(what))
+}
+
+fn decode_pubkeys(
+    ed_b64: &str,
+    mldsa_b64: &str,
+) -> Result<(Vec<u8>, Vec<u8>), StorageContentionError> {
+    Ok((
+        b64_decode(ed_b64, "ed25519_pubkey")?,
+        b64_decode(mldsa_b64, "ml_dsa_65_pubkey")?,
+    ))
+}
+
+/// The three base64 signature fields a wire carries (one form filled).
+struct WireSignature {
+    ed25519: String,
+    ml_dsa_65: String,
+    composite: String,
+}
+
+impl WireSignature {
+    fn of(sig: &crate::verify::sig19::Sig19) -> Self {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine as _;
+        Self {
+            ed25519: String::new(),
+            ml_dsa_65: String::new(),
+            composite: B64.encode(&sig.0),
+        }
+    }
+}
+
+/// The wire's composite, or the named refusal of the earlier pair.
+fn wire_signature(
+    ed_b64: &str,
+    mldsa_b64: &str,
+    composite_b64: &str,
+) -> Result<crate::verify::sig19::Sig19, StorageContentionError> {
+    use crate::verify::sig19::{Sig19, Sig19Error};
+    Sig19::from_wire_fields(ed_b64, mldsa_b64, composite_b64).map_err(|e| match e {
+        // v62.0.0 (F0-cp5b) — a lone half is the earlier component form:
+        // refused by name with it.
+        Sig19Error::EarlierForm | Sig19Error::ComponentSignature(_) => {
+            StorageContentionError::EarlierForm
+        }
+        _ => StorageContentionError::MalformedBase64("signature_composite_base64"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
+    /// v62.0.0: the composite (CC 2.6.1.7) a §Q wire carries.
+    struct Id(ciris_crypto::composite::CompositeSigningKey);
+    fn id() -> Id {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        a[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        b[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        Id(ciris_crypto::composite::CompositeSigningKey::from_seeds(
+            &a, &b,
+        ))
+    }
+    fn pubs(id: &Id) -> (String, String) {
+        let pk = id.0.public_key().as_bytes();
+        let (ml, ed) = pk.split_at(ciris_crypto::composite::MLDSA65_PK_LEN);
+        (B64.encode(ed), B64.encode(ml))
+    }
+    /// The composite over a preimage, base64.
+    fn sign(id: &Id, preimage: &[u8]) -> String {
+        B64.encode(id.0.sign(preimage).unwrap())
+    }
+
+    const BUDGET_PAYLOAD: &str = r#"{"node_id":"n1","epoch_id":"e1","revision":3,
+        "scopes":[{"cohort_scope":"affiliations","budget_bytes":1000,"pin_reserve_bytes":200},
+                  {"cohort_scope":"community","budget_bytes":2000,"pin_reserve_bytes":0}],
+        "pinned_class":["av_chunk","trace"]}"#;
+}
