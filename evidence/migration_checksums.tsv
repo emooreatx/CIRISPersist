@@ -1,0 +1,76 @@
+# evidence/migration_checksums.tsv — CIRISPersist#840, FSD/MIGRATION_IMMUTABILITY.md
+# A shipped migration's BYTES are its contract: the runner checksums the whole file
+# text, so editing one (a comment included) bricks every node that already ran it.
+# Rows are appended when a migration is ADDED. A row is never edited.
+# v62.0.0 (slice E2b): edition 1 (V001..V216) is retired — a v62 node deletes an
+# edition-1 store — and its rows with it. Edition 2 begins at the V300 baseline.
+# v62.0.0 (slice J0): V300 is unshipped; its two rows are re-pinned once, for
+# `ceg_statements.admitted_us` (the statement serve cursor). From the v62 tag
+# on, V300's bytes are its contract.
+# v62.0.0 (X2 pass 4c, BF9): re-pinned again over the round-3 V300 edits (the pin was
+# already stale at the round-3 base, P1); still unshipped.
+# v62.0.0 (F0-cp5): re-pinned (still unshipped) for the delivery-attestation
+# composite ALTERs; the J0 pin had also drifted (V300 changed in de1a7468).
+# v62.0.0 (F0-cp5/cp6c): re-pinned (still unshipped) for the delivery-attestation
+# composite, edited in V300's CREATE TABLE (no DROP COLUMN); the J0 pin had also drifted (V300 changed in de1a7468).
+# v62.0.0 (red round 3, X1): the wave stack (de1a7468) edited the unshipped V300
+# again, so its two rows are re-pinned to the bytes on disk (refinery's
+# SipHasher13 over name, version and text). Still unshipped: no node ran it.
+# dialect	version	name	checksum
+# v62.0.0 (P8-fix14): re-pinned over V300's appended restatement_key column (plain TEXT, written beside the row) and its index (both dialects; V300 is unshipped).
+# v62.0.0 (P1-fix8): re-pinned for the exact ledger columns (numeric / canonical
+# decimal TEXT); V300 is still unshipped. Recomputed on the 4e-prep merged tree (1be745c6 + 4d.3 + P1-fix6/7/8).
+# v62.0.0 (AU-fix3): re-pinned over ceg_statements.first_held_us (both dialects, in the
+# CREATE TABLE; V300 is unshipped). Computed by a SipHash-1-3 port that reproduced the prior pins.
+# v62.0.0 (RL-fix2): re-pinned over V300's appended ceg_accord_rescan table (both dialects; V300 is unshipped). Recomputed on 38f93735 + RL-fix1-v1 + RL-fix2; 4g-regen recomputes on the merged tree.
+# v62.0.0 (4g-prep): recomputed on the merged V300 (AU-fix3 first_held_us + RL-fix2 ceg_accord_rescan), SipHash-1-3 port.
+# v62.0.0 (RL-fix3): re-pinned over V300's appended ceg_dial_hints table (both dialects; unshipped); 4g-regen recomputes on the merged tree.
+# v62.0.0 (4g-prep): recomputed on the merged V300 (+ RL-fix3 ceg_dial_hints), SipHash-1-3 port.
+# v62.0.0 (KR-fix18.stamp): re-pinned over V300's withdraws_admission_rule CHECK, 0..5 (both dialects, in the CREATE TABLE; unshipped). Computed by a SipHash-1-3 port that first reproduced the prior pins (13783235775852624063 / 5560204115403096562) on the chain end after KR-fix18 (4d7e5b4b).
+# v62.0.0 (HALT-235): re-pinned over V300's accord_active_halt.latch_json (both dialects, in the CREATE TABLE; unshipped). SipHash-1-3 port that first reproduced the prior pins (13124305495889973914 / 14373835563093693915) on b47b1d12.
+# v62.0.0 (WD-fix1.schema.rev3): re-pinned over V300's appended federation_attestations_withdrawals partial index (both dialects, beside the restatement index; unshipped). SipHash-1-3 port that first reproduced the prior pins (17565760247690057539 / 4177080292406235471) on f966b790.
+# v62.0.0 (PRE4-V300-a): re-pinned over ONE in-place V300 edit (both dialects; unshipped): record_row_id on the four typed membership tables (KR-fix34), leaf on the two revocation tables (RESIGN-V300), and the four room-content tables ceg_room_content / ceg_content_ends / ceg_content_end_tips / ceg_content_answers (CONTENT-V300.rev3). SipHash-1-3 port (P/tools/sip13_v300.py) that first reproduced the prior pins (12672152078844300934 / 11019519024583143922) on c44edf6d.
+sqlite	300	edition2_baseline	5285564693650613600
+postgres	300	edition2_baseline	6253439079050318119
+sqlite	301	disclosure_seals	12343150736217096034
+postgres	301	disclosure_seals	1451118572175955293
+sqlite	302	purge_row_stubs	11372860386100636052
+postgres	302	purge_row_stubs	17449031153258639906
+sqlite	303	ceg_statements_by_author	1829694923512130893
+postgres	303	ceg_statements_by_author	16583308191353089410
+sqlite	304	ceg_statements_by_key	4873072846955937576
+postgres	304	ceg_statements_by_key	9975937577722919398
+sqlite	305	ceg_statements_placement	15328078775548814859
+postgres	305	ceg_statements_placement	16761527410882699337
+sqlite	306	ceg_statements_address	3498451451859245331
+postgres	306	ceg_statements_address	8033657463301036670
+# v62.7.0 (CIRISPersist#1330): V307 and V308 shipped in 62.5.0 and 62.5.1 without rows (the gate had
+# been red since); pinned here with V309, computed by the SipHash-1-3 port that reproduces every row above.
+sqlite	307	ceg_generation	14963836289461712322
+postgres	307	ceg_generation	6446137841454365710
+sqlite	308	ceg_changes	13931478710688166157
+postgres	308	ceg_changes	10754955282869255319
+sqlite	309	ceg_statements_scan_columns	10389451748565595294
+postgres	309	ceg_statements_scan_columns	2223225854623459878
+sqlite	310	blob_key_grant_row	6222300755241317288
+postgres	310	blob_key_grant_row	17902264461127044207
+sqlite	311	file_tree_cache	5431555342063921125
+postgres	311	file_tree_cache	8602086926987238521
+sqlite	312	ceg_statements_family_sub	4057525455570522440
+postgres	312	ceg_statements_family_sub	6163951183966016391
+sqlite	313	federation_keys_slim_edition2	14816861381703459579
+postgres	313	federation_keys_slim_edition2	5947658187395051896
+sqlite	314	local_removal_acks	4163214061324846910
+postgres	314	local_removal_acks	2717113368228478867
+sqlite	315	local_root_edges_carried	12371622377981130742
+postgres	315	local_root_edges_carried	12316355653422400484
+sqlite	316	local_blob_received	5266640207873226422
+postgres	316	local_blob_received	5664212351354564477
+sqlite	317	voice_proofs	2396945963446863635
+postgres	317	voice_proofs	8998999974585415299
+sqlite	318	ceg_room_rows	8750718061126345682
+postgres	318	ceg_room_rows	13717876241568019658
+sqlite	319	agent_records	2764802660250970495
+postgres	319	agent_records	11573260457043197474
+sqlite	320	dag_chunks_by_stream	17754553442642288043
+postgres	320	dag_chunks_by_stream	15993355997337321572

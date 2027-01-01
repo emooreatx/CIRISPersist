@@ -1,0 +1,857 @@
+//! # The federation crossing — `enter_mesh` and `widen_audience`
+//!
+//! v39.0.0 (`FSD/PROMOTION_PRESERVES_THE_ACTOR_SIGNATURE.md`). **This module
+//! is the map.** Everything that decides whether a row may cross into the
+//! federation tier, who signs it when it does, and what the caller must state
+//! about it lives here; the backends execute a [`EnterPlan`] this module
+//! computed and nothing else. If you are changing how promotion works, you are
+//! changing this file.
+//!
+//! ## What was wrong with `promote_attestation`, in one sentence
+//!
+//! It re-signed the row with the *node's* key, replaced the actor's base scrub,
+//! cleared every co-scrub, and changed `cohort_scope` inside the signed bytes —
+//! so the fabric became the author of an actor's claim, and (because the wire
+//! verifier resolves the base signature against `attesting_key_id`, never
+//! `scrub_key_id` — [`super::tier_ingest::verify_row_hybrid_signature`]) every
+//! peer refused the result whenever the attester was not the node.
+//!
+//! ## The two operations the constitution actually names
+//!
+//! | verb | CC | signed bytes | `cohort_scope` | who signs |
+//! |---|---|---|---|---|
+//! | `FederationDirectory::enter_mesh` | 5.3.2.4.2 | **byte-identical** (JCS) | unchanged | the actor (base scrub); the node may **co-scrub** into `additional_scrubs` |
+//! | [`FederationDirectory::widen_audience`](super::FederationDirectory::widen_audience) | 4.4.3.3.1 / 8.1.5 | a **new** `supersedes` row | strictly wider on the new row; the prior row is untouched | the actor |
+//!
+//! A row authored at `(local, self)` therefore crosses to `(federation, self)`
+//! — the CC 5.2 shape: replicated to the owner's own nodes by consent fan-out,
+//! **not discoverable** (its holding claims stay in the cohort). Widening it
+//! to a community is a second row. This is what the constitution's worked example (CC 8.1.5) shows,
+//! and it is what edge's `share` composes from these two verbs.
+//!
+//! ## Custody — the three-key model made mechanical
+//!
+//! [`TierPromotionCustody`] is the caller's answer to "who signs the crossing".
+//! v62.0.0 (F0-cp9): only [`TierPromotionCustody::Statement`] crosses; the
+//! two JCS custodies below are the earlier form, refused by name
+//! (`earlier_form_object`, plane `enter_mesh`).
+//!
+//! * [`TierPromotionCustody::ActorSigned`] — the actor's own hybrid signature
+//!   over `JCS(envelope)`, minted now or at local write. Becomes the base
+//!   scrub. Refused unless `scrub_key_id == attesting_key_id`
+//!   ([`Error::CustodyIsNotTheActor`]) and unless the signed bytes canonicalize
+//!   to the stored envelope ([`Error::PromotionMovedThePreimage`]).
+//! * [`TierPromotionCustody::NodeCoScrub`] — the node's hybrid signature over
+//!   the *same* bytes, **appended** to `additional_scrubs` with
+//!   [`ScrubSig::cosigned_at`] stamped (CC 2.6.7). Refused when the row carries
+//!   no actor signature to co-scrub ([`Error::NoActorSignature`]): the fabric
+//!   is never the only signer of an actor's claim.
+//!
+//! * [`TierPromotionCustody::Statement`] — v62.0.0 (v62 P8): an edition-2
+//!   row's custody is its own statement (CC 2.6.1): the actor's composite
+//!   signature over the row's payload, admitted when the row was put. The
+//!   crossing re-admits that statement through the edition-2 door against
+//!   the keys held NOW ([`super::attestation_emit::mapped_row`]) and flips
+//!   the tier; nothing is re-signed and nothing is JCS-signed. A row id is a
+//!   function of the payload and never of the tier, so restating the same
+//!   payload at the same scope IS this statement (the same row id, and the
+//!   same bytes from a deterministic signer).
+//!
+//! Every signature the plan admits — the actor's, the node's, and each
+//! pre-existing co-scrub — is **verified here, before the flip**, against the
+//! signer's registered pubkeys under `HybridPolicy::Strict`. That is the
+//! answer to #556/#557's reason for clearing co-scrubs (they were stored
+//! unverified): the preserve set equals the verified set because this door
+//! verifies it.
+//!
+//! ## `created` / `modified`
+//!
+//! `asserted_at` is already a signed member of the envelope (#598) — it is
+//! `created`, and the actor bound it. `cosigned_at` is `modified`: it rides on
+//! the [`ScrubSig`], **outside** the preimage, so a co-scrub never changes the
+//! bytes the actor signed. [`MeshCrossing::age_at_crossing`] reports
+//! `now − asserted_at` so the CC 2.6.7 window is observable; the *engine*
+//! chooses the custody path, this module admits either.
+//!
+//! ## The nine axes (CC 4.5.1.1)
+//!
+//! Both verbs take a [`ContextualIntegrity`]. Every axis is required, every
+//! axis is **cross-checked against the row**, and every mismatch is a typed
+//! refusal naming the axis ([`Error::ContextualIntegrityMismatch`]). The type is
+//! the checklist; the crossing is the moment the answers become irrevocable
+//! because edge replicates the row on its next round.
+//!
+//! ## Where the pieces are
+//!
+//! * [`plan_enter_mesh`] — verify custody + co-scrubs, canonicalize,
+//!   run [`super::admission::check_promotion_admission`], cross-check the
+//!   axes, hash. Returns the row **as it will be stored**. Backends write it.
+//! * [`check_widening`] — the pure shape rule for a `supersedes` widening.
+//! * [`check_contextual_integrity`] — the nine cross-checks (shared by both).
+//! * [`report`] — the [`MeshCrossing`] a caller gets back.
+//! * [`canonical_bytes`] — the ONE spelling of "the bytes a signer signs".
+//! * [`build_widening`] — the supersedes envelope for a widening, built from
+//!   the prior so the payload is reused (CC 8.1.5: no body re-upload).
+//! * v62.0.0 (v62 P8) — on the clean mesh: [`plan_enter_mesh`] crosses an
+//!   edition-2 row on its own statement ([`TierPromotionCustody::Statement`]);
+//!   a widening is a RESTATEMENT ([`restate_at_audience`], held to
+//!   [`check_restated_widening`]), not a `supersedes` (an edition-2 composer
+//!   needs its target held, which a peer outside the prior's audience never
+//!   is); an earlier-form local row is restated from [`restatement_input`]
+//!   once the earlier-form doors are shut.
+//!
+//! Sign-at-write for local rows (so a deferred row has something to co-scrub)
+//! is the local door's job: [`super::types::LocalAttestationInput::bind_for_signing`]
+//! and [`super::admission::verify_caller_signed_local_row`].
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use super::admission::{self};
+use super::envelope::{paths, row_paths};
+use super::namespace::{attestation_family, AttestationFamily};
+use super::types::{attestation_tier, attestation_type, cohort_scope, ScrubSig};
+use super::{Attestation, AttestationReseal, Error, FederationDirectory};
+
+// ─────────────────────────────────────────────────────────────────────────
+// The nine axes.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// The nine CC 4.5.1.1 axes, answered explicitly at the federation crossing.
+///
+/// Every field is required and every field is cross-checked against the row by
+/// [`check_contextual_integrity`]. A crossing that cannot name one of these is
+/// a crossing whose consequences nobody stated. Edge re-exports this type; its
+/// `With` audience vocabulary maps onto [`Audience`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextualIntegrity {
+    /// `sender` — who is speaking. MUST equal the row's `attesting_key_id`;
+    /// the fabric is never the sender of an actor's claim.
+    pub sender: String,
+    /// `data_subject` — who the claim is ABOUT. Mirrors `subject_key_ids`;
+    /// [`DataSubject::Nobody`] is an explicit answer, not an omission.
+    pub data_subject: DataSubject,
+    /// `recipient_see` — who may learn the row exists: the `cohort_scope`.
+    /// For `enter_mesh` it must equal the row's bound scope (the bytes
+    /// do not change); for `widen_audience` it is the NEW row's scope.
+    pub recipient_see: Audience,
+    /// `recipient_revoke` — who may withdraw it (CC 2.4.1.1). Derived from
+    /// `subject_key_ids` and stated back so the caller SEES the authority the
+    /// crossing confers.
+    pub recipient_revoke: RevocationAuthority,
+    /// `recipient_receive` — how the bytes reach the recipient. Mirrors the
+    /// envelope's `delivery_mode` (absent ⇔ best-effort).
+    pub recipient_receive: DeliveryMode,
+    /// `information_type` — the dimension family
+    /// ([`attestation_family`] of the envelope `dimension`), so the per-family
+    /// norm is the one applied.
+    pub information_type: AttestationFamily,
+    /// `transmission_principle` — what the crossing rides on: producer
+    /// authority, or a named live consent grant that covers this dimension at
+    /// this audience.
+    pub transmission_principle: CrossingBasis,
+    /// `temporal_lifecycle` — the signed instants, stated back.
+    pub temporal_lifecycle: Lifecycle,
+    /// `content` — the content hash the crossing commits to: the hex SHA-256
+    /// of `JCS(envelope)` for `enter_mesh`; the PRIOR row's for
+    /// `widen_audience` (reused, CC 8.1.5).
+    pub content: ContentRef,
+}
+
+/// `data_subject`: nobody, or exactly the row's `subject_key_ids`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DataSubject {
+    /// The row names no subject (`subject_key_ids` is empty).
+    Nobody,
+    /// The row's subjects — order-insensitive, compared as a set.
+    Keys {
+        /// The subjects, as `subject_key_ids`.
+        key_ids: Vec<String>,
+    },
+}
+
+/// `recipient_revoke`: the producer alone, or the named subjects as well
+/// (CC 2.4.1.1 — a subject may withdraw a claim about itself).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RevocationAuthority {
+    /// No subject is named; only the producer may withdraw.
+    ProducerOnly,
+    /// The named subjects may withdraw as well as the producer.
+    Subjects {
+        /// The subjects, as `subject_key_ids`.
+        key_ids: Vec<String>,
+    },
+}
+
+/// `recipient_see`: the closed `cohort_scope` vocabulary as a type, in
+/// widening order — and, for the two TARGETED placements, WHICH family or
+/// community. A cohort placement is a membership claim the put door proves
+/// (AV-45, [`admission::DimensionAdmissionPolicy::check_write_cohort_scope`])
+/// against the cohort the row names, so a family/community audience without
+/// its id is not an audience. Edge's `With::MyFamily` / `With::Community(id)`
+/// map onto these. [`Audience::discoverable`] is CC 5.2 / 3.1.3.3: only a
+/// Commons placement's holding claims are at `federation`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Audience {
+    /// `self` — the owner's own nodes (CC 5.2: not discoverable).
+    SelfOnly,
+    /// `family` — that family's nodes (CC 5.2: not discoverable).
+    Family {
+        /// The family the row is placed in (`family_key_id`).
+        family_key_id: String,
+    },
+    /// `community` — that community's members.
+    Community {
+        /// The community the row is placed in (`community_key_id`).
+        community_key_id: String,
+    },
+    /// `affiliations` — that affiliation's members. v47.0.0 (CIRISPersist#897,
+    /// BREAKING: was a unit variant): an affiliation IS a community record
+    /// (CC 4.4.3.2.8, "membership ⊆ roster"), so a placement names ONE, as
+    /// [`Self::Community`] does.
+    Affiliations {
+        /// The affiliation the row is placed in (`community_key_id`).
+        community_key_id: String,
+    },
+    /// `species`.
+    Species,
+    /// `biosphere`.
+    Biosphere,
+    /// `federation` — the widest audience.
+    Federation,
+}
+
+impl Audience {
+    /// The wire `cohort_scope` value.
+    #[must_use]
+    pub fn cohort_scope(&self) -> &'static str {
+        match self {
+            Self::SelfOnly => cohort_scope::SELF,
+            Self::Family { .. } => cohort_scope::FAMILY,
+            Self::Community { .. } => cohort_scope::COMMUNITY,
+            Self::Affiliations { .. } => cohort_scope::AFFILIATIONS,
+            Self::Species => cohort_scope::SPECIES,
+            Self::Biosphere => cohort_scope::BIOSPHERE,
+            Self::Federation => cohort_scope::FEDERATION,
+        }
+    }
+
+    /// The cohort the placement names, for `family` / `community` /
+    /// `affiliations`.
+    #[must_use]
+    pub fn cohort_target(&self) -> Option<&str> {
+        match self {
+            Self::Family { family_key_id } => Some(family_key_id),
+            Self::Community { community_key_id } | Self::Affiliations { community_key_id } => {
+                Some(community_key_id)
+            }
+            Self::SelfOnly | Self::Species | Self::Biosphere | Self::Federation => None,
+        }
+    }
+
+    /// The envelope member a placement's target rides in (the canonical alias
+    /// among [`admission::COHORT_TARGET_ENVELOPE_FIELDS`] for that scope).
+    #[must_use]
+    pub fn cohort_target_member(&self) -> Option<&'static str> {
+        match self {
+            Self::Family { .. } => Some("family_key_id"),
+            Self::Community { .. } | Self::Affiliations { .. } => Some("community_key_id"),
+            Self::SelfOnly | Self::Species | Self::Biosphere | Self::Federation => None,
+        }
+    }
+
+    /// Build from a wire `cohort_scope` and the cohort target the row names
+    /// (`admission::envelope_cohort_target`). A targeted scope (`family` /
+    /// `community` / `affiliations`) without a target is refused: a cohort
+    /// placement names its cohort.
+    pub fn from_cohort_scope(scope: &str, target: Option<&str>) -> Result<Self, Error> {
+        let need = |what: &str| {
+            Error::InvalidArgument(format!(
+                "audience {scope:?} names no {what} — a cohort placement is a membership claim \
+                 about ONE cohort (AV-45), so the row must carry its `{what}`"
+            ))
+        };
+        Ok(match scope {
+            cohort_scope::SELF => Self::SelfOnly,
+            cohort_scope::FAMILY => Self::Family {
+                family_key_id: target.ok_or_else(|| need("family_key_id"))?.to_owned(),
+            },
+            cohort_scope::COMMUNITY => Self::Community {
+                community_key_id: target.ok_or_else(|| need("community_key_id"))?.to_owned(),
+            },
+            cohort_scope::AFFILIATIONS => Self::Affiliations {
+                community_key_id: target.ok_or_else(|| need("community_key_id"))?.to_owned(),
+            },
+            cohort_scope::SPECIES => Self::Species,
+            cohort_scope::BIOSPHERE => Self::Biosphere,
+            cohort_scope::FEDERATION => Self::Federation,
+            other => {
+                return Err(Error::InvalidArgument(format!(
+                    "{other:?} is not a cohort_scope"
+                )))
+            }
+        })
+    }
+
+    /// The audience a stored row HAS: its `cohort_scope` plus the cohort
+    /// target its envelope names.
+    pub fn of_row(row: &Attestation) -> Result<Self, Error> {
+        let target = admission::envelope_cohort_target(&row.attestation_envelope)?;
+        Self::from_cohort_scope(&row.cohort_scope, target)
+    }
+
+    /// CC 5.2 / 3.1.3.3 — whether content placed here is discoverable by
+    /// anyone: its holding claims are at `federation`. v55.0.0
+    /// (CIRISPersist#989, CIRISConstitution#141) — only a Commons placement:
+    /// `self`/`family` and the rooms replicate to their cohort, and their
+    /// holding claims are placed at the cohort's scope and reach its members
+    /// only. (A `public` room is Commons-TIER, a property of the community
+    /// record, not of this placement.)
+    #[must_use]
+    pub fn discoverable(&self) -> bool {
+        cohort_scope::Scope::parse(self.cohort_scope())
+            .is_some_and(|s| s.placement() == cohort_scope::Placement::Commons)
+    }
+}
+
+/// `recipient_receive`: the envelope's `delivery_mode` vocabulary
+/// ([`admission::DELIVERY_MODE_VOCABULARY`]) as a type. Absent on the wire ⇔
+/// [`DeliveryMode::BestEffort`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryMode {
+    /// `delivery_mode` absent: may-drop delivery.
+    BestEffort,
+    /// `delivery_mode = "mandatory"`.
+    Mandatory,
+}
+
+impl DeliveryMode {
+    /// The wire value; `None` is the absent member.
+    #[must_use]
+    pub fn wire(self) -> Option<&'static str> {
+        match self {
+            Self::BestEffort => None,
+            Self::Mandatory => Some("mandatory"),
+        }
+    }
+}
+
+/// `transmission_principle`: what the crossing rides on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CrossingBasis {
+    /// A producer-authority row: the actor publishes its own claim on its own
+    /// authority (CC 5.3.2.2). The admission stack decides whether that is
+    /// enough for this family (consent-gated families refuse it there).
+    ProducerAuthority,
+    /// A live, self-authored, egress `consent:replication:v1` grant that
+    /// covers this row's dimension at this audience. Verified by
+    /// [`check_contextual_integrity`] against the stored grant.
+    ConsentGrant {
+        /// The grant row's `attestation_id`.
+        attestation_id: String,
+    },
+}
+
+/// `temporal_lifecycle`: the row's signed instants, stated back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lifecycle {
+    /// `created` — the signed `asserted_at`.
+    pub asserted_at: DateTime<Utc>,
+    /// The signed `expires_at`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// `content`: the content hash the crossing commits to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ContentRef {
+    /// Hex SHA-256 of `JCS(envelope)` — `original_content_hash`.
+    Sha256Hex {
+        /// Lowercase hex, 64 characters.
+        hash: String,
+    },
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Custody and outcome.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// Who signs a tier crossing. See the module doc, "Custody".
+///
+/// v61.4.2 — serde: the custody crosses the directory capsule (`DirectoryOp::EnterMesh`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TierPromotionCustody {
+    /// The actor's own hybrid signature over `JCS(envelope)`. Becomes the
+    /// base scrub. `reseal.attestation_envelope` must canonicalize to the
+    /// stored bytes and `reseal.scrub_key_id` must be the attester.
+    ActorSigned(AttestationReseal),
+    /// The node's hybrid signature over the same bytes, appended to
+    /// `additional_scrubs`. Requires an existing actor signature, and
+    /// [`ScrubSig::cosigned_at`] MUST be set: the co-signer stamps when it
+    /// signed — the crossing does not stamp on its behalf.
+    NodeCoScrub(ScrubSig),
+    /// v62.0.0 (v62 P8) — an edition-2 row crosses on its own statement:
+    /// [`StatementCustody::statement`] must be the statement the row carries,
+    /// and it is re-admitted through the edition-2 door before the flip.
+    Statement(StatementCustody),
+}
+
+/// v62.0.0 (v62 P8) — the custody of an edition-2 row's crossing: the row's
+/// own statement, offered back, and the instant the crossing happens.
+///
+/// v61.4.2 — serde: crosses the directory capsule inside
+/// [`TierPromotionCustody::Statement`] (`DirectoryOp::EnterMesh`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatementCustody {
+    /// The row's carried statement (`ceg_statement`), as held.
+    pub statement: Vec<u8>,
+    /// The crossing's instant (`promoted_at`), at the substrate resolution;
+    /// taken from the caller so every backend writes the same one.
+    pub crossed_at: DateTime<Utc>,
+}
+
+impl TierPromotionCustody {
+    /// v62.0.0 (v62 P8) — the custody an edition-2 row crosses on: its own
+    /// carried statement, at `now` (substrate resolution). `None` for a row
+    /// that carries no statement (an earlier-form row).
+    #[must_use]
+    pub fn of_statement(row: &Attestation, now: DateTime<Utc>) -> Option<Self> {
+        super::edition2::emit::carried_statement(row).map(|statement| {
+            Self::Statement(StatementCustody {
+                statement,
+                crossed_at: admission::truncate_to_substrate_resolution(now),
+            })
+        })
+    }
+}
+
+/// How the crossed row is signed, as applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Custody {
+    /// The base scrub is the actor's; no node co-scrub was added by this
+    /// crossing.
+    ActorSigned,
+    /// The base scrub is the actor's and this crossing appended the node's
+    /// co-scrub, stamped `cosigned_at`.
+    ActorSignedNodeCoScrubbed {
+        /// The co-scrub's `cosigned_at`, as stamped (CC 2.6.2 `.sssZ`).
+        cosigned_at: String,
+    },
+}
+
+/// What persist can state about replication after the crossing — and no
+/// more. WHERE the bytes go (`routes_to`) is edge's to state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Replicates {
+    /// The wire kinds this row is served under.
+    pub kinds: Vec<String>,
+    /// CC 5.2 / 3.1.3.3 — `true` only for a Commons placement, whose holding
+    /// claims are the federation's holder directory.
+    pub discoverable: bool,
+}
+
+/// The row that is now on the wire, and what edge will do with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshCrossing {
+    /// The row on the wire — the same id for `enter_mesh`, the NEW
+    /// `supersedes` row's id for `widen_audience`.
+    pub attestation_id: String,
+    /// `recipient_see`, as applied.
+    pub audience: Audience,
+    /// Who signed, as applied.
+    pub custody: Custody,
+    /// `now − asserted_at` — the CC 2.6.7 window, observable.
+    pub age_at_crossing_ms: i64,
+    /// What persist can state about replication.
+    pub replicates: Replicates,
+}
+
+/// Every way a crossing call ends without an error. Typed, so "it did not
+/// cross" is something a caller reads rather than infers from silence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum MeshCrossingOutcome {
+    /// The row crossed (or, for `widen_audience`, the new row was written).
+    Crossed(MeshCrossing),
+    /// Idempotent: the row was already federation-tier. Nothing was touched
+    /// (CC 5.3.2.4.2).
+    AlreadyInMesh {
+        /// The row that was already in the mesh.
+        attestation_id: String,
+    },
+    /// Idempotent: a `supersedes` by this attester already references the
+    /// prior row, so the put door deduplicated the widening (CEG §6.1) and no
+    /// row was written. Widen the LATEST row in the chain instead.
+    AlreadyWidened {
+        /// The prior that already has a widening by its attester.
+        prior_attestation_id: String,
+    },
+    /// The row is unsigned and the caller handed over no actor signer. It
+    /// WAITS — there is nothing to co-scrub. Produced by the engine, never by
+    /// the directory primitive (which is always given a custody).
+    AwaitingActor {
+        /// The row that waits.
+        attestation_id: String,
+        /// `now − asserted_at`, so the CC 2.6.7 window is observable.
+        age_ms: i64,
+    },
+    /// v62.0.0 (v62 P8-fix5; E7's finding) — the widening restatement was
+    /// admitted but is HELD by the statement door (`Pending`): its family
+    /// names second signers who have not voiced it yet (K2's gate), or
+    /// another fold condition is unmet. Nothing crossed yet; it is not an
+    /// error. The second signers find it with `held_rows_for` and voice it;
+    /// `voice_status` reads when it seats.
+    Held {
+        /// The restatement's row id (hex).
+        attestation_id: String,
+        /// The prior the restatement widens.
+        prior_attestation_id: String,
+        /// The held reason token (`count_short` while a voice is missing).
+        reason: String,
+        /// The held detail, as the gate words it.
+        detail: String,
+    },
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// The one spelling of "the bytes a signer signs".
+// ─────────────────────────────────────────────────────────────────────────
+
+/// Canonicalize `envelope` in place (canonical at rest, #647) and return the
+/// JCS bytes plus their hex SHA-256. Every signer and every verifier in this
+/// module goes through here, so "same bytes" has exactly one meaning.
+pub fn canonical_bytes(envelope: &mut serde_json::Value) -> Result<(Vec<u8>, String), Error> {
+    use sha2::{Digest, Sha256};
+    super::canonical_at_rest::canonicalize_in_place(envelope)
+        .map_err(|e| Error::Backend(format!("crossing canonicalize at rest: {e}")))?;
+    let bytes = crate::verify::canonical::ceg_produce_canonicalize(envelope)
+        .map_err(|e| Error::Backend(format!("crossing canonicalize: {e}")))?;
+    let hash = hex::encode(Sha256::digest(&bytes));
+    Ok((bytes, hash))
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// enter_mesh — the plan.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// The [`MeshCrossing`] for a row now on the wire.
+#[must_use]
+pub fn report(row: &Attestation, custody: Custody, now: DateTime<Utc>) -> MeshCrossing {
+    // Every write door proves the row's placement before it is stored; a row
+    // whose audience cannot be read back is corrupt and reported as the
+    // narrowest audience rather than a wider one.
+    let audience = Audience::of_row(row).unwrap_or(Audience::SelfOnly);
+    let discoverable = audience.discoverable();
+    MeshCrossing {
+        attestation_id: row.attestation_id.clone(),
+        audience,
+        custody,
+        age_at_crossing_ms: (now - row.asserted_at).num_milliseconds(),
+        replicates: Replicates {
+            kinds: vec!["Attestation".to_owned()],
+            discoverable,
+        },
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// The nine cross-checks.
+// ─────────────────────────────────────────────────────────────────────────
+
+fn mismatch(row: &Attestation, axis: &'static str, stated: String, actual: String) -> Error {
+    Error::ContextualIntegrityMismatch {
+        attestation_id: row.attestation_id.clone(),
+        axis,
+        stated,
+        row: actual,
+    }
+}
+
+fn sorted(ids: &[String]) -> Vec<&str> {
+    let mut v: Vec<&str> = ids.iter().map(String::as_str).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Derive the nine axes FROM a row — the description a truthful caller would
+/// state — with `recipient_see` and the basis given ([`Audience::of_row`] for
+/// a tier crossing; the target audience for a widening). This is how the
+/// substrate's own sweep describes a row it is acting on under its own grant,
+/// and how a consumer starts from the truth and overrides what it means to
+/// change. It is not a bypass: [`check_contextual_integrity`] still runs on
+/// whatever is passed, so a caller that edits an axis to a lie is refused.
+///
+/// `content` is the stored `original_content_hash` when the row is signed,
+/// else the hash the crossing WILL compute (`JCS` of the canonical envelope) —
+/// the same value either way.
+pub fn describe(
+    row: &Attestation,
+    recipient_see: Audience,
+    basis: CrossingBasis,
+) -> Result<ContextualIntegrity, Error> {
+    let dimension = admission::envelope_dimension(&row.attestation_envelope).ok_or_else(|| {
+        Error::InvalidArgument(format!(
+            "crossing::describe: attestation {} carries no `dimension`",
+            row.attestation_id
+        ))
+    })?;
+    let content = if row.original_content_hash.is_empty() {
+        let mut envelope = row.attestation_envelope.clone();
+        canonical_bytes(&mut envelope)?.1
+    } else {
+        row.original_content_hash.clone()
+    };
+    let subjects = if row.subject_key_ids.is_empty() {
+        None
+    } else {
+        Some(row.subject_key_ids.clone())
+    };
+    Ok(ContextualIntegrity {
+        sender: row.attesting_key_id.clone(),
+        data_subject: match &subjects {
+            None => DataSubject::Nobody,
+            Some(ids) => DataSubject::Keys {
+                key_ids: ids.clone(),
+            },
+        },
+        recipient_see,
+        recipient_revoke: match subjects {
+            None => RevocationAuthority::ProducerOnly,
+            Some(key_ids) => RevocationAuthority::Subjects { key_ids },
+        },
+        recipient_receive: match row
+            .attestation_envelope
+            .get(paths::DELIVERY_MODE)
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("mandatory") => DeliveryMode::Mandatory,
+            _ => DeliveryMode::BestEffort,
+        },
+        information_type: attestation_family(dimension),
+        transmission_principle: basis,
+        temporal_lifecycle: Lifecycle {
+            asserted_at: row.asserted_at,
+            expires_at: row.expires_at,
+        },
+        content: ContentRef::Sha256Hex { hash: content },
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// widen_audience — the shape rule.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// The envelope members a widening legitimately changes because they ARE the
+/// placement: the typed-column mirror, the signed instants, the widening's own
+/// reference and `differs_in`, and the cohort-target aliases that name WHICH
+/// family or community. Everything else is the prior's body, reused.
+fn is_placement_member(member: &str) -> bool {
+    matches!(
+        member,
+        paths::ROW | paths::EXPIRES_AT | paths::REFERENCES_ATTESTATION_ID
+    ) || member == paths::DIFFERS_IN
+        || member == paths::WIDENED_AT
+        || admission::COHORT_TARGET_ENVELOPE_FIELDS.contains(&member)
+}
+
+/// v61 (CIRISPersist#1155 / #1157) — is the held composer `held` the SAME
+/// placement as `offered`: a `supersedes` by the same attester, at the same
+/// cohort scope and cohort target (the same audience)? A placement is
+/// idempotent per audience; one into another room is a new one.
+///
+/// # Errors
+///
+/// A split-brain cohort target on either row.
+pub fn same_placement(held: &Attestation, offered: &Attestation) -> Result<bool, Error> {
+    Ok(
+        held.attestation_type == super::types::attestation_type::SUPERSEDES
+            && held.attesting_key_id == offered.attesting_key_id
+            && held.cohort_scope == offered.cohort_scope
+            && super::admission::envelope_cohort_target(&held.attestation_envelope)?
+                == super::admission::envelope_cohort_target(&offered.attestation_envelope)?,
+    )
+}
+
+/// Build the widening's `supersedes` input from the prior: the prior's payload
+/// with `strip` applied, plus `references_attestation_id`, `differs_in`, and
+/// the new placement's cohort target. The instants and the row mirror are
+/// stamped by [`super::attestation_emit::stamp_and_canonicalize`] on the way to
+/// the signer, exactly like any other emit.
+///
+/// `strip` entries are **JSON-pointer paths** — the shape
+/// [`super::consent_grammar::RestrictionOp::StripField`] carries — and they are
+/// applied through [`super::transform::apply`], the same total algebra every
+/// other consumer of a restriction uses. String-comparing them against
+/// top-level keys (an earlier draft) silently dropped every pointer-form and
+/// nested path, which is a restriction the operator asked for and the substrate
+/// did not apply: the #510 grammar's own tests use `/agent_id_hash`.
+///
+/// The prior's body is otherwise reused verbatim (CC 8.1.5: no body
+/// re-upload); [`check_widening`] refuses anything else.
+pub fn build_widening(
+    prior: &Attestation,
+    new_scope: &Audience,
+    strip: &[String],
+    now: DateTime<Utc>,
+) -> Result<super::EmitAttestationInput, Error> {
+    let pipeline = super::transform::TransformPipeline(
+        strip
+            .iter()
+            .map(|path| super::transform::TransformOp::StripField { path: path.clone() })
+            .collect(),
+    );
+    let stripped = pipeline
+        .apply_all(&prior.attestation_envelope)
+        .map_err(|e| Error::Backend(format!("widening strip: {e}")))?;
+
+    let mut envelope = super::envelope::EnvelopeCore::default();
+    if let Some(obj) = stripped.as_object() {
+        for (k, v) in obj {
+            // `asserted_at` is NOT a placement member — `check_widening`
+            // compares it like any other body member, which is what makes the
+            // "carry the claim's instant" rule enforceable rather than merely
+            // implemented. But it is set EXPLICITLY below, so the copy loop
+            // must skip it or the typed field and `extra` both carry it and
+            // the envelope grows two spellings of one member.
+            if is_placement_member(k) || k == paths::ASSERTED_AT {
+                continue;
+            }
+            if k == paths::DIMENSION {
+                envelope.dimension = v.as_str().map(str::to_owned);
+            } else {
+                envelope.extra.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if let (Some(member), Some(target)) =
+        (new_scope.cohort_target_member(), new_scope.cohort_target())
+    {
+        envelope
+            .extra
+            .insert(member.to_owned(), serde_json::json!(target));
+    }
+    // v40.0.0 (CIRISPersist#801) — THE CLAIM'S INSTANT CROSSES WITH THE CLAIM.
+    //
+    // Carried VERBATIM from the prior's signed envelope, not re-rendered: a
+    // pre-v39 prior carries microseconds, and re-minting it at the substrate
+    // resolution would move the instant this row exists to preserve.
+    //
+    // It is carried at all because a widening is not a new claim — the body,
+    // the subjects, the weight and the expiry are all reused, and `differs_in`
+    // says `cohort_scope` is the ONLY difference. Letting
+    // `stamp_and_canonicalize` mint a fresh `asserted_at` (v39.0.0 did) made
+    // that statement false and, worse, made the claim's instant UNRECOVERABLE
+    // off-node: a local row must be `self`-scoped, `self` is undiscoverable
+    // (CC 5.2), so the widening is the only row a peer ever sees. Every
+    // cross-node reader — CIRISServer's equivocation detector among them — was
+    // then comparing placement times while believing it compared claim times,
+    // and two contradictory claims widened a moment apart became
+    // indistinguishable from an honest revision. Nothing errored; the
+    // detection just went to zero (CIRISPersist#801).
+    envelope.asserted_at = prior
+        .attestation_envelope
+        .get(paths::ASSERTED_AT)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    // …and the ACT gets its own instant, so nothing is lost in the other
+    // direction: `widened_at` is when this placement happened, and
+    // `attestation_emit::assemble` reads `scrub_timestamp` from it.
+    envelope.widened_at = Some(admission::render_signed_instant(now));
+    envelope.references_attestation_id = Some(prior.attestation_id.clone());
+    let mut differs_in: Vec<String> = vec![row_paths::COHORT_SCOPE.to_owned()];
+    differs_in.extend(strip.iter().cloned());
+    envelope
+        .extra
+        .insert(paths::DIFFERS_IN.to_owned(), serde_json::json!(differs_in));
+    Ok(super::EmitAttestationInput {
+        attestation_type: attestation_type::SUPERSEDES.to_owned(),
+        attested_key_id: Some(prior.attested_key_id.clone()),
+        attestation_envelope: envelope,
+        subject_key_ids: prior.subject_key_ids.clone(),
+        cohort_scope: new_scope.cohort_scope().to_owned(),
+        expires_at: prior.expires_at,
+        weight: prior.weight,
+    })
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// v62.0.0 (v62 P8) — widen_audience on the clean mesh: a restatement.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// v62.0.0 (v62 P8-fix14; lead ruling (a), CC 4.4.3.3.1 / 8.1.5) — **the
+/// restatement key**: the identity of a claim across its placements. SHA-256
+/// (lowercase hex) over the deterministic encoding of `[iss, sub, row type,
+/// family, payload]`, the payload with its placement members
+/// ([`is_restatement_placement_member`]: `cohort_scope` and the cohort
+/// target) removed. Everything else the statement signs is in it,
+/// `asserted_at`, `author` and every claim member included, so two distinct
+/// acts never share a key; a prior and every [`restate_at_audience`] of it
+/// share one. Computed from the statement alone, so every node derives the
+/// same key; each backend's row writer stores it in V300's plain
+/// `restatement_key` column ([`restatement_key_of_row`]), never in the
+/// envelope, so no content hash sees it. The Live read hides a
+/// row a live, same-`iss` row with its key and a strictly containing
+/// audience restates (`attestation_query::lifecycle_predicate`).
+#[must_use]
+pub fn restatement_key(
+    iss: &str,
+    sub: &str,
+    row_type: &str,
+    family: &str,
+    payload: &ciris_verify_core::cde::Value,
+) -> Option<String> {
+    use ciris_verify_core::cde::Value;
+    use sha2::Digest as _;
+    let members = payload.as_map()?;
+    let claim: Vec<(Value, Value)> = members
+        .iter()
+        .filter(|(k, _)| !k.as_text().is_some_and(is_restatement_placement_member))
+        .cloned()
+        .collect();
+    let preimage = Value::Array(vec![
+        Value::Text(iss.to_owned()),
+        Value::Text(sub.to_owned()),
+        Value::Text(row_type.to_owned()),
+        Value::Text(family.to_owned()),
+        Value::Map(claim),
+    ]);
+    Some(hex::encode(sha2::Sha256::digest(
+        ciris_verify_core::cde::encode(&preimage),
+    )))
+}
+
+/// v62.0.0 (v62 P8-fix14) — [`restatement_key`] of a stored row, from the
+/// statement it carries (its `iss`, `sub`, row type, family and payload): the
+/// value each backend's row writer stores in V300's plain `restatement_key`
+/// column beside the row. It is NEVER an envelope member, so no content hash
+/// (`original_content_hash`, `persist_row_hash`) sees it. `None` for a row
+/// that carries no edition-2 statement.
+#[must_use]
+pub fn restatement_key_of_row(row: &Attestation) -> Option<String> {
+    use ciris_verify_core::cde::Value;
+    let statement = super::edition2::emit::carried_statement(row)?;
+    let (family, row_type) = super::edition2::emit::family_of_statement(&statement)?;
+    let (protected, payload) = super::edition2::liveness::statement_parts(&statement)?;
+    let claims = protected.get_int(15)?;
+    let iss = claims.get_int(1).and_then(Value::as_text)?;
+    let sub = claims.get_int(2).and_then(Value::as_text)?;
+    restatement_key(iss, sub, &row_type, &family, &payload)
+}
+
+/// The payload members a restatement replaces because they ARE the
+/// placement: the scope and the cohort-target aliases.
+fn is_restatement_placement_member(member: &str) -> bool {
+    member == row_paths::COHORT_SCOPE || admission::COHORT_TARGET_ENVELOPE_FIELDS.contains(&member)
+}
