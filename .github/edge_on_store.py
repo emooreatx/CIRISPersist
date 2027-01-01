@@ -55,4 +55,16 @@ text = text[:i] + '''    let cut = Box::pin(ciris_persist::ask::own_copy::with_d
     .expect("the cut");
 ''' + text[j:]
 open(f"{edge}/src/store_port/persist/live_blobs.rs", "w", encoding="utf-8").write(text)
+# three kinds of errors that only a build with the new store has
+if store == "ceg":
+    change(
+        "src/store_port/persist.rs",
+        (
+            '        KVError::HardwareCustodyUnavailable(_) => "sealed_kv_hardware_custody_unavailable",\n',
+            '        KVError::HardwareCustodyUnavailable(_) => "sealed_kv_hardware_custody_unavailable",\n'
+            '        KVError::ContentKeyMissing(_) => "sealed_kv_content_key_missing",\n'
+            '        KVError::ContentMasterMadeAnew { .. } => "sealed_kv_content_master_made_anew",\n',
+        ),
+        ("        B::Backend(_) | B::DiskPressureProxyRefused { .. } => {\n", "        B::Backend(_) | B::ContentKeyMissing(_) | B::DiskPressureProxyRefused { .. } => {\n"),
+    )
 print("changed for", store)
