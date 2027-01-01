@@ -1,0 +1,40 @@
+# Put this into .github/workflows to run it: README.md.
+name: power cuts under real file systems
+permissions: {contents: read, actions: read}
+concurrency: {group: 'real-cuts-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  cuts:
+    name: ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: {group: [explain]}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - name: what it needs
+      run: ./prepare.sh
+    - uses: actions/download-artifact@v4
+      with: {run-id: 53201891596, name: store, path: old, github-token: '${{ github.token }}'}
+    - name: cut, open, look
+      run: |
+        set +e
+        one() { rm -rf one; mkdir one; tar -C one --zstd -xf $(find $GITHUB_WORKSPACE -name "f2fs-store-none-seed$1-*" | head -1); sudo dmesg -C
+        sudo ./real-cuts run volume=f2fs seeds=$1 from=one only=$2 explain=1 workers=1 2>&1 | cut -c1-260 | tail -330; sudo dmesg | grep -i f2fs | sort | uniq -c | tail -40
+        sudo fsck.f2fs --dry-run /dev/shm/second-$3.img 2>&1 | tail -60; sudo rm -f /dev/shm/second-*; }
+        one 22 2076:Some:5882431422082248456 135; one 70 1760:Torn:11718998398056787188 91
+    - name: make what is kept readable
+      if: always()
+      run: sudo chown -R "$USER" kept 2>/dev/null; ls -la kept || true
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: ${{ matrix.group }}
+        path: |
+          ceg-store/real-cuts/result-*.txt
+          ceg-store/real-cuts/kept
