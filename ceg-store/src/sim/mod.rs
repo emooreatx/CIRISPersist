@@ -18,7 +18,7 @@
 //! Not modelled: a drive that lies about a sync, a sector torn in itself, and the entries of folders in
 //! folders (a file's entry is safe with its own folder's; `files/system.rs` tests the chain above it).
 use crate::{
-    files::{check_name, Durability, File, Files},
+    files::{can_be_in, check_folder, check_name, Durability, File, Files},
     Error, Result,
 };
 use std::{
@@ -94,6 +94,10 @@ struct State {
     free: Option<u64>,
     faults: Vec<(u64, Fault)>,
     flips: Vec<(u64, u64)>,
+    /// Faults that came, and flipped bits that were read.
+    struck: u64,
+    /// Bytes with a bit flipped on the disk that nobody has read yet: file and place.
+    unread: Vec<(usize, usize)>,
     /// Folders with an entry that is not safe: its sync failed, or the process was killed before it. With
     /// `by_file` the files whose sync failed when they were made.
     failed: BTreeSet<Arc<str>>,
@@ -145,7 +149,9 @@ impl State {
     /// Is a fault of this kind due? It waits for the first operation it can happen to.
     fn due(&mut self, fault: Fault) -> bool {
         let i = self.faults.iter().position(|f| f.0 <= self.count && f.1 == fault);
-        i.map(|i| self.faults.remove(i)).is_some()
+        let is = i.map(|i| self.faults.remove(i)).is_some();
+        self.struck += u64::from(is);
+        is
     }
 
     /// Take room for `more` bytes; how many there is room for.
@@ -231,12 +237,25 @@ impl SimFiles {
         let mut s = self.state();
         let Some(&file) = s.names.get(name) else { return false };
         let content = Arc::make_mut(&mut s.contents[file]);
-        content.get_mut(at as usize).map(|b| *b ^= 1 << (bit % 8)).is_some()
+        let Some(b) = content.get_mut(at as usize) else { return false };
+        let was = *b;
+        *b ^= 1 << (bit % 8);
+        let is = *b != was;
+        if is {
+            s.unread.push((file, at as usize));
+        }
+        true
     }
 
     /// How many bytes are free. `None`: no end to it.
     pub fn set_free(&self, bytes: Option<u64>) {
         self.state().free = bytes;
+    }
+
+    /// How many faults came to an operation, and how many flipped bits were read, whether the read flipped them or the disk had them so.
+    /// A fault that was asked for and never came is none, and neither is a bit on the disk that no read came to.
+    pub fn struck(&self) -> u64 {
+        self.state().struck
     }
 
     /// Take back every fault, and the full disk.
@@ -408,6 +427,21 @@ impl Files for SimFiles {
         }
     }
 
+    fn names(&self, folder: &str) -> Result<Option<Vec<String>>> {
+        check_folder(folder)?;
+        let s = self.state();
+        if s.names.contains_key(folder) {
+            return Err(failed("a file was asked for the names in it"));
+        }
+        let within = |name: &Arc<str>| {
+            let rest = if folder.is_empty() { name } else { name.strip_prefix(folder)?.strip_prefix('/')? };
+            let name = rest.split('/').next()?;
+            can_be_in(folder, name).then(|| name.to_owned())
+        };
+        let names: BTreeSet<String> = s.names.keys().filter_map(within).collect();
+        Ok(Some(names.into_iter().collect()))
+    }
+
     fn free_space(&self) -> Result<Option<u64>> {
         Ok(self.state().free)
     }
@@ -426,11 +460,19 @@ impl File for SimFile {
         buf[..n].copy_from_slice(&content[from..from + n]);
         if n > 0 {
             let read = s.reads;
-            for (_, bit) in s.flips.iter().filter(|f| f.0 == read) {
+            let bits: Vec<u64> = s.flips.iter().filter(|f| f.0 == read).map(|f| f.1).collect();
+            for bit in bits {
                 let bit = (bit % (n as u64 * 8)) as usize;
                 buf[bit / 8] ^= 1 << (bit % 8);
+                s.struck += 1;
             }
             s.reads += 1;
+            if !s.unread.is_empty() {
+                let file = self.file;
+                let before = s.unread.len();
+                s.unread.retain(|(f, at)| *f != file || !(from..from + n).contains(at));
+                s.struck += (before - s.unread.len()) as u64;
+            }
         }
         Ok(n)
     }
