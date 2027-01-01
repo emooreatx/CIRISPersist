@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [0, 1, 2, 3]
+        part: [0, 1, 2]
     defaults:
       run:
         shell: bash
@@ -25,10 +25,10 @@ jobs:
     env:
       ONE: "9"
       WHERE: "1"
-      FAULTS: "150"
+      FAULTS: "8"
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
       - run: cargo test --release --features redb --test proof_beside --no-run
       - run: |
-          (timeout 5400 cargo test --release --features redb --test proof_beside a_fault_while -- --nocapture || true) 2>&1 | grep -aE "WHERE|^a fault" | sed -E 's/\|.*erased text/| erased text/' | cut -c1-700 | head -4000
+          (timeout 2400 cargo test --release --features redb --test proof_beside a_fault_while -- --nocapture || true) 2>&1 | grep -aE "WHERE|^a fault" | sed -E 's/\|.*erased text/| erased text/' | cut -c1-1500 | grep -v "WHERE   " | head -400

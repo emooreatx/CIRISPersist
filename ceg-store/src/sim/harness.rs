@@ -516,6 +516,9 @@ impl Judge {
             return false;
         }
         if std::env::var_os("WHERE").is_some() {
+            let left_in = |w: &[u8]| {
+                <&[u8; GRAM]>::try_from(w).ok().and_then(|g| self.grams.get(g)).is_some_and(|n| gone[*n])
+            };
             for (name, content) in &disk.0 {
                 let mut told = HashSet::new();
                 for (at, w) in content.windows(GRAM).enumerate() {
@@ -531,10 +534,15 @@ impl Judge {
                             .filter(|(h, _)| h.iter().any(|v| v.1 == Is::Value(*n)))
                             .map(|(h, name)| (name, h))
                             .collect();
+                        let whose: Vec<_> = whose.iter().map(|w| w.1).collect();
+                        let hits = content.windows(GRAM).filter(|w| left_in(w)).count();
                         eprintln!(
-                            "WHERE file {name} ({} bytes) at {at}: value {n} of {} bytes, commit {commit}, begun {begun}, of {whose:?}",
+                            "WHERE file {name} ({} bytes) at {at}: value {n} of {} bytes, commit {commit}, begun {begun}, {whose:?}; {hits} runs of eight; it is {w:?}; before it {:?}; after it {:?}; the value begins {:?}",
                             content.len(),
-                            self.values[*n].len()
+                            self.values[*n].len(),
+                            &content[at.saturating_sub(40)..at],
+                            &content[at + 8..(at + 40).min(content.len())],
+                            &self.values[*n][..16]
                         );
                     }
                 }
