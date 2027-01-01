@@ -1,0 +1,2 @@
+--test rev_probes --test rev_mutants --no-capture --test-threads 1
+binary(rev_mutants)

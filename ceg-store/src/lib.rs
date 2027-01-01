@@ -12,11 +12,15 @@
 //!   +----- sim --------+      (tests: every file operation recorded, cut, torn, failed)
 //! ```
 //!
+//! `check` (behind the feature of its name) reads the log and an index, and compares them.
+//!
 //! `types` and `error` are shared by all and are the contract between the parts. Change them only
 //! through the lead (see PLAN.md, "The contract").
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+#[cfg(feature = "check")]
+pub mod check;
 pub mod error;
 pub mod files;
 pub mod index;
@@ -24,6 +28,25 @@ pub mod index;
 pub mod lock;
 pub mod log;
 pub mod sim;
+/// Review only: nanoseconds spent, and facts changed.
+#[allow(missing_docs)]
+pub mod spent {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub static LOG: AtomicU64 = AtomicU64::new(0);
+    pub static WIPE: AtomicU64 = AtomicU64::new(0);
+    pub static ADD: AtomicU64 = AtomicU64::new(0);
+    pub static FLUSH: AtomicU64 = AtomicU64::new(0);
+    pub static FACTS: AtomicU64 = AtomicU64::new(0);
+    pub fn on<T>(what: &AtomicU64, f: impl FnOnce() -> T) -> T {
+        let t = std::time::Instant::now();
+        let r = f();
+        what.fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+        r
+    }
+    pub fn taken() -> [u64; 5] {
+        [&LOG, &WIPE, &ADD, &FLUSH, &FACTS].map(|a| a.swap(0, Relaxed))
+    }
+}
 pub mod store;
 mod turns;
 pub mod types;
