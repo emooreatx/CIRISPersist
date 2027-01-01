@@ -4,7 +4,7 @@
 use ceg_store::{
     files::{check_name, Durability, File, Files},
     index::{Commit, Fact},
-    log::{Change, Damage, Log, PieceWriter, Settings, Tidying, LOOSE, PIECES},
+    log::{Change, Current, Damage, Log, PieceWriter, Settings, Tidying, LOOSE, PIECES},
     sim::SimFiles,
     types::{At, Entry, Id, Key, Number, Position, Put, Reading, Rule, Space},
     Error, Result,
@@ -14,12 +14,38 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// How many of these are not what there is where nothing happened: **a floor for that**, and not for how often a loop ran, fails a
+/// test whose cut or damage does nothing.
+pub struct Others<T> {
+    whole: T,
+    pub n: usize,
+}
+
+impl<T: PartialEq> Others<T> {
+    pub fn than(whole: T) -> Others<T> {
+        Others { whole, n: 0 }
+    }
+    pub fn see(&mut self, it: &T) {
+        self.n += usize::from(*it != self.whole);
+    }
+}
+
+/// The random numbers of all tests of the log. With `SHIFT=1`, `2`, .. every workload is another one than in a plain run: a test that
+/// finds a planted mistake only without it rests on luck. As in `store_common`.
 pub struct Rng(pub u64);
+
+fn shift() -> u64 {
+    static SHIFT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| {
+        let n: u64 = std::env::var("SHIFT").map_or(0, |n| n.parse().expect("SHIFT is a number"));
+        n.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+    })
+}
 
 impl Rng {
     pub fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
+        let mut z = self.0 ^ shift();
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
@@ -54,10 +80,14 @@ pub enum Op {
 pub enum Fault {
     /// From this operation on nothing grows.
     Full,
+    /// And nothing is written over what is there either: some file systems need room for that too.
+    FullForAll,
     /// This write stops in the middle.
     ShortWrite,
     /// This sync fails, and what it should have made safe is lost.
     FailedSync,
+    /// The same, and the system says that there is no room.
+    FullAtSync,
     /// This read has one wrong bit.
     WrongBit,
 }
@@ -115,7 +145,7 @@ impl State {
             return false;
         }
         self.count += 1;
-        let hit = if f == Fault::Full { self.count > n } else { self.count == n + 1 };
+        let hit = if matches!(f, Fault::Full | Fault::FullForAll) { self.count > n } else { self.count == n + 1 };
         self.hit |= hit;
         hit
     }
@@ -141,6 +171,14 @@ impl Files for Mem {
             s.trace.push(Op::Delete(name.into()));
         }
         Ok(())
+    }
+    fn names(&self, folder: &str) -> Result<Option<Vec<String>>> {
+        let within = |name: &String| {
+            let rest = if folder.is_empty() { name } else { name.strip_prefix(folder)?.strip_prefix('/')? };
+            Some(rest.split('/').next()?.to_owned())
+        };
+        let names: std::collections::BTreeSet<_> = self.0.lock().unwrap().files.keys().filter_map(within).collect();
+        Ok(Some(names.into_iter().collect()))
     }
     fn free_space(&self) -> Result<Option<u64>> {
         Ok(None)
@@ -175,7 +213,7 @@ impl File for MemFile {
     fn write_at(&self, buf: &[u8], at: u64) -> Result<()> {
         let mut s = self.0 .0.lock().unwrap();
         let grows = at as usize + buf.len() > s.files[&self.1].len();
-        let (short, full) = (s.now(Fault::ShortWrite), grows && s.now(Fault::Full));
+        let (short, full) = (s.now(Fault::ShortWrite), grows && s.now(Fault::Full) || s.now(Fault::FullForAll));
         let buf = if short || full { &buf[..buf.len() / 2] } else { buf };
         write(s.files.get_mut(&self.1).unwrap(), at as usize, buf);
         s.trace.push(Op::Write(self.1.clone(), at, Arc::new(buf.to_vec())));
@@ -187,6 +225,10 @@ impl File for MemFile {
     }
     fn sync(&self) -> Result<()> {
         let mut s = self.0 .0.lock().unwrap();
+        if s.now(Fault::FullAtSync) {
+            s.trace.push(Op::LostSync(self.1.clone()));
+            return Err(Error::Full);
+        }
         if s.now(Fault::FailedSync) {
             s.trace.push(Op::LostSync(self.1.clone()));
             return Err(Error::Io(std::io::Error::other("the sync failed")));
@@ -323,7 +365,8 @@ impl Rule for TestRule {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
     pub rows: BTreeMap<Number, Entry>,
-    pub erased: BTreeSet<Id>,
+    /// The voices, by number.
+    pub erased: BTreeSet<Number>,
     pub facts: BTreeMap<(Space, Vec<u8>), At>,
     pub covers: (Position, Position),
 }
@@ -336,7 +379,10 @@ impl Model {
             }
             self.rows.insert(e.number, e.clone());
         }
-        self.erased.extend(&c.erased);
+        for row in &c.erased {
+            self.erased.extend(self.rows.values().filter(|e| e.row == *row).map(|e| e.number));
+        }
+        self.erased.extend(c.erased_voices.iter().filter(|n| self.rows.contains_key(n)));
         for f in &c.facts {
             match f {
                 Fact::Put(s, k, at) => _ = self.facts.insert((*s, k.clone()), *at),
@@ -373,12 +419,27 @@ pub fn same(a: &Model, b: &Model) {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Content {
     pub rows: BTreeMap<Number, Row>,
-    pub erased: BTreeSet<Id>,
+    /// The voices, by number.
+    pub erased: BTreeSet<Number>,
     pub facts: BTreeMap<(Space, Vec<u8>), Vec<u8>>,
     pub pieces: BTreeMap<Id, Vec<u8>>,
 }
 
 pub type Store<F = Mem> = (Log<F>, Model);
+
+/// The two calls that give a commit beside an error, for a test in which there is room: that error as any other.
+pub trait Pieces<F: Files> {
+    fn begin(&mut self, hash: &Id, len: u64, current: Current) -> Result<(PieceWriter<F>, Commit)>;
+    fn put_whole(&mut self, hash: &Id, len: u64, from: &mut dyn std::io::Read, current: Current) -> Result<Commit>;
+}
+impl<F: Files> Pieces<F> for Log<F> {
+    fn begin(&mut self, hash: &Id, len: u64, current: Current) -> Result<(PieceWriter<F>, Commit)> {
+        self.begin_piece(hash, len, current).and_then(|(w, c)| Ok((w?, c)))
+    }
+    fn put_whole(&mut self, hash: &Id, len: u64, from: &mut dyn std::io::Read, current: Current) -> Result<Commit> {
+        self.put_piece(hash, len, from, current).and_then(|(done, c)| done.map(|()| c))
+    }
+}
 
 pub fn content<F: Files>((log, m): &Store<F>) -> Result<Content> {
     let mut c = Content { erased: m.erased.clone(), ..Content::default() };
@@ -424,6 +485,23 @@ pub fn open<F: Files + Clone>(files: &F, settings: Settings, mut m: Model) -> Re
     }
     assert!(m.facts.keys().all(|k| k.0 != LOOSE), "a file that must go is still there");
     Ok(((log, m), damage))
+}
+
+/// The same store on a disk that is full, and what it had for erasing is used up. Give it room by `set_free`.
+pub fn without_reserve(files: &SimFiles, settings: Settings, (log, m): Store<SimFiles>) -> Store<SimFiles> {
+    drop(log);
+    files.delete("reserve").unwrap();
+    files.set_free(Some(0));
+    let s = open(files, settings, m).unwrap().0;
+    assert_eq!(s.0.reserve(), 0);
+    s
+}
+
+/// No place of `confirmed` has a word of the statements, or of the facts. These words have the log's salt too, so a log whose headers are
+/// gone is lost only without them.
+pub fn no_words(confirmed: &mut [u8], facts: bool) {
+    let from = if facts { 1536 } else { 0 };
+    confirmed.iter_mut().skip(from).take(1536).for_each(|b| *b = 0);
 }
 
 /// The same with an index made from nothing.
@@ -597,6 +675,11 @@ impl<F: TestDisk> Work<'_, F> {
         self.flushed = self.marks.len() - 1;
     }
 
+    /// The last step was refused and has changed nothing.
+    pub fn undone(&mut self) {
+        self.now = self.marks.last().unwrap().content.clone();
+    }
+
     /// The content the last step was to lead to.
     pub fn wanted(&self) -> &Content {
         &self.now
@@ -638,14 +721,28 @@ impl<F: TestDisk> Work<'_, F> {
                 tell(now);
                 ("put", log.put(&puts, &TestRule)?)
             }
-            7..=9 => {
+            7 => {
+                let live: Vec<Number> = now.rows.iter().filter(|r| r.1 .4.is_some()).map(|r| *r.0).collect();
+                if live.is_empty() {
+                    return Ok("nothing");
+                }
+                let number = live[rng.below(live.len())];
+                let e = &m.rows[&number];
+                now.rows.get_mut(&number).unwrap().4 = None;
+                now.erased.insert(number);
+                tell(now);
+                ("erase a voice", log.erase_voice(&e.row, number, e.at, &TestRule)?)
+            }
+            8 | 9 => {
                 let live: Vec<Id> = now.rows.values().filter(|r| r.4.is_some()).map(|r| r.1).collect();
                 if live.is_empty() {
                     return Ok("nothing");
                 }
                 let row = live[rng.below(live.len())];
-                now.rows.values_mut().filter(|r| r.1 == row).for_each(|r| r.4 = None);
-                now.erased.insert(row);
+                for (number, r) in now.rows.iter_mut().filter(|r| r.1 .1 == row) {
+                    r.4 = None;
+                    now.erased.insert(*number);
+                }
                 tell(now);
                 ("erase", log.erase(&row, &m.voices(&row), &TestRule)?)
             }
@@ -677,7 +774,12 @@ impl<F: TestDisk> Work<'_, F> {
                 let bytes = if len == 0 { vec![] } else { text(rng, len) };
                 now.pieces.insert(hash, bytes.clone());
                 tell(now);
-                ("put piece", log.put_piece(&hash, bytes.len() as u64, &mut &bytes[..], &current)?)
+                let (done, c) = log.put_piece(&hash, bytes.len() as u64, &mut &bytes[..], &current)?;
+                if let Err(e) = done {
+                    m.add(&c);
+                    return Err(e);
+                }
+                ("put piece", c)
             }
             REMOVE => {
                 let Some(hash) = now.pieces.keys().next().copied() else { return Ok("nothing") };
@@ -712,6 +814,13 @@ impl<F: TestDisk> Work<'_, F> {
                     let (hash, len) = (rng.id(), [0, 20, 700, 3000][rng.below(4)]);
                     let bytes = if len == 0 { vec![] } else { text(rng, len) };
                     let (w, c) = log.begin_piece(&hash, bytes.len() as u64, &current)?;
+                    let w = match w {
+                        Ok(w) => w,
+                        Err(e) => {
+                            m.add(&c);
+                            return Err(e);
+                        }
+                    };
                     self.writer = Some((w, bytes, 0));
                     ("begin piece", c)
                 }
@@ -748,12 +857,17 @@ impl<F: TestDisk> Work<'_, F> {
                     }
                     return Ok("drop a tidying");
                 }
-                Some(mut t) => match t.step()? {
-                    true => {
+                Some(mut t) => match t.step() {
+                    // as the store does: the new file goes at once
+                    Err(e) => {
+                        _ = log.give_up_tidy(t);
+                        return Err(e);
+                    }
+                    Ok(true) => {
                         self.tidying = Some(t);
                         return Ok("tidying step");
                     }
-                    false => match log.finish_tidy(&mut t)? {
+                    Ok(false) => match log.finish_tidy(&mut t)? {
                         Some(c) => ("finish tidying", c),
                         None => return Ok("nothing"),
                     },
