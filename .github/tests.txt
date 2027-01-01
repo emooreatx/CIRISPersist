@@ -1,2 +1,2 @@
---test store_copy --test ceg_shell --lib
-test(ceg) or binary(store_copy) or binary(ceg_shell)
+--lib
+test(not_kept::) or test(lost::tests::)
