@@ -22,9 +22,8 @@
 //!   - `iss_not_holder` is refused by name; a key the roster does not place
 //!     waits (retryable); a member fault is `accord_invocation_invalid`;
 //!   - (I2364) a holder re-seated at a new key by a later bundle: its halt
-//!     waits under the earlier roster and is valid under the later one
-//!     (v62.0.0 C2-fix: kept, but with A1's first halt in force it changes
-//!     nothing, Verify's latch: a second halt does not reset the fuse).
+//!     waits while only the earlier bundle is held and latches under the
+//!     later one, by itself; the halt it signed before stands, with its fuse.
 //! - I2104, both backends: an invocation repeating a held invocation's
 //!   `invocation_id`, or its `nonce`, within that one's `valid_until` is
 //!   `accord_invocation_replayed`; past it, it is admitted.
@@ -39,7 +38,7 @@ use serde_json::Value as J;
 
 use super::halt::{
     verify_invocation_row, HaltReading, HaltRoster, InvocationRow, RosterHolder,
-    FAMILY_CONSTITUTIONAL,
+    FAMILY_CONSTITUTIONAL, FAMILY_DRILL,
 };
 use super::halt_fixture::{iref, key, map};
 
@@ -257,6 +256,17 @@ fn i2363_no_source_spells_the_removed_halt_token() {
 
 /// A constitutional halt by `k` (a holder of the vector's genesis roster).
 fn halt(k: &CompositeSigningKey, id: &str, nonce: u8, at: u64, until: u64) -> Vec<u8> {
+    invoke(FAMILY_CONSTITUTIONAL, k, id, nonce, at, until)
+}
+
+fn invoke(
+    family: &str,
+    k: &CompositeSigningKey,
+    id: &str,
+    nonce: u8,
+    at: u64,
+    until: u64,
+) -> Vec<u8> {
     let m = map(vec![
         ("accord_root", Value::Text(ACCORD.into())),
         ("asserted_at", Value::Uint(at)),
@@ -265,43 +275,35 @@ fn halt(k: &CompositeSigningKey, id: &str, nonce: u8, at: u64, until: u64) -> Ve
         ("nonce", Value::Bytes(vec![nonce; 32])),
         ("valid_until", Value::Uint(until)),
     ]);
-    sign_row_statement(
-        k,
-        &iref(k),
-        ACCORD,
-        "scores",
-        FAMILY_CONSTITUTIONAL,
-        &m,
-        vec![],
-    )
-    .unwrap()
+    sign_row_statement(k, &iref(k), ACCORD, "scores", family, &m, vec![]).unwrap()
 }
 
+/// The store door over the test ceremony's bundle: its three holders are the vector's genesis
+/// roster, seed for seed.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) async fn body(d: &dyn crate::federation::FederationDirectory) {
-    use super::halt::put_invocation;
+    use super::fixture_genesis::{bundle_v2, install_ceremony_v2, install_v2, recover_v2};
+    use super::halt::{put_accord_row, put_invocation};
     use crate::federation::{malformed_row, Error};
     let reason = |e: &Error| match e {
         Error::MalformedRow { reason, .. } => (*reason).to_owned(),
         other => other.kind().to_owned(),
     };
     let v = vectors();
-    let rs = rosters(&v);
-    let genesis = &rs["genesis"];
-    let rotated = &rs["rotated"];
     let by_id = |id: &str| statement(case(&v, "invocations", id));
     let a1 = by_id("halt_constitutional_a1");
-    // No roster in force is held at the store door: it waits on the bundle.
-    let e = super::halt::put_accord_row(d, &a1).await.unwrap_err();
+    // No bundle is held: it waits on the bundle.
+    let e = put_accord_row(d, &a1).await.unwrap_err();
     assert_eq!(
         e.kind(),
         "federation_attester_key_unknown",
         "I2103 waits on the bundle"
     );
-    let e = put_invocation(d, &a1, None).await.unwrap_err();
+    let e = put_invocation(d, &a1).await.unwrap_err();
     assert_eq!(e.kind(), "federation_attester_key_unknown", "I2103");
+    install_v2(d).await.unwrap();
     // One holder's statement latches.
-    let out = put_invocation(d, &a1, Some(genesis)).await.unwrap();
+    let out = put_invocation(d, &a1).await.unwrap();
     assert!(out.new && out.latched, "I2103 latches");
     let active = d
         .get_active_halt(ACCORD)
@@ -313,14 +315,14 @@ pub(crate) async fn body(d: &dyn crate::federation::FederationDirectory) {
         hex::encode(out.invocation.row_id()),
         "I2103"
     );
-    let again = put_invocation(d, &a1, Some(genesis)).await.unwrap();
-    assert!(!again.new, "I2103 idempotent");
-    // iss_not_holder, by name; a key the roster does not place waits.
-    let e = put_invocation(d, &by_id("iss_of_another_holder"), Some(genesis))
+    let again = put_invocation(d, &a1).await.unwrap();
+    assert!(!again.new && !again.latched, "I2103 idempotent");
+    // iss_not_holder, by name; a key the bundle does not place waits.
+    let e = put_invocation(d, &by_id("iss_of_another_holder"))
         .await
         .unwrap_err();
     assert_eq!(reason(&e), malformed_row::ISS_NOT_HOLDER, "I2103");
-    let e = put_invocation(d, &by_id("outsider_halt"), Some(genesis))
+    let e = put_invocation(d, &by_id("outsider_halt"))
         .await
         .unwrap_err();
     assert_eq!(
@@ -328,7 +330,7 @@ pub(crate) async fn body(d: &dyn crate::federation::FederationDirectory) {
         "federation_attester_key_unknown",
         "I2103 unknown kid waits"
     );
-    let e = put_invocation(d, &by_id("nonce_31_bytes"), Some(genesis))
+    let e = put_invocation(d, &by_id("nonce_31_bytes"))
         .await
         .unwrap_err();
     assert_eq!(
@@ -337,45 +339,10 @@ pub(crate) async fn body(d: &dyn crate::federation::FederationDirectory) {
         "I2103"
     );
 
-    // I2364: A1 re-seated at a new key by the later bundle. Under the
-    // genesis roster its halt waits on the key; under the rotated roster it
-    // latches.
-    let unseated = by_id("halt_rotated_a1_unseated");
-    let e = put_invocation(d, &unseated, Some(genesis))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        e.kind(),
-        "federation_attester_key_unknown",
-        "I2364 waits under the earlier roster"
-    );
-    let seated = by_id("halt_rotated_a1_seated");
-    let first = d.get_active_halt(ACCORD).await.unwrap().expect("I2364");
-    let out = put_invocation(d, &seated, Some(rotated))
-        .await
-        .expect("I2364 is valid under the later roster");
-    // v62.0.0 (C2-fix, CC 4.2.1.1; Verify's `HaltLatch`) — valid, kept, and
-    // it changes nothing: A1's first halt is still in force, and a second
-    // halt neither replaces it nor resets its fuse.
-    assert!(out.new && !out.latched && !out.held, "I2364: {out:?}");
-    let active = d.get_active_halt(ACCORD).await.unwrap().expect("I2364");
-    assert_eq!(
-        (active.active_halt_id, active.set_at),
-        (first.active_halt_id, first.set_at),
-        "I2364: the halt in force and its fuse are unchanged"
-    );
-    // The first key, under the later roster that no longer seats it, waits.
-    let e = put_invocation(d, &by_id("halt_a1_first_key_under_rotated"), Some(rotated))
-        .await
-        .unwrap_err();
-    assert_eq!(e.kind(), "federation_attester_key_unknown", "I2364");
-
     // I2104: the dedup.
     let b1 = key(2);
     let held = halt(&b1, "halt-dedup", 0x21, 2_000_000, 3_000_000);
-    put_invocation(d, &held, Some(genesis))
-        .await
-        .expect("I2104 first");
+    put_invocation(d, &held).await.expect("I2104 first");
     for (why, st) in [
         (
             "same invocation_id",
@@ -390,141 +357,132 @@ pub(crate) async fn body(d: &dyn crate::federation::FederationDirectory) {
             halt(&key(3), "halt-dedup", 0x23, 2_500_000, 3_500_000),
         ),
     ] {
-        // v62.0.0 (wave GC4; CC 2.7.2, 2.7.3) — a replay is KEPT and
-        // concludes nothing (held `accord_invocation_replayed`), never
-        // refused; it does not latch.
-        let out = put_invocation(d, &st, Some(genesis))
+        // v63.8.0 (CC 4.2.1.1) — a shared id or nonce makes no halt a replay:
+        // each latches, and nothing holds it.
+        let out = put_invocation(d, &st)
             .await
             .unwrap_or_else(|e| panic!("I2104 {why}: held, not refused: {e:?}"));
-        assert!(out.held && !out.latched, "I2104 {why}: held, no latch");
+        assert!(!out.held && out.latched, "I2104 {why}: a halt of its own");
         assert_eq!(
             super::fold::why_held(d, &super::names::RowId(*out.invocation.row_id()))
                 .await
                 .unwrap()
-                .map(|h| h.reason)
-                .as_deref(),
-            Some(malformed_row::ACCORD_INVOCATION_REPLAYED),
+                .map(|h| h.reason),
+            None,
             "I2104 {why}"
         );
     }
     // Past the held one's valid_until, the id may be used again.
-    put_invocation(
-        d,
-        &halt(&b1, "halt-dedup", 0x24, 3_000_001, 4_000_000),
-        Some(genesis),
-    )
-    .await
-    .expect("I2104 after valid_until");
+    put_invocation(d, &halt(&b1, "halt-dedup", 0x24, 3_000_001, 4_000_000))
+        .await
+        .expect("I2104 after valid_until");
+
+    // I2364: A1 re-seated at a new key by a later bundle. Its halt under that key waits
+    // while only the first bundle is held, and latches once the later one is.
+    let later = recover_v2(bundle_v2(), 1);
+    let holder = bundle_v2().holder_identity_ref(0).to_owned();
+    let halt_under = |k: &CompositeSigningKey, id: &str, nonce: u8| {
+        let m = map(vec![
+            ("accord_root", Value::Text(ACCORD.into())),
+            ("asserted_at", Value::Uint(5_000_000)),
+            ("author", Value::Text(holder.clone())),
+            ("invocation_id", Value::Text(id.into())),
+            ("nonce", Value::Bytes(vec![nonce; 32])),
+            ("valid_until", Value::Uint(6_000_000)),
+        ]);
+        sign_row_statement(
+            k,
+            &holder,
+            ACCORD,
+            "scores",
+            FAMILY_CONSTITUTIONAL,
+            &m,
+            vec![],
+        )
+        .unwrap()
+    };
+    let reseated = halt_under(&later.holder_key(0), "i2364-new", 0x31);
+    let e = put_invocation(d, &reseated).await.unwrap_err();
+    assert_eq!(
+        e.kind(),
+        "federation_attester_key_unknown",
+        "I2364 waits under the earlier bundle"
+    );
+    let first = d.get_active_halt(ACCORD).await.unwrap().expect("I2364");
+    install_ceremony_v2(d, &later).await.unwrap();
+    let out = put_invocation(d, &reseated)
+        .await
+        .expect("I2364 is valid under the later bundle");
+    // v63.8.0 (CC 4.2.1.1) — a halt of its own: it latches, and A1's first halt is still in
+    // force with its own fuse, though its key is no holder's any more.
+    assert!(out.new && out.latched && !out.held, "I2364: {out:?}");
+    let active = d.get_active_halt(ACCORD).await.unwrap().expect("I2364");
+    assert_eq!(
+        (active.active_halt_id, active.set_at),
+        (first.active_halt_id, first.set_at),
+        "I2364: the first halt and its fuse are unchanged"
+    );
+    // The first key, under the later bundle that no longer seats it, waits.
+    let e = put_invocation(d, &halt_under(&key(1), "i2364-old", 0x32))
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), "federation_attester_key_unknown", "I2364");
 }
 
 /// **I3790 / I3791 (wave GC4; CC 2.7.2 "one set, one answer", CC 2.7.3)** —
-/// the invocation replay is a FOLD, not a refusal, and its answer does not
-/// depend on arrival order. Two constitutional halts of one accord share a
-/// `nonce`; `early` is asserted first and `late` within `early`'s
-/// `valid_until`.
+/// the replay of a drill is a FOLD, not a refusal, and its answer does not
+/// depend on arrival order. Two drills of one accord share a `nonce`; `early`
+/// is asserted first and `late` within `early`'s `valid_until`. In either order
+/// `late` is HELD (kept, reason `accord_invocation_replayed`) and `early`
+/// concludes.
 ///
-/// - I3790, `early` then `late`: `late` is HELD (kept, no latch, reason
-///   `accord_invocation_replayed`); `early` is counted and is the active halt.
-/// - I3791, `late` then `early` (another nonce), on a FRESH node (no halt in
-///   force: C2-fix's latch table holds a halt arriving while another is in
-///   force to "changes nothing"): `late` is counted and latches first; `early`'s arrival UN-concludes it (held, reason
-///   `accord_invocation_replayed`, its latch cleared) and `early` is the
-///   active halt — the same standing as I3790.
+/// v63.8.0 (CC 4.2.1.1) — of ONE KIND: a drill makes no halt a replay, nor a
+/// halt a drill, and no halt is one of another halt (I2104).
 ///
-/// Mutation targets: the rank comparison in `replay_fold`, the
-/// `clear_active_halt` of a row that becomes a replay.
+/// Mutation target: the rank comparison in `replay_fold`.
 #[cfg(any(feature = "sqlite", feature = "postgres"))]
 pub(crate) async fn replay_order_body(
     d: &dyn crate::federation::FederationDirectory,
     d2: &dyn crate::federation::FederationDirectory,
 ) {
+    use super::fixture_genesis::install_v2;
     use super::fold::{reason, why_held};
     use super::halt::put_invocation;
     use super::names::RowId;
-    let v = vectors();
-    let rs = rosters(&v);
-    let genesis = &rs["genesis"];
-    let b1 = key(2);
-    let c1 = key(3);
-    let held_reason =
-        |row: RowId| async move { why_held(d, &row).await.unwrap().map(|h| h.reason) };
-    let active = || async {
-        d.get_active_halt(ACCORD)
-            .await
-            .unwrap()
-            .map(|h| h.active_halt_id)
-    };
-
-    // I3790: early, then late.
-    let early = halt(&b1, "gc4-early-1", 0x31, 5_000_000, 6_000_000);
-    let late = halt(&c1, "gc4-late-1", 0x31, 5_500_000, 6_500_000);
-    let e = put_invocation(d, &early, Some(genesis))
-        .await
-        .expect("I3790 early");
-    assert!(!e.held && e.latched, "I3790: early counts and latches");
-    let l = put_invocation(d, &late, Some(genesis))
-        .await
-        .expect("I3790: a replay is held, never refused");
-    assert!(l.new && l.held && !l.latched, "I3790: late is held: {l:?}");
-    let (e_id, l_id) = (RowId(*e.invocation.row_id()), RowId(*l.invocation.row_id()));
-    assert_eq!(
-        held_reason(l_id).await.as_deref(),
-        Some(reason::ACCORD_INVOCATION_REPLAYED),
-        "I3790"
-    );
-    assert_eq!(held_reason(e_id).await, None, "I3790: early concludes");
-    assert_eq!(
-        active().await,
-        Some(e_id.hex()),
-        "I3790: early is the active halt"
-    );
-
-    // I3791: late, then early. v62.0.0 (TF-fix1): on a FRESH node. Since
-    // C2-fix (the latch table, CC 4.2.1.1) a halt that arrives while another
-    // is in force (here I3790's `early`, latched at receipt and inside its
-    // fuse) changes nothing, so "alone" must mean no halt in force: I3791's
-    // two halts run on `d2`, with I3790's standing left behind on `d`.
-    let d = d2;
-    let held_reason =
-        |row: RowId| async move { why_held(d, &row).await.unwrap().map(|h| h.reason) };
-    let active = || async {
-        d.get_active_halt(ACCORD)
-            .await
-            .unwrap()
-            .map(|h| h.active_halt_id)
-    };
-    let early = halt(&b1, "gc4-early-2", 0x41, 7_000_000, 8_000_000);
-    let late = halt(&c1, "gc4-late-2", 0x41, 7_500_000, 8_500_000);
-    let l = put_invocation(d, &late, Some(genesis))
-        .await
-        .expect("I3791 late");
-    assert!(
-        !l.held && l.latched,
-        "I3791: alone, late counts and latches"
-    );
-    let l_id = RowId(*l.invocation.row_id());
-    assert_eq!(active().await, Some(l_id.hex()), "I3791: late latched");
-    let e = put_invocation(d, &early, Some(genesis))
-        .await
-        .expect("I3791 early");
-    let e_id = RowId(*e.invocation.row_id());
-    assert!(!e.held && e.latched, "I3791: early counts and latches");
-    assert_eq!(
-        held_reason(l_id).await.as_deref(),
-        Some(reason::ACCORD_INVOCATION_REPLAYED),
-        "I3791: late is UN-concluded by early's arrival"
-    );
-    assert_eq!(held_reason(e_id).await, None, "I3791: early concludes");
-    assert_eq!(
-        active().await,
-        Some(e_id.hex()),
-        "I3791: the same active halt as I3790's order"
-    );
-    // A re-offer of the replay changes nothing.
-    let again = put_invocation(d, &late, Some(genesis))
-        .await
-        .expect("I3791 re-offer");
-    assert!(!again.new && again.held, "I3791: still held");
+    for d in [d, d2] {
+        install_v2(d).await.unwrap();
+    }
+    let (b1, c1) = (key(2), key(3));
+    let early = invoke(FAMILY_DRILL, &b1, "gc4-early", 0x31, 5_000_000, 6_000_000);
+    let late = invoke(FAMILY_DRILL, &c1, "gc4-late", 0x31, 5_500_000, 6_500_000);
+    let id = |st: &[u8]| RowId::of_statement(st).expect("a row");
+    for (n, d, order) in [
+        ("I3790", d, [&early, &late]),
+        ("I3791", d2, [&late, &early]),
+    ] {
+        for st in order {
+            let out = put_invocation(d, st)
+                .await
+                .unwrap_or_else(|e| panic!("{n}: a replay is held, never refused: {e:?}"));
+            assert!(out.new && !out.latched, "{n}: {out:?}");
+        }
+        let held = |row: RowId| async move { why_held(d, &row).await.unwrap().map(|h| h.reason) };
+        assert_eq!(
+            held(id(&late)).await.as_deref(),
+            Some(reason::ACCORD_INVOCATION_REPLAYED),
+            "{n}: late is the replay"
+        );
+        assert_eq!(held(id(&early)).await, None, "{n}: early concludes");
+        let again = put_invocation(d, &late).await;
+        let again = again.unwrap_or_else(|e| panic!("{n}: {e:?}"));
+        assert!(!again.new && again.held, "{n}: still held");
+        // A halt that repeats both latches, and holds nobody.
+        let halt = halt(&b1, "gc4-early", 0x31, 5_600_000, 6_600_000);
+        let out = put_invocation(d, &halt).await;
+        let out = out.unwrap_or_else(|e| panic!("{n}: {e:?}"));
+        assert!(out.latched && !out.held, "{n}: a drill silences no halt");
+        assert_eq!(held(id(&early)).await, None, "{n}");
+    }
 }
 
 #[cfg(feature = "sqlite")]
