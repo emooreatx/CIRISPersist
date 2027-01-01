@@ -5,6 +5,10 @@
 #![cfg(all(feature = "secrets", feature = "sqlite"))]
 #![allow(unreachable_patterns)]
 
+#[cfg(feature = "ceg-under-test")]
+#[path = "common/on_disk.rs"]
+mod on_disk;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -387,10 +391,6 @@ async fn what_was_kept_is_there_after_the_store_was_closed() {
 #[cfg(feature = "ceg-under-test")]
 #[tokio::test(flavor = "multi_thread")]
 async fn what_was_forgotten_is_in_no_file() {
-    #[path = "../common/on_disk.rs"]
-    mod on_disk;
-    use on_disk::found_on_disk;
-
     let folder = tempfile::tempdir().expect("a folder");
     let address = format!("ceg://{}/store", folder.path().display());
     let engine = open(&address).await;
@@ -430,7 +430,7 @@ async fn what_was_forgotten_is_in_no_file() {
     }
     let (replaced, now) = marks.split_at(6);
     assert!(
-        found_on_disk(folder.path(), replaced).is_empty(),
+        on_disk::found_on_disk(folder.path(), replaced).is_empty(),
         "what was replaced is still there"
     );
     let held: Vec<_> = now.iter().step_by(2).cloned().collect();
@@ -438,21 +438,21 @@ async fn what_was_forgotten_is_in_no_file() {
         .into_iter()
         .chain(words[..3].iter().map(|w| w.as_bytes().to_vec()))
         .collect();
-    let found = found_on_disk(folder.path(), &held);
+    let found = on_disk::found_on_disk(folder.path(), &held);
     assert_eq!(found.len(), held.len(), "each is in one file");
     assert!(s.forget_secret(&id, me()).await.expect("forgotten"));
     marks.extend(words.iter().map(|w| w.as_bytes().to_vec()));
-    let left = found_on_disk(folder.path(), &marks);
+    let left = on_disk::found_on_disk(folder.path(), &marks);
     assert!(left.is_empty(), "{} are left", left.len());
     // nor in what a close writes
     drop(engine);
     drop(open(&address).await);
-    let left = found_on_disk(folder.path(), &marks);
+    let left = on_disk::found_on_disk(folder.path(), &marks);
     assert!(left.is_empty(), "{} are left after a close", left.len());
 }
 
 /// The same calls by chance on both stores.
-#[cfg(feature = "ceg")]
+#[cfg(feature = "ceg-under-test")]
 mod by_chance {
     use super::*;
     use chrono::{DateTime, Duration, Utc};

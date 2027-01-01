@@ -35,7 +35,7 @@ fn rows_of(store: &SqliteBackend, table: &Table) -> Vec<Row> {
     let mut all = conn
         .prepare(&format!("SELECT * FROM {} ORDER BY rowid", table.name))
         .expect("the table");
-    let columns: Vec<String> = all.column_names().into_iter().map(str::to_owned).collect();
+    let columns: Vec<String> = all.column_names().map(str::to_owned).collect();
     let rows = all.query_map([], |from| {
         let mut row = Row::default();
         for (n, column) in columns.iter().enumerate() {
@@ -50,8 +50,11 @@ fn rows_of(store: &SqliteBackend, table: &Table) -> Vec<Row> {
         }
         Ok(row)
     });
-    let rows = rows.expect("the rows").map(|r| r.expect("a row")).collect();
-    rows
+    let mut found = vec![];
+    for row in rows.expect("the rows") {
+        found.push(row.expect("a row"));
+    }
+    found
 }
 
 async fn put(ceg: &CegBackend, table: &'static Table, rows: Vec<Row>) {
