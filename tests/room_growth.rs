@@ -203,6 +203,7 @@ async fn grows(dsn: &str) {
                 &row(&prop).0,
                 None,
                 &RoomVoice::Private(&heads[i].0),
+                &[],
                 at + 10,
             )
             .expect("acceptance");
@@ -214,6 +215,7 @@ async fn grows(dsn: &str) {
                     group: &group,
                     member: &m.pen.iss,
                     head: &head.0,
+                    further_heads: &[],
                     effective_at_ms: at + 20,
                     asserted_at_ms: at + 20,
                     voice: RoomVoice::Private(&heads[0].0),
@@ -297,6 +299,7 @@ async fn grows(dsn: &str) {
                         kind: GroupKind::Community,
                         id: &group,
                         head: &head.0,
+                        further_heads: &[],
                         voice: &heads[j].0,
                     },
                     "x25519_mlkem768_aes256_gcm_hkdf_sha256",
