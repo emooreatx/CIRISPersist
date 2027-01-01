@@ -1,0 +1,2 @@
+--lib --test tables_secrets
+test(old_looks_go) | test(an_order_of_content) | test(a_store_through_restarts_ceg) | test(a_name_goes) | test(by_chance) | test(no_read_is_forgotten)
