@@ -1,0 +1,2 @@
+--lib --test tables_sealed --test ceg_lost_keys --test move_over --no-capture --run-ignored default
+binary(tables_sealed) or binary(ceg_lost_keys) or test(encrypted_kv) or test(mls_state_root) or test(store::ceg::lost) or test(store::moving) or test(i66)
