@@ -6,7 +6,7 @@
 //! roster proposal SQLite's own, at microseconds). A time after the year 9999 has a text that SQLite's reads cannot read back, and the new store reads it no better: it moves with its
 //! text, so that both stores say the same of it (see [`read_time`]). One that is no time at all is an error.
 //!
-//! **Not written, because the new store has no place for it** (each is an error that names the column, never a skipped line):
+//! **Not written, because the new store has no place for it.** Nothing comes of such a line, and the look names how many there are (`look::NO_PLACE`):
 //! - a key of an earlier edition (`federation_keys.edition` is not 2). Only the projection of a statement is kept here.
 //! - a route with a signature (`transport_destinations`). The door for signed routes is "unsupported" in SQLite too.
 use std::collections::BTreeSet;
