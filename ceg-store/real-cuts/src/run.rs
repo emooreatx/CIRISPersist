@@ -250,6 +250,7 @@ struct Looker<'a> {
     log_on: sys::Loop,
     mounted: PathBuf,
     explain: bool,
+    keep: Option<String>,
 }
 
 impl<'a> Looker<'a> {
@@ -261,8 +262,8 @@ impl<'a> Looker<'a> {
         sys::copy(&fs::File::open(base).unwrap(), &at_flush).unwrap();
         file("log", 1000);
         let (on, log_on) = (sys::Loop::of(&dir.join("disk")), sys::Loop::of(&dir.join("log")));
-        let (log, mounted, explain) = (dir.join("log"), dir.join("mounted"), false);
-        Looker { v, at_flush, done: 0, disk, on, before, log, log_on, mounted, explain, dir }
+        let (log, mounted, explain, keep) = (dir.join("log"), dir.join("mounted"), false, None);
+        Looker { v, at_flush, done: 0, disk, on, before, log, log_on, mounted, explain, keep, dir }
     }
 
     /// Mount the disk that is there and do this.
@@ -355,6 +356,7 @@ fn cut_and_look(
             scope.spawn(move || {
                 let mut l = Looker::new(dir.join(format!("w{w}")), v, &written.base);
                 l.explain = s.number("explain", 0) > 0;
+                l.keep = s.0.get("keep").cloned();
                 let (mut counts, mut first) = (BTreeMap::<String, Count>::new(), vec![]);
                 for cut in part {
                     if Instant::now() > until {
@@ -454,14 +456,17 @@ impl Looker<'_> {
             sys::copy(&self.before, &self.disk).unwrap();
             log.apply(0..log.stretch(entry).0, &self.disk).unwrap();
             count.missing += usize::from(log.cut(cut, &self.disk).unwrap().1 > 0);
-            if self.explain {
-                sys::run(
-                    "cp",
-                    &["--sparse=always", words(&self.dir.join("disk")), &format!("/dev/shm/second-{entry}.img")],
-                );
-            }
             let from = if confirmed(&opened, entry) > 0 { shown } else { steps.0 };
             let found = self.look(work, (from, steps.1), count);
+            if let (false, Some(keep)) = (found.is_empty(), &self.keep) {
+                // a second log is another one each time, so the disk itself is kept, as the cut left it, and that log
+                sys::copy(&self.before, &self.disk).unwrap();
+                log.apply(0..log.stretch(entry).0, &self.disk).unwrap();
+                log.cut(cut, &self.disk).unwrap();
+                let to = format!("{keep}/second-{}-{entry}-{kind:?}-{}.tar.zst", self.v.kind, cut.draw);
+                fs::create_dir_all(keep).unwrap();
+                sys::run("tar", &["-C", words(&self.dir), "-S", "--zstd", "-cf", &to, "before", "disk", "log"]);
+            }
             if !found.is_empty() && self.explain {
                 let next = log.stretch(entry).1;
                 println!("  a second cut {entry}:{kind:?} of {} entries, opened after {opened:?}:", log.entries.len());
