@@ -1,0 +1,2 @@
+--lib --test tables_audit --test tables_traces
+binary(tables_audit) | binary(tables_traces) | (test(store::ceg::) & not test(rev_))
