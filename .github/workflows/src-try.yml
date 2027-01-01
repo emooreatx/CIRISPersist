@@ -1,0 +1,13 @@
+name: the source of f2fs
+permissions: {contents: read}
+on: {push: {branches: ['try/realcuts**']}}
+jobs:
+  src:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v5
+    - run: |
+        r=$(uname -r); dpkg-query -W -f '${Package} ${Version} ${source:Package} ${source:Version}\n' | grep "$r"
+        ls /etc/apt/sources.list.d/ /etc/apt/; cat /etc/apt/sources.list.d/*.sources | head -30
+        cd ceg-store/real-cuts; sudo apt-get install -y -qq dpkg-dev >/dev/null; bash -x ./mended-f2fs.sh m 2>&1 | tail -30; cat m/*.log | tail -20
