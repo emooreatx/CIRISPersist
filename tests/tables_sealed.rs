@@ -795,16 +795,20 @@ mod in_the_store {
         let (row, before) = with_a_file(first.path(), 600).await;
         let old = on_sqlite(&row).await;
         let file = first.path().join("rooms.db");
-        // pairs that were deleted leave their bytes in free pages
+        // Pairs that were deleted leave their bytes in free pages, where SQLite was not built with `secure_delete`: a phone's is not, and a Linux system's is.
+        let c = Connection::open(&file).unwrap();
+        let last = "SELECT max(rowid) FROM encrypted_kv";
+        let last: i64 = c.query_row(last, [], |r| r.get(0)).unwrap();
         let kv = open(&old, &file).await;
-        for n in 0..900_u32 {
+        for n in 0..300_u32 {
             kv.put("gone", &n.to_be_bytes(), &[7; 900]).await.unwrap();
         }
-        let sealed = sealed_in(&file);
-        for n in 0..900_u32 {
-            kv.delete("gone", &n.to_be_bytes()).await.unwrap();
-        }
         drop(kv);
+        let sealed = sealed_in(&file);
+        c.execute_batch("PRAGMA secure_delete = OFF").unwrap();
+        let gone = "DELETE FROM encrypted_kv WHERE rowid > ?1";
+        assert_eq!(c.execute(gone, [last]).unwrap(), 300);
+        drop(c);
         let (bytes, now) = (bytes_of(&file, ""), sealed_in(&file));
         let gone = |s: &&Vec<u8>| !now.contains(s);
         let left = sealed
@@ -813,7 +817,7 @@ mod in_the_store {
             .filter(|s| has(&bytes, s))
             .count();
         println!("{left} parts of deleted pairs are left in the file");
-        assert!(left > 20, "{left}");
+        assert!(left > 100, "{left}");
         let (mut unmarked, mut marked) = (0, 0);
         for n in 1.. {
             let home = tempfile::tempdir().unwrap();
