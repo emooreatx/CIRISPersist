@@ -1,0 +1,2 @@
+--lib --test tables_secrets
+test(bad_6) | test(by_chance)
