@@ -1,0 +1,423 @@
+//! CIRISPersist#846 (`FSD/BLOB_REPLICATION.md` §4, §5) — **the decision to
+//! hold, and the one classification of proxy content.**
+//!
+//! Two predicates live here and nowhere else:
+//!
+//! - [`is_proxy_content`] — *is this row held for others?* The one
+//!   classification of proxy content (I49), keyed on the row's author, not on
+//!   the holding claim's ATTESTER (which for anything a node adopts is the
+//!   node itself: every relayed blob classified as protected).
+//! - `would_hold` — *WILL this node hold content it MAY hold, now?* **No
+//!   longer a function in this crate:** the accept rule, the serve refusal
+//!   and the force-evict sweep that read these predicates were removed in
+//!   62.0, and nothing here reads the disk-pressure snapshot to evict or
+//!   refuse content. What remains is the classification
+//!   ([`is_proxy_content`], [`is_audience_of`], [`HoldBreadth`],
+//!   [`HoldContext`]) for a host or a later door to act on.
+//!
+//! # Persist never stores data this node is not party to
+//!
+//! "Party to" means: this node is in a cohort that may access the
+//! attestation granting possession and view of the blob — its own or its
+//! family's content, a community it is an active member of, or the commons
+//! (everyone). Every blob a node holds is therefore one it could open and
+//! inspect, which is how a host avoids holding illegal or immoral content
+//! unknowingly (CC 4.4.3.2.1). There is **no relay exception and no
+//! serve-role exception**: a "server" is not a node that holds non-party
+//! content, it is a node that holds content it *is* party to but did not
+//! create and does not itself need, so other cohort members can fetch it.
+//! Serve standing therefore governs the BREADTH of holding
+//! ([`HoldBreadth`]), never permission to accept.
+//!
+//! Persist's docs claim exactly the two privacy properties CC 1.13.3 names —
+//! content-holding confidentiality and cohort-scoped visibility — and no
+//! more (I53).
+
+use std::collections::HashSet;
+
+use crate::federation::replication::disk_pressure::DiskPressureSnapshot;
+use crate::federation::types::cohort_scope::{self as cs, CryptoTier};
+use crate::federation::{BlobError, FederationDirectory};
+
+/// #846 (§6.1) — what a caller declares about a sealed blob it received:
+/// the facts the holder plane keeps or evicts on, read off the referencing
+/// attestation (never the bytes, never the sender's word).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobProvenance {
+    /// The `attesting_key_id` of the attestation the blob is a projection
+    /// of — the AUTHOR, recorded on the row as `author_key_id` (§5).
+    pub author_key_id: String,
+    /// The cohort the attestation declares (§11.1 vocabulary).
+    pub cohort_scope: String,
+    /// The community for `community` / `affiliations`; the owner or family
+    /// key for `self` / `family`; `None` for the commons.
+    pub community_key_id: Option<String>,
+    /// The `(community, epoch)` the bytes were sealed under, for a
+    /// `CommunityDek` blob. May be past; may be an epoch this node holds
+    /// no key state for (§3).
+    pub epoch: Option<u64>,
+    /// The tier the bytes are AT: what the row records and reads dispatch
+    /// on (I2). `Plaintext` provenance is refused by the adopt doors — that
+    /// is `put_blob`'s job.
+    pub tier: CryptoTier,
+    /// v46.0.0 (CIRISPersist#876, `FSD/EPOCH_MINTER.md`) — **the key whose
+    /// cascade MINTED the epoch**: the key that signed the `key_grant` set,
+    /// which is the sealing node, not necessarily the row's author. `None`
+    /// means "derive it" — from the one admitted set that granted this node
+    /// a wrap at `(community, epoch)`, else from `author_key_id`.
+    ///
+    /// Before v46 this was inferred from [`Self::author_key_id`] on the
+    /// premise that the author's cascade minted the epoch; that holds only
+    /// where the author IS the sealing engine, and a chat row is authored
+    /// by a person and sealed by their node.
+    pub minter_key_id: Option<String>,
+}
+
+impl BlobProvenance {
+    /// v46.0.0 (CIRISPersist#876) — **read the provenance off the row the
+    /// blob flowed from.** `BLOB_REPLICATION.md` §5: *"the blob row carries
+    /// no author. Provenance lives on the referencing attestation — that is
+    /// the CEG-native place."* This is that sentence as code, so a caller
+    /// never transcribes it by hand.
+    ///
+    /// From the SIGNED envelope and the row's own columns:
+    /// - `author_key_id` ← `attestation.attesting_key_id` (the attester of
+    ///   the row, which for a chat row is the PERSON);
+    /// - `cohort_scope` ← `attestation.cohort_scope`;
+    /// - `community_key_id` ← the cohort the row NAMES in its envelope
+    ///   ([`admission::envelope_cohort_target`], the `community_key_id` /
+    ///   `community_id` / `cohort_key_id` aliases), required for
+    ///   `community` / `affiliations` and refused elsewhere;
+    /// - `tier` ← resolved from the scope, never declared by the caller.
+    ///
+    /// `epoch` and `minter_key_id` are **key-plane** facts and are NOT on
+    /// the row: an epoch belongs to its minter and is named by the
+    /// `key_grant` set (`FSD/EPOCH_MINTER.md`). Pass the epoch the set
+    /// named; pass `minter` when you know it (you do, if you admitted that
+    /// set) and `None` to have persist derive it. **Transcribing the author
+    /// into the minter is exactly the #876 defect** — this constructor
+    /// cannot express it.
+    ///
+    /// The row must CITE the bytes: `sha256_hex` has to appear in the
+    /// envelope's `evidence_refs[]`
+    /// ([`admission::envelope_binds_content`]), which is the relation
+    /// between the attestation and the blob. A row that does not cite these
+    /// bytes is not the row they flowed from, and is refused by member.
+    pub fn from_attestation(
+        attestation: &crate::federation::Attestation,
+        sha256: &[u8; 32],
+        epoch: Option<u64>,
+        minter_key_id: Option<&str>,
+    ) -> Result<Self, BlobError> {
+        use crate::federation::admission;
+        let env = &attestation.attestation_envelope;
+        let sha_hex = hex::encode(sha256);
+        // v46.1.0 (#878) — a reference is a CITATION or a typed POINTER at
+        // these bytes. The pointer carries the key plane the write door
+        // resolved; the citation says only which bytes.
+        // A pointer-shaped member at these bytes that persist cannot read is
+        // a refusal by member, never "no pointer" (review P2: falling back to
+        // the citation would record the bytes under a tier derived from the
+        // row's scope).
+        let pointer = crate::federation::blob_pointer::pointer_for(env, &sha_hex)
+            .map_err(|e| BlobError::InvalidArgument(format!("pointer at {sha_hex}: {e}")))?;
+        if pointer.is_none() && !admission::envelope_binds_content(env, &sha_hex) {
+            return Err(BlobError::InvalidArgument(format!(
+                "evidence_refs / content_sha256: attestation {} does not reference {sha_hex} \
+                 — provenance comes from the row the bytes flowed from \
+                 (BLOB_REPLICATION.md §5), and this row is not it",
+                attestation.attestation_id
+            )));
+        }
+        let (scope, tier, community_key_id, pointer_epoch) = match &pointer {
+            // THE POINTER IS AUTHORITATIVE FOR THE KEY PLANE — tier,
+            // community, epoch are facts about the bytes, which the row's
+            // placement cannot carry: the owner's own second node holds a
+            // `self` row pointing at community-DEK ciphertext, and reading
+            // the tier off the scope answered `InvisibleEncrypted` for it
+            // (#878), recorded for every later read to dispatch on (I2).
+            Some(p) => {
+                let community =
+                    (!p.community_key_id.trim().is_empty()).then(|| p.community_key_id.clone());
+                if matches!(p.tier, CryptoTier::CommunityDek) && community.is_none() {
+                    return Err(BlobError::InvalidArgument(format!(
+                        "community_key_id: the pointer at {sha_hex} is `community_dek` and \
+                         names no community — an epoch belongs to a community's key plane \
+                         (FSD/EPOCH_MINTER.md)"
+                    )));
+                }
+                // THE ROW'S PLACEMENT STANDS. The attestation is the access
+                // grant (BLOB_REPLICATION.md §4, `is_audience`): a room
+                // message reaches a member's node only as a `community` row —
+                // crossed or born there (`crossing.rs`, CC 5.2 / 4.4.3.3.1) —
+                // and a `self` row pointing at community-DEK bytes is the
+                // owner's fan-out to their own node, which the self arm
+                // admits. Reading a wider cohort off the pointer would grant
+                // party-to the signer never signed for.
+                let scope = attestation.cohort_scope.clone();
+                // Review P1 — a `community` / `affiliations` row is signed
+                // for ONE cohort (`envelope_cohort_target`, the member the
+                // write gate admitted and routed on). `would_hold` takes the
+                // audience from `provenance.community_key_id`, so a pointer
+                // naming a different community would make ITS members party
+                // to content the signer placed in another room. The
+                // pointer's community must be the row's. `self` / `family`
+                // rows carry no such target — the audience is the owner's,
+                // and the pointer's community is the key plane only.
+                if cs::target_plane(&scope) == Some(cs::TargetPlane::Room) {
+                    let signed = admission::envelope_cohort_target(env).map_err(|e| {
+                        BlobError::InvalidArgument(format!("community_key_id: {e}"))
+                    })?;
+                    match (signed, community.as_deref()) {
+                        (Some(s), Some(c)) if s == c => {}
+                        (Some(s), c) => {
+                            return Err(BlobError::InvalidArgument(format!(
+                                "community_key_id: the row is signed for cohort {s:?} but its \
+                                 pointer at {sha_hex} names {c:?} — the pointer does not choose \
+                                 the audience (FSD/EPOCH_MINTER.md)"
+                            )));
+                        }
+                        (None, _) => {
+                            return Err(BlobError::InvalidArgument(format!(
+                                "community_key_id: a {scope:?} row must NAME its cohort in the \
+                                 signed envelope; attestation {} names none",
+                                attestation.attestation_id
+                            )));
+                        }
+                    }
+                }
+                // The tier is still checked against the placement it implies
+                // — the floor's own rule, one spelling (§11.1 / I25).
+                crate::federation::StorageFloor::resolved(p.tier).check_scope(&scope)?;
+                (scope, p.tier, community, p.epoch)
+            }
+            // The v46.0.0 path, unchanged: a citation, and the row answers.
+            None => {
+                let scope = attestation.cohort_scope.clone();
+                let tier = cs::crypto_tier(&scope, None);
+                let community = if matches!(tier, CryptoTier::CommunityDek) {
+                    let named = admission::envelope_cohort_target(env)
+                        .map_err(|e| BlobError::InvalidArgument(format!("community_key_id: {e}")))?
+                        .ok_or_else(|| {
+                            BlobError::InvalidArgument(format!(
+                                "community_key_id: a {scope:?} row must NAME its cohort in the \
+                                 signed envelope (community_key_id / community_id / \
+                                 cohort_key_id); attestation {} names none",
+                                attestation.attestation_id
+                            ))
+                        })?;
+                    Some(named.to_owned())
+                } else {
+                    None
+                };
+                (scope, tier, community, None)
+            }
+        };
+        Ok(Self {
+            author_key_id: attestation.attesting_key_id.clone(),
+            cohort_scope: scope,
+            community_key_id,
+            // The caller's epoch wins; the pointer's is the fallback.
+            epoch: epoch.or(pointer_epoch),
+            tier,
+            minter_key_id: minter_key_id.map(str::to_owned),
+        })
+    }
+
+    /// v55.0.0 (CIRISPersist#977) — **the provenance of a STREAM-KEYED room
+    /// chunk**, from the provenance of the row the stream's file flowed from
+    /// (usually [`from_attestation`](Self::from_attestation) over the room
+    /// row that points at the sealed manifest).
+    ///
+    /// A stream-keyed room chunk is sealed under its stream epoch's DEK, not
+    /// the community's, so it carries no community epoch and no minter: the
+    /// chunk adopt's own `epoch` argument is the STREAM epoch. A manifest's
+    /// provenance names the community epoch its pointer carries, and
+    /// [`from_attestation`](Self::from_attestation) fills that epoch even
+    /// when its `epoch` argument is `None` (the pointer is the fallback), so
+    /// reusing it for a chunk would bind the chunk under the community epoch:
+    /// the chunk door refuses that wherever this node knows the stream epoch.
+    /// Everything else — author, placement, community, tier — is the row's.
+    ///
+    /// # Errors
+    ///
+    /// [`BlobError::InvalidArgument`] unless `self` is a `community_dek`
+    /// provenance naming its community (only a room stream is stream-keyed
+    /// under a community; a self/family chunk carries its own grants).
+    pub fn for_stream_keyed_chunk(&self) -> Result<Self, BlobError> {
+        if self.tier != CryptoTier::CommunityDek || self.community_key_id.is_none() {
+            return Err(BlobError::InvalidArgument(format!(
+                "for_stream_keyed_chunk: a stream-keyed room chunk's provenance is \
+                 community_dek and names its community; this one is {:?} at {:?}",
+                self.tier, self.community_key_id
+            )));
+        }
+        Ok(Self {
+            epoch: None,
+            minter_key_id: None,
+            ..self.clone()
+        })
+    }
+}
+
+/// #846 (§4) — how WIDELY this node holds within the cohorts it is party
+/// to. Derived from serve standing; it refuses nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldBreadth {
+    /// No serve standing: hold what this node itself reads.
+    OnDemand,
+    /// `ServeTier::MeshServer` or above: hold everything the cohort may
+    /// access, so other members can fetch it from here.
+    ForCohort,
+}
+
+impl HoldBreadth {
+    /// Stable lower-case label.
+    pub fn label(self) -> &'static str {
+        match self {
+            HoldBreadth::OnDemand => "on_demand",
+            HoldBreadth::ForCohort => "for_cohort",
+        }
+    }
+}
+
+/// #846 (§5, I49) — **the one classification of proxy content.**
+///
+/// A row is PROXY when it is held for others: its author is neither this
+/// node nor family. `None` — a pre-V144 row, or a commons chunk written by
+/// the signer-less door — is *unknown*, and unknown classifies as proxy:
+/// fail toward evictable, never toward protected. Non-party content is
+/// never present (the accept door refuses it), so audience is not a term
+/// here.
+///
+/// Whatever acts on this classification (a host's own sweep, serve or accept
+/// decision) calls this and nothing else; the classification is one place.
+pub fn is_proxy_content(
+    author_key_id: Option<&str>,
+    is_local_or_family: impl Fn(&str) -> bool,
+) -> bool {
+    match author_key_id {
+        None => true,
+        Some(author) => !is_local_or_family(author),
+    }
+}
+
+/// #846 (§4) — the pure core of [`is_audience`]: is a node whose active
+/// community memberships are `member_communities` party to content at
+/// `cohort_scope` / `community_key_id`?
+///
+/// - `self` / `family`: iff the author is local-or-family (the content is
+///   ours or our family's).
+/// - `community` / `affiliations`: iff this node is an active member of the
+///   named community. An unnamed community is nobody's.
+/// - the commons (`species` / `biosphere` / `federation`): everyone — the
+///   bytes are plaintext and the holder inspects them (CC 4.4.3.2.1).
+/// - anything else: no (fail closed).
+pub fn is_audience_of(
+    cohort_scope: &str,
+    community_key_id: Option<&str>,
+    author_is_local_or_family: bool,
+    member_communities: &HashSet<String>,
+) -> bool {
+    // v47.0.0 (CIRISPersist#897) — through the ONE classifier, so this
+    // path and the write/read gates cannot answer `affiliations` differently
+    // again. (This path was already right; it is moved so it stays right.)
+    let Some(scope) = cs::Scope::parse(cohort_scope) else {
+        return false; // outside the closed set: fail closed
+    };
+    match scope.placement() {
+        cs::Placement::SelfCollective | cs::Placement::Targeted(cs::TargetPlane::Family) => {
+            author_is_local_or_family
+        }
+        cs::Placement::Targeted(cs::TargetPlane::Room) => {
+            community_key_id.is_some_and(|c| member_communities.contains(c))
+        }
+        cs::Placement::Commons => true,
+    }
+}
+
+/// #846 (§4) — what an accept decision (`would_hold`, removed in 62.0) decided against: the cached pressure
+/// snapshot, the local-or-family predicate, and this node's own derived key.
+/// The Engine builds it; the invariant harness builds one per case.
+pub struct HoldContext<'a, F: Fn(&str) -> bool> {
+    /// The cached [`DiskPressureSnapshot`] (#149): no statvfs per decision.
+    pub pressure: DiskPressureSnapshot,
+    /// Local-or-family, against this node's DERIVED key and the operator's
+    /// family predicate.
+    pub is_local_or_family: F,
+    /// This node's derived federation key id (I23).
+    pub our_key_id: &'a str,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    // ── I49: the predicate ───────────────────────────────────────────────
+    #[test]
+    fn a_null_author_is_proxy() {
+        assert!(is_proxy_content(None, |_| true));
+    }
+
+    #[test]
+    fn a_local_or_family_author_is_protected_and_anyone_else_is_proxy() {
+        let local = |k: &str| k == "me" || k == "fam";
+        assert!(!is_proxy_content(Some("me"), local));
+        assert!(!is_proxy_content(Some("fam"), local));
+        assert!(is_proxy_content(Some("stranger"), local));
+    }
+
+    // ── §4: each arm of the audience rule ────────────────────────────────
+    #[test]
+    fn self_and_family_are_audience_iff_the_author_is_local_or_family() {
+        let none = HashSet::new();
+        for scope in [cs::SELF, cs::FAMILY] {
+            assert!(is_audience_of(scope, None, true, &none), "{scope}");
+            assert!(!is_audience_of(scope, None, false, &none), "{scope}");
+            // membership of a community is irrelevant here
+            assert!(
+                !is_audience_of(scope, Some("c"), false, &set(&["c"])),
+                "{scope}"
+            );
+        }
+    }
+
+    #[test]
+    fn community_and_affiliations_are_audience_iff_an_active_member() {
+        let members = set(&["c1"]);
+        for scope in [cs::COMMUNITY, cs::AFFILIATIONS] {
+            assert!(
+                is_audience_of(scope, Some("c1"), false, &members),
+                "{scope}"
+            );
+            assert!(
+                !is_audience_of(scope, Some("c2"), false, &members),
+                "{scope}"
+            );
+            // a local author does not make a non-member party to a community
+            assert!(
+                !is_audience_of(scope, Some("c2"), true, &members),
+                "{scope}"
+            );
+            // an unnamed community is nobody's
+            assert!(!is_audience_of(scope, None, false, &members), "{scope}");
+        }
+    }
+
+    #[test]
+    fn the_commons_are_everyones() {
+        let none = HashSet::new();
+        for scope in [cs::SPECIES, cs::BIOSPHERE, cs::FEDERATION] {
+            assert!(is_audience_of(scope, None, false, &none), "{scope}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_scope_is_nobodys() {
+        assert!(!is_audience_of("galaxy", None, true, &set(&["c"])));
+    }
+}
