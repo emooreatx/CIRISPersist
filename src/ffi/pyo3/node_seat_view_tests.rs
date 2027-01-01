@@ -178,6 +178,8 @@ fn held_after_open(e: &PyEngine) -> Option<String> {
     match e.engine_dispatch() {
         #[cfg(feature = "postgres")]
         crate::engine::BackendDispatch::Postgres(b) => b.node_key_id(),
+        #[cfg(feature = "ceg")]
+        crate::engine::BackendDispatch::Ceg(b) => b.node_key_id(),
         #[cfg(feature = "sqlite")]
         crate::engine::BackendDispatch::Sqlite(b) => b.node_key_id(),
     }
