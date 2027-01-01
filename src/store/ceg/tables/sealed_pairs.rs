@@ -284,14 +284,7 @@ fn names(folder: &Path, path: &Path) -> (Id, Id) {
         Ok("whole_path") => to.clone(),
         _ => way,
     };
-    (
-        hash("way", &way),
-        if bad("no_path") {
-            [0; 32]
-        } else {
-            hash("path", &to)
-        },
-    )
+    (hash("way", &way), hash("path", &to))
 }
 
 /// Which of the stores here is the host's, and what is known of it.
@@ -302,7 +295,7 @@ fn find(store: &CegStore, (id, at): (Id, Id), mark: Option<Id>) -> Result<(Id, K
     }
     let at = hex::encode(at);
     for other in under(store, STORES, &[])? {
-        let is_it = matches!(get::<Kept>(store, STORES, &other), Ok(Some(kept)) if kept.at == at);
+        let is_it = matches!(get::<Kept>(store, STORES, &other), Ok(Some(kept)) if kept.at == at && !bad("no_path"));
         if let (true, Ok(other)) = (is_it, Id::try_from(&other[..])) {
             return Ok((other, known(store, &other)?));
         }

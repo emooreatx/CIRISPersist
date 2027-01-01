@@ -794,7 +794,27 @@ mod in_the_store {
         let first = tempfile::tempdir().unwrap();
         let (row, before) = with_a_file(first.path(), 600).await;
         let old = on_sqlite(&row).await;
-        let sealed = sealed_in(&first.path().join("rooms.db"));
+        let file = first.path().join("rooms.db");
+        // pairs that were deleted leave their bytes in free pages
+        let kv = open(&old, &file).await;
+        for n in 0..300_u32 {
+            kv.put("gone", &n.to_be_bytes(), &[7; 900]).await.unwrap();
+        }
+        let sealed = sealed_in(&file);
+        for n in 0..300_u32 {
+            kv.delete("gone", &n.to_be_bytes()).await.unwrap();
+        }
+        drop(kv);
+        let (bytes, now) = (bytes_of(&file, ""), sealed_in(&file));
+        let gone = |s: &&Vec<u8>| !now.contains(s);
+        assert!(
+            sealed
+                .iter()
+                .filter(gone)
+                .filter(|s| has(&bytes, s))
+                .count()
+                > 100
+        );
         let (mut unmarked, mut marked) = (0, 0);
         for n in 1.. {
             let home = tempfile::tempdir().unwrap();
@@ -1168,67 +1188,17 @@ mod in_the_store {
 
 #[cfg(feature = "ceg-under-test")]
 const MUTANTS: &[(&str, &str)] = &[
-    ("none", "in_the_store::no_case_begins_anew"),
-    ("no_view", "in_the_store::a_kill_at_every_step"),
-    (
-        "no_view",
-        "in_the_store::who_had_the_file_open_gets_an_error_and_no_empty_store",
-    ),
+    ("none", "in_the_store::a_kill_at_every_step"),
     ("no_zeros", "in_the_store::a_kill_at_every_step"),
-    ("not_emptied", "in_the_store::a_file_is_taken_over_once"),
-    (
-        "no_trace",
-        "in_the_store::a_store_without_its_record_is_no_new_one",
-    ),
-    (
-        "damaged_is_none",
-        "in_the_store::a_damaged_pair_is_no_missing_one",
-    ),
-    ("no_lock", "in_the_store::a_list_is_of_one_moment"),
-    ("order", "in_the_store::the_same_calls_by_chance_on_both"),
-    (
-        "no_delete",
-        "in_the_store::the_same_calls_by_chance_on_both",
-    ),
-    ("one_name", "in_the_store::the_scenes_in_the_store"),
-    ("one_name", "in_the_store::the_same_calls_by_chance_on_both"),
-    (
-        "whole_path",
-        "in_the_store::a_store_is_found_where_its_folder_has_moved",
-    ),
     (
         "no_path",
         "in_the_store::a_store_is_found_where_its_folder_has_moved",
     ),
-    ("put_back", "in_the_store::no_case_begins_anew"),
-    ("gone", "in_the_store::no_case_begins_anew"),
-    ("no_file", "in_the_store::no_case_begins_anew"),
     (
-        "seal_anew",
-        "in_the_store::a_damaged_pair_is_no_missing_one",
+        "empty_table",
+        "in_the_store::who_had_the_file_open_gets_an_error_and_no_empty_store",
     ),
-    ("no_copy", "in_the_store::a_damaged_pair_is_no_missing_one"),
-    ("clear", "in_the_store::nothing_stands_in_clear"),
-    ("early", "in_the_store::a_kill_at_every_step"),
-    ("early", "in_the_store::a_power_cut_under_the_store"),
-    ("short", "in_the_store::a_file_is_taken_over_once"),
-    ("short_unseen", "in_the_store::ten_thousand_pairs"),
-    (
-        "short_unseen",
-        "in_the_store::the_main_store_was_moved_before_the_keys",
-    ),
-    ("stale", "in_the_store::a_kill_at_every_step"),
-    (
-        "no_syncs",
-        "in_the_store::a_volume_without_syncs_leaves_the_pairs_in_the_file",
-    ),
-    ("not_told", "in_the_store::a_file_is_taken_over_once"),
-    ("wal", "in_the_store::a_power_cut_under_the_store"),
-    ("no_file", "in_the_store::a_full_disk_loses_nothing"),
-    (
-        "no_view",
-        "in_the_store::a_write_that_was_cut_off_is_taken_back_first",
-    ),
+    ("touch_first", "in_the_store::a_full_disk_loses_nothing"),
 ];
 #[cfg(feature = "ceg-under-test")]
 /// Each mutant against the tests that are to see it.

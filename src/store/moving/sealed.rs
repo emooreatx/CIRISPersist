@@ -196,7 +196,9 @@ impl KeyFile {
             if has_table {
                 tx.execute_batch(&format!("ALTER TABLE {BEFORE} RENAME TO {BEHIND}"))?;
             }
-            if !bad("no_view") { tx.execute_batch(&format!("CREATE VIEW {BEFORE} AS SELECT * FROM \"{SAYS}\""))?; }
+            if bad("empty_table") {
+                tx.execute_batch(&format!("CREATE TABLE {BEFORE} AS SELECT * FROM {BEHIND} WHERE 0"))?;
+            } else if !bad("no_view") { tx.execute_batch(&format!("CREATE VIEW {BEFORE} AS SELECT * FROM \"{SAYS}\""))?; }
             tx.execute_batch(&format!(
                 "CREATE TABLE {MARK} (only INTEGER PRIMARY KEY CHECK (only = 0), store BLOB NOT NULL, stage INTEGER NOT NULL)"
             ))?;
