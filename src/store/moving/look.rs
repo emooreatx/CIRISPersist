@@ -57,6 +57,13 @@ const NO_PLACE: [(&str, &str, &str); 5] = [
     ),
 ];
 
+/// Which nodes of the graph stay behind.
+#[cfg(all(feature = "cirisgraph", any(test, feature = "ceg-under-test")))]
+pub(super) fn nodes_left() -> &'static str {
+    let of = NO_PLACE.iter().find(|n| n.0 == "cirisgraph_nodes");
+    of.expect("the graph's nodes are in the list").1
+}
+
 /// Why nothing could be counted.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
