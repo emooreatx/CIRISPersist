@@ -1,0 +1,83 @@
+name: the Server's suite on this tree
+concurrency:
+  group: server-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_NET_RETRY: '10'
+  CARGO_HTTP_MULTIPLEXING: 'false'
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+on:
+  push:
+    branches:
+    - try/**
+defaults:
+  run:
+    shell: bash
+jobs:
+  server:
+    name: ${{ matrix.store }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [sqlite, ceg]
+    steps:
+    - uses: actions/checkout@v5
+    - name: room on the disk
+      run: |
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+        df -h / | tail -1
+    - name: what it builds with
+      run: |
+        sudo apt-get update -qq && sudo apt-get install -y -qq libtss2-dev libsqlite3-dev libudev-dev
+        rustup toolchain install 1.97.0 --profile minimal --component clippy --component rustfmt --no-self-update
+    - uses: actions/setup-python@v6
+      with:
+        python-version: '3.12'
+    - name: the Server and the Edge, changed for the trial
+      run: |
+        git clone -q --depth 1 --branch v47.11.1 https://github.com/CIRISAI/CIRISEdge "$RUNNER_TEMP/edge"
+        git clone -q --depth 1 --branch v0.7.13 https://github.com/CIRISAI/CIRISServer "$RUNNER_TEMP/server"
+        python3 .github/edge_on_store.py "$RUNNER_TEMP/edge" "$GITHUB_WORKSPACE" ${{ matrix.store }}
+        python3 .github/server_on_store.py "$RUNNER_TEMP/server" "$RUNNER_TEMP/edge" "$GITHUB_WORKSPACE" ${{ matrix.store }}
+        cd "$RUNNER_TEMP/server" && git diff | head -80
+        python3 tools/client_pin.py --install || echo "the client is not there: two suites will say so"
+    - name: build
+      run: |
+        cd "$RUNNER_TEMP/server"
+        ls rust-toolchain.toml && cat rust-toolchain.toml
+        cargo test --no-run --features test-anchor --lib 2>&1 | tail -40
+        df -h / | tail -1
+    - name: the library's tests and the named suites
+      env:
+        CIRIS_CEG_NOT_YET: ${{ runner.temp }}/not_yet.txt
+      run: |
+        cd "$RUNNER_TEMP/server"
+        # the list of its own CI
+        named=$(python3 - <<'PY'
+        import re
+        text = open(".github/workflows/ci.yml", encoding="utf-8").read()
+        block = text.split("cargo test --no-fail-fast --features test-anchor --lib", 1)[1].split("\n      #", 1)[0]
+        print(" ".join("--test " + n for n in re.findall(r"--test (\S+)", block)))
+        PY
+        )
+        echo "$named" | wc -w
+        cargo test --no-fail-fast --features test-anchor --lib $named
+    - name: what the new store answered "not yet" to
+      if: always()
+      run: |
+        f="$RUNNER_TEMP/not_yet.txt"; [ -f "$f" ] || { echo "nothing"; exit 0; }
+        head -3 "$f"; echo; cut -f1 "$f" | sort | uniq -c | sort -rn | head -80
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: not-yet-${{ matrix.store }}
+        path: ${{ runner.temp }}/not_yet.txt
+        if-no-files-found: ignore
