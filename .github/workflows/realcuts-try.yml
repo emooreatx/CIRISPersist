@@ -1,0 +1,26 @@
+name: power cuts under real file systems, a try
+permissions: {contents: read}
+concurrency: {group: 'rc-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  try:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - run: ./prepare.sh
+    - run: ./mended-f2fs.sh module/f2fs
+    - name: f2fs mended and not
+      run: |
+        set +e
+        r() { sudo ./real-cuts run "$@" 2>&1 | tail -26; }
+        echo "#### the machine's own"; r volume=f2fs seeds=1..13 cuts=400 minutes=6; r volume=f2fs work=files seeds=1..13 cuts=400 minutes=4; 
+        echo "#### its own, each sync twice"; r volume=f2fs mistake=twice seeds=1..13 cuts=400 minutes=6; r volume=f2fs mistake=twice work=files seeds=1..13 cuts=400 minutes=4
+        for m in plain mended; do
+          echo "#### $m"; sudo rmmod f2fs; sudo insmod module/f2fs/$m.ko; lsmod | grep f2fs
+          for v in f2fs f2fs-strict; do r volume=$v seeds=1..13 cuts=400 minutes=6; r volume=$v work=files seeds=1..13 cuts=400 minutes=4; done
+        done
+        sudo dmesg | tail -5
