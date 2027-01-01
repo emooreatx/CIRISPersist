@@ -1,0 +1,35 @@
+name: try
+on:
+  push:
+    branches: ['try/**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+jobs:
+  faults:
+    name: faults beside three threads, ${{ matrix.shift }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shift: [0, 1, 2, 3, 4, 5, 6, 7]
+    defaults:
+      run:
+        shell: bash
+        working-directory: ceg-store
+    env:
+      SHIFT: ${{ matrix.shift }}
+      FAULTS: "60"
+      CUTS: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - run: |
+          set -o pipefail
+          cargo test --release --features redb --test proof_beside a_fault_while -- --nocapture 2>&1 | grep -v "text in a file 0;" | cut -c1-900 || true
+          exit "${PIPESTATUS[0]}"
