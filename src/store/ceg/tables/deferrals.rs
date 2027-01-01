@@ -1,0 +1,293 @@
+//! Reports of deferrals ([`DeferralReportService`]).
+//!
+//! A report has the seven columns of `cirislens_deferral_reports`. It refers to a task and a thought, which have to be
+//! there when it is written, as SQLite's foreign keys have it. Lists:
+//! - the reports that are not resolved, by `created_at`, the newest first: all, by task, by thought;
+//! - every report by task, and by thought, whether resolved or not: what a task or a thought is still named by
+//!   ([`of_task`], [`of_thought`]).
+
+use chrono::{DateTime, Utc};
+
+use super::{named, time_text, Batch, KeyedBy, Row, Table, Unread};
+use crate::deferral_reports::types::{DeferralFilter, DeferralReport};
+use crate::deferral_reports::DeferralReportService;
+use crate::deferral_reports::Error;
+use crate::store::ceg::blobs::facts::is_there;
+use crate::store::ceg::{spaces, CegBackend, CegStore};
+use crate::ClaimResult;
+
+const OPEN: u8 = 1;
+const OPEN_OF_TASK: u8 = 2;
+const OPEN_OF_THOUGHT: u8 = 3;
+const OF_TASK: u8 = 4;
+const OF_THOUGHT: u8 = 5;
+
+pub(crate) const DEFERRALS: Table = Table {
+    name: "cirislens_deferral_reports",
+    rows: spaces::DEFERRALS,
+    lists: spaces::DEFERRALS_LISTED,
+    keyed_by: KeyedBy::Texts(&["message_id"]),
+    places,
+};
+
+/// A time in a place, so that the later one comes first. Every time has its place, also one before 1970.
+fn newest_first(at: i64) -> [u8; 8] {
+    (!((at as u64) ^ (1 << 63))).to_be_bytes()
+}
+
+fn list(tag: u8, id: &str) -> Vec<u8> {
+    let mut list = vec![tag];
+    list.extend(named(&[id.as_bytes()]));
+    list
+}
+
+/// A time as `parse_datetime` of SQLite's code reads it.
+fn parse_time(s: &str) -> Option<DateTime<Utc>> {
+    let normalized = if s.contains('T') {
+        s.to_owned()
+    } else {
+        format!("{}+00:00", s.replacen(' ', "T", 1))
+    };
+    DateTime::parse_from_rfc3339(&normalized)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+fn text_of<'a>(row: &'a Row, column: &str) -> &'a str {
+    row.text_opt(column).ok().flatten().unwrap_or("")
+}
+
+fn when(row: &Row) -> i64 {
+    let text = row.text_opt("created_at").ok().flatten();
+    text.and_then(parse_time)
+        .map_or(0, |t| t.timestamp_micros())
+}
+
+fn places(row: &Row) -> Vec<Vec<u8>> {
+    let (task, thought) = (text_of(row, "task_id"), text_of(row, "thought_id"));
+    let mut places = vec![list(OF_TASK, task), list(OF_THOUGHT, thought)];
+    if !matches!(row.text_opt("resolved_at"), Ok(Some(_))) {
+        let at = newest_first(when(row));
+        for mut open in [
+            vec![OPEN],
+            list(OPEN_OF_TASK, task),
+            list(OPEN_OF_THOUGHT, thought),
+        ] {
+            open.extend_from_slice(&at);
+            places.push(open);
+        }
+    }
+    places
+}
+
+/// Is a report written that names this task? A task that is named cannot be deleted, as with SQLite's foreign key.
+pub(crate) fn of_task(store: &CegStore, task_id: &str) -> Result<bool, ceg_store::Error> {
+    names(store, &list(OF_TASK, task_id))
+}
+
+/// The same for a thought.
+pub(crate) fn of_thought(store: &CegStore, thought_id: &str) -> Result<bool, ceg_store::Error> {
+    names(store, &list(OF_THOUGHT, thought_id))
+}
+
+fn names(store: &CegStore, list: &[u8]) -> Result<bool, ceg_store::Error> {
+    Ok(store
+        .facts(DEFERRALS.lists, list, 1)?
+        .first()
+        .is_some_and(|k| k.starts_with(list)))
+}
+
+fn json_text(value: Option<&serde_json::Value>) -> Option<String> {
+    value.map(|v| serde_json::to_string(v).unwrap_or_default())
+}
+
+fn row_of(r: &DeferralReport) -> Row {
+    let mut row = Row::default();
+    row.set("message_id", r.message_id.as_str())
+        .set("task_id", r.task_id.as_str())
+        .set("thought_id", r.thought_id.as_str())
+        .set("package", json_text(r.package.as_ref()))
+        .set("created_at", time_text(r.created_at))
+        .set("resolved_at", r.resolved_at.map(time_text))
+        .set("resolution_notes", r.resolution_notes.as_deref());
+    row
+}
+
+fn time_of(row: &Row, column: &str) -> Result<DateTime<Utc>, Unread> {
+    let text = row.text(column)?;
+    parse_time(text).ok_or_else(|| Unread(format!("the column {column} is no time")))
+}
+
+fn report_of(row: &Row) -> Result<DeferralReport, Unread> {
+    Ok(DeferralReport {
+        message_id: row.text("message_id")?.to_owned(),
+        task_id: row.text("task_id")?.to_owned(),
+        thought_id: row.text("thought_id")?.to_owned(),
+        package: row.json_opt("package")?,
+        created_at: time_of(row, "created_at")?,
+        resolved_at: match row.text_opt("resolved_at")? {
+            None => None,
+            Some(_) => Some(time_of(row, "resolved_at")?),
+        },
+        resolution_notes: row.text_opt("resolution_notes")?.map(str::to_owned),
+    })
+}
+
+fn validate(r: &DeferralReport) -> Result<(), Error> {
+    for (name, value) in [
+        ("message_id", &r.message_id),
+        ("task_id", &r.task_id),
+        ("thought_id", &r.thought_id),
+    ] {
+        if value.is_empty() {
+            return Err(Error::InvalidArgument(format!("{name} required")));
+        }
+    }
+    Ok(())
+}
+
+impl DeferralReportService for CegBackend {
+    async fn record_deferral(
+        &self,
+        report: DeferralReport,
+    ) -> Result<ClaimResult<DeferralReport>, Error> {
+        validate(&report)?;
+        let row = row_of(&report);
+        self.statements("record_deferral", move |s| {
+            let (store, _alone) = (s.store, s.lock());
+            let key = DEFERRALS.key_of(&row)?;
+            // one that is there is given back, and its task and thought are not looked at
+            if let Some(held) = DEFERRALS.get(store, &key)? {
+                return Ok(ClaimResult::AlreadyClaimed(report_of(&held)?));
+            }
+            let parent = |space, id: &str| is_there(store, space, &named(&[id.as_bytes()]));
+            if !parent(spaces::TASKS, &report.task_id)?
+                || !parent(spaces::THOUGHTS, &report.thought_id)?
+            {
+                return Err(Error::Conflict(
+                    "record_deferral insert: FOREIGN KEY constraint failed".into(),
+                )
+                .into());
+            }
+            let mut batch = Batch::default();
+            DEFERRALS.put(store, &mut batch, &row)?;
+            batch.write(store)?;
+            Ok(ClaimResult::Stored(report_of(&row)?))
+        })
+        .await
+    }
+
+    async fn get_deferral(&self, message_id: &str) -> Result<Option<DeferralReport>, Error> {
+        if message_id.is_empty() {
+            return Err(Error::InvalidArgument("message_id required".into()));
+        }
+        let id = message_id.to_owned();
+        self.store("get_deferral", move |store| {
+            let row = DEFERRALS.get(store, &DEFERRALS.at(&[&id]))?;
+            Ok(row.map(|r| report_of(&r)).transpose()?)
+        })
+        .await
+    }
+
+    async fn list_active_deferrals(
+        &self,
+        filter: DeferralFilter,
+        limit: i64,
+    ) -> Result<Vec<DeferralReport>, Error> {
+        if !(1..=10_000).contains(&limit) {
+            return Err(Error::InvalidArgument(format!(
+                "limit must be in [1, 10000], got {limit}"
+            )));
+        }
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let list = match (&filter.task_id, &filter.thought_id) {
+            (Some(task), _) => list(OPEN_OF_TASK, task),
+            (None, Some(thought)) => list(OPEN_OF_THOUGHT, thought),
+            (None, None) => vec![OPEN],
+        };
+        let after = filter.created_after.map(time_text);
+        let before = filter.created_before.map(time_text);
+        // the newest that can be in the result
+        let mut from = list.clone();
+        if let Some(t) = filter.created_before {
+            from.extend_from_slice(&newest_first(t.timestamp_micros()));
+        }
+        let oldest = filter.created_after.map(|t| t.timestamp_micros());
+        self.store("list_active_deferrals", move |store| {
+            let mut items: Vec<DeferralReport> = vec![];
+            let mut failure: Option<Unread> = None;
+            DEFERRALS.each_group_in(store, &list, &from, &mut |mut group| {
+                group.sort_by(|a, b| order_key(b).cmp(&order_key(a)));
+                if let (Some(oldest), Some(first)) = (oldest, group.first()) {
+                    if when(first) < oldest {
+                        return Ok(false);
+                    }
+                }
+                for row in group {
+                    let created = text_of(&row, "created_at");
+                    let fits = !matches!(row.text_opt("resolved_at"), Ok(Some(_)))
+                        && filter
+                            .task_id
+                            .as_deref()
+                            .is_none_or(|t| text_of(&row, "task_id") == t)
+                        && filter
+                            .thought_id
+                            .as_deref()
+                            .is_none_or(|t| text_of(&row, "thought_id") == t)
+                        && after.as_deref().is_none_or(|a| created >= a)
+                        && before.as_deref().is_none_or(|b| created <= b);
+                    if !fits {
+                        continue;
+                    }
+                    match report_of(&row) {
+                        Ok(r) => items.push(r),
+                        Err(e) => {
+                            failure = Some(e);
+                            return Ok(false);
+                        }
+                    }
+                    if items.len() == limit {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            })?;
+            match failure {
+                Some(e) => Err(e.into()),
+                None => Ok(items),
+            }
+        })
+        .await
+    }
+
+    async fn resolve_deferral(
+        &self,
+        message_id: &str,
+        resolved_at: DateTime<Utc>,
+        resolution_notes: Option<String>,
+    ) -> Result<bool, Error> {
+        if message_id.is_empty() {
+            return Err(Error::InvalidArgument("message_id required".into()));
+        }
+        let id = message_id.to_owned();
+        let resolved = time_text(resolved_at);
+        self.statements("resolve_deferral", move |s| {
+            let (store, _alone) = (s.store, s.lock());
+            let Some(mut row) = DEFERRALS.get(store, &DEFERRALS.at(&[&id]))? else {
+                return Ok(false);
+            };
+            row.set("resolved_at", resolved);
+            row.set("resolution_notes", resolution_notes);
+            let mut batch = Batch::default();
+            DEFERRALS.put(store, &mut batch, &row)?;
+            batch.write(store)?;
+            Ok(true)
+        })
+        .await
+    }
+}
+
+/// What SQL orders by: the creation time as text, then the id.
+fn order_key(row: &Row) -> (&str, &str) {
+    (text_of(row, "created_at"), text_of(row, "message_id"))
+}
