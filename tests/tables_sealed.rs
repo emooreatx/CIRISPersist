@@ -1131,7 +1131,13 @@ mod in_the_store {
     /// Where nobody can tell whether a path had a store, the open says so, it is counted, and the host's word ends it. What is there of others stays.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_path_that_may_have_had_a_store_does_not_begin_empty() {
-        for how in ["damaged", "both moved", "facts were lost", "one damaged"] {
+        for how in [
+            "damaged",
+            "no record",
+            "both moved",
+            "facts were lost",
+            "one damaged",
+        ] {
             let home = tempfile::tempdir().unwrap();
             let (mut store, mut path) = (home.path().join("store"), home.path().join("rooms.db"));
             let engine = on_ceg(&store).await;
@@ -1140,11 +1146,15 @@ mod in_the_store {
             let t = ceg(&engine).for_tests();
             let records = t.fact_keys("SEALED_PAIRS_LISTED").await.unwrap();
             for at in &records[..match how {
-                "damaged" => 2,
+                "damaged" | "no record" => 2,
                 "one damaged" => 1,
                 _ => 0,
             }] {
-                t.put_fact("SEALED_PAIRS_LISTED", at, b"{").await.unwrap();
+                if how == "no record" {
+                    t.delete_fact("SEALED_PAIRS_LISTED", at).await.unwrap();
+                } else {
+                    t.put_fact("SEALED_PAIRS_LISTED", at, b"{").await.unwrap();
+                }
             }
             drop((kv, engine));
             if how == "facts were lost" {
@@ -1443,6 +1453,57 @@ mod in_the_store {
         assert!(all(&open(&engine, &path).await).await == pairs);
         assert!(engine.delete_mls_state(&path).await.unwrap());
         assert!(all(&open(&engine, &path).await).await.is_empty());
+    }
+
+    /// A put at the time of a deletion is there before it and goes, or comes behind it and is an error. No pair is left without a store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_beside_a_deletion_leaves_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("rooms.db");
+        let engine = on_ceg(home.path().join("store")).await;
+        for round in 0..25 {
+            let kv = Arc::new(open(&engine, &path).await);
+            let puts: Vec<_> = (0..6_u8)
+                .map(|who| {
+                    let kv = kv.clone();
+                    tokio::spawn(async move {
+                        for n in 0..=255 {
+                            if let Err(e) = kv.put("one", &[who, n], b"1").await {
+                                assert!(e.to_string().contains("sealed_store_deleted"), "{e}");
+                                return true;
+                            }
+                        }
+                        false
+                    })
+                })
+                .collect();
+            tokio::time::sleep(std::time::Duration::from_millis(round)).await;
+            assert!(engine.delete_mls_state(&path).await.unwrap());
+            for put in puts {
+                assert!(put.await.unwrap(), "all were put before the deletion");
+            }
+            let t = ceg(&engine).for_tests();
+            assert!(t.fact_keys("SEALED_PAIRS").await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_open_and_a_deletion_wait_for_each_other() {
+        for round in 0..12 {
+            let home = tempfile::tempdir().unwrap();
+            let (_, pairs) = with_a_file(home.path(), 200).await;
+            let path = home.path().join("rooms.db");
+            let engine = Arc::new(on_ceg(home.path().join("store")).await);
+            let opens = {
+                let (engine, path) = (engine.clone(), path.clone());
+                tokio::spawn(async move { engine.open_mls_state(&path).await.map(drop) })
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(round)).await;
+            assert!(engine.delete_mls_state(&path).await.unwrap());
+            opens.await.unwrap().unwrap();
+            let left = all(&open(&engine, &path).await).await;
+            assert!(left.is_empty(), "{} of {}", left.len(), pairs.len());
+        }
     }
 
     /// What is refused is whole behind it: the file and the pairs.
