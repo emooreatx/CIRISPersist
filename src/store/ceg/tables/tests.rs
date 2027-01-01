@@ -371,7 +371,7 @@ async fn a_list_passes_over_nothing_unless_it_says_so() {
         let (mut one, mut groups) = (vec![], vec![]);
         let serving = NOTES.serving("list_by_role");
         let each = serving.each_in(store, &list, &list, &mut |row| {
-            one.push(row.text("id")?.to_owned());
+            one.push(row.text("id").unwrap().to_owned());
             Ok(true)
         });
         each.unwrap();
