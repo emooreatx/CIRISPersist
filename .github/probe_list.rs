@@ -78,7 +78,7 @@ async fn zz_probe_withdrawals() {
     show(&w, "proposer, open, assent naming it").await;
     // 5. as 4, by a proposer that the list has removed since. A, B and D2 are on the list; B asks
     // for D3 and takes it back; A and D2 remove B; then A and D2 assent to D3.
-    for names_it in [false, true] {
+    for (names_it, known) in [(true, false), (true, true), (false, true)] {
         let w = roster_world(dsn).await;
         let yes = w.vote(&w.b, VoteState::Assent, &w.prop).await;
         let yes_id = put(&w.a.engine, &yes).await;
@@ -100,7 +100,10 @@ async fn zz_probe_withdrawals() {
         let wd = withdraw(&w, &w.b, &st).await;
         show(&w, "5: taken back").await;
         let at = u64::try_from(now_ms()).unwrap() + 3_000;
-        let cites = [RowId::of_statement(&w.a.record).unwrap().0, yes_id.0];
+        let mut cites = vec![RowId::of_statement(&w.a.record).unwrap().0, yes_id.0];
+        if known {
+            cites.push(wd.0);
+        }
         let d = evict_device(&w.a.pen, &Eviction {
             placement: GrantPlacement::SelfScope,
             identity_key_id: &p,
@@ -127,6 +130,6 @@ async fn zz_probe_withdrawals() {
             };
             put(&w.a.engine, &yes).await;
         }
-        show(&w, &format!("5: assents, naming the withdrawal {names_it}")).await;
+        show(&w, &format!("5: assents, naming the withdrawal {names_it}, the removal names it {known}")).await;
     }
 }
