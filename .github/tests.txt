@@ -1,0 +1,2 @@
+--release --test tables_correlations --test tables_graph --run-ignored only --no-capture
+test(times)
