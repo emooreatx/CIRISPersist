@@ -1,0 +1,151 @@
+//! v46.3.0 (CIRISPersist#884, `FSD/SELF_COLLECTIVE_TRANSFER.md` §4) — **the
+//! send set of a `SelfOwn`-projected record.**
+//!
+//! CC 5.2: self/family bytes are *delivered to admitted members of the
+//! relevant self-collective … via the at-rest encryption flow, NOT via the
+//! public holder-discovery directory*. Persist classified that plane
+//! (`Projection::SelfOwn → RecipientBasis::OwnRoster`) and never resolved it;
+//! the resolver a consumer had was [`consent_peers_by_principals`] — explicit
+//! grants only — and CC 3.2 makes a person's consent to their own node a
+//! category error, so no grant ever names an owner's second device. A `self`
+//! row, and the `key_grant` set the retroactive re-key emits for it, reached
+//! no second device at all (#884, edge `FSD/CONTENT_TRANSFER.md` §5.3 R2).
+//!
+//! This module is the resolver. It is a SIBLING of the consent read, not a
+//! widening of it: the consent set stays a consent fact; the self-collective
+//! is a cryptographic fact (CC 3.3.6) read from the occurrence plane.
+//!
+//! [`consent_peers_by_principals`]: crate::ask::claims::consent_peers_by_principals
+
+use super::{Error, FederationDirectory};
+
+/// **The principals of `k`** — the humans `k` speaks for, on the
+/// self-collective plane: the identities `k` is an ACTIVE occurrence of
+/// (#873's `active_identities_for_occurrence`), the node's OWNER
+/// ([`owner_of`](super::admission::owner_of) — operator ruling, #884: a node
+/// always has exactly one human owner, and what a node seals is the
+/// human's), and `k` itself when it is a user-role key. Sorted, deduped.
+/// An ambiguous owner (pre-#23 history) contributes no principal — fail
+/// closed, as [`nodes_owned_by`](super::admission::nodes_owned_by) skips it.
+///
+/// Generic over an unsized directory so the hold path
+/// ([`is_audience`](super::replication::hold::is_audience)) and the send set
+/// read the SAME fold; the consent half of the send set keeps its own
+/// (`steward_bindings_of`, the humans-consent spelling).
+pub async fn principals_of<D>(dir: &D, k: &str) -> Result<Vec<String>, Error>
+where
+    D: FederationDirectory + ?Sized,
+{
+    let mut out = dir.active_identities_for_occurrence(k).await?;
+    if let Some(rec) = dir.lookup_public_key(k).await? {
+        if super::types::identity_type::set_contains(
+            &rec.identity_type,
+            super::types::identity_type::USER,
+        ) {
+            out.push(k.to_owned());
+        }
+    }
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// **The nodes of a human** — [`nodes_owned_by`](super::admission::nodes_owned_by):
+/// every node whose live owner binding names `p`. NODES, not occurrences
+/// (edge `FSD/CONTENT_TRANSFER.md` §6.1, CC 4.4.3.2.4.1(b)): an occurrence is
+/// a content-KEM target (CC 3.3.6.1), not a replication endpoint — a
+/// device-class occurrence has no destination, and under
+/// `use_node_identity` (CIRISEdge#541) an actor occurrence's key is not the
+/// key peers see. The send set is homogeneous in node key ids, as the consent
+/// half already is.
+pub(crate) async fn nodes_of<D>(dir: &D, p: &str) -> Result<Vec<String>, Error>
+where
+    D: FederationDirectory + ?Sized,
+{
+    super::admission::nodes_owned_by(dir, p).await
+}
+
+/// v62.0.0 (v62 P5c; CC rc21 3.3.6) — **the human `k` acts for**: the first
+/// identity `k` is an ACTIVE occurrence of
+/// ([`active_identity_for_occurrence`](super::FederationDirectory::active_identity_for_occurrence),
+/// which once the earlier form is shut counts no machine key under a person),
+/// else `k`'s OWNER ([`owner_of`](super::admission::owner_of)): a node or an
+/// agent is never an occurrence of a person, and its human is known only
+/// through its owner binding. `None` when neither (the singleton: `k` is its
+/// own identity). An ambiguous owner is no owner (fail closed).
+///
+/// # Errors
+///
+/// Directory read failures.
+pub async fn human_of<D>(dir: &D, k: &str) -> Result<Option<String>, Error>
+where
+    D: FederationDirectory + ?Sized,
+{
+    let identity = dir.active_identity_for_occurrence(k).await?;
+    if identity != k {
+        return Ok(Some(identity));
+    }
+    match super::admission::owner_of(dir, k).await {
+        Ok(owner) => Ok(owner),
+        Err(Error::AmbiguousNodeOwner { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod principal_witnesses {
+    use super::principals_of;
+    use crate::store::sqlite::SqliteBackend;
+    use crate::store::test_backend::test_backend;
+
+    /// Register `key_id` with the given identity type, below the doors.
+    fn register(b: &SqliteBackend, key_id: &str, identity_type: &str) {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]).verifying_key();
+        b.add_public_key(key_id, key);
+        b.conn_handle()
+            .lock()
+            .execute(
+                "UPDATE federation_keys SET identity_type = ?2 WHERE key_id = ?1",
+                rusqlite::params![key_id, identity_type],
+            )
+            .expect("set the identity type");
+    }
+
+    /// A user-role key speaks for itself, and only itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_user_key_is_its_own_principal() {
+        let b = test_backend();
+        register(&b, "sc-user", "user");
+        assert_eq!(
+            principals_of(&b, "sc-user").await.unwrap(),
+            vec!["sc-user".to_owned()]
+        );
+    }
+
+    /// A machine key with no occurrence binding speaks for no person, and a
+    /// key nobody holds speaks for nobody.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_machine_key_and_an_unknown_key_have_no_principal() {
+        let b = test_backend();
+        register(&b, "sc-node", "node");
+        register(&b, "sc-agent", "agent");
+        for k in ["sc-node", "sc-agent", "sc-nobody"] {
+            assert!(
+                principals_of(&b, k).await.unwrap().is_empty(),
+                "{k} names no principal"
+            );
+        }
+    }
+
+    /// The user role is read from a comma-joined set, and the answer is
+    /// sorted and deduplicated (one entry, not one per set member).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_user_role_in_a_set_counts_once() {
+        let b = test_backend();
+        register(&b, "sc-set", "agent,user");
+        assert_eq!(
+            principals_of(&b, "sc-set").await.unwrap(),
+            vec!["sc-set".to_owned()]
+        );
+    }
+}
