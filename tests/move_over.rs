@@ -1073,6 +1073,18 @@ async fn a_text_that_is_none_is_damage_that_can_be_named() {
     assert_eq!(new.news().left_at_move.len(), 6);
 }
 
+/// Nodes of an agent's graph, and whether each is carried over: its measurements, their sums and the second copy of its audit are not.
+#[cfg(feature = "cirisgraph")]
+const NODES: [(&str, &str, &str, bool); 7] = [
+    ("metric_1", "LOCAL", "tsdb_data", false),
+    ("another_1", "LOCAL", "tsdb_data", true),
+    ("day_1", "ENVIRONMENT", "task_summary", false),
+    ("audit_1", "LOCAL", "audit_entry", false),
+    ("incident_1", "LOCAL", "audit_entry", false),
+    ("consent_audit/1", "IDENTITY", "audit_entry", true),
+    ("audit_2", "LOCAL", "concept", true),
+];
+
 /// Rows that are not carried over stop nothing and go with the content of the old file: of a table of an earlier form, of one that holds what is made again, and rows of a moved
 /// table that the new store has no place for. A table that somebody else made stays there, and nothing touches it.
 #[tokio::test(flavor = "multi_thread")]
@@ -1082,6 +1094,13 @@ async fn what_is_not_carried_over_goes_with_the_old_content() {
     let path = old_store_of(home.path(), 12).await;
     old_free_pages(&path);
     let c = Connection::open(&path).expect("open");
+    #[cfg(feature = "cirisgraph")]
+    for (id, scope, kind, _) in NODES {
+        let node = "INSERT INTO cirisgraph_nodes (node_id, scope, node_type, attributes, updated_by) VALUES (?1, ?2, ?3, '{\"w\":\"LEFT-WORDS\"}', 'me')";
+        c.execute(node, [id, scope, kind]).expect("a node");
+        let edge = "INSERT INTO cirisgraph_edges (edge_id, source_node_id, target_node_id, scope, relationship) VALUES ('of ' || ?1, ?1, ?1, ?2, 'r')";
+        c.execute(edge, [id, scope]).expect("an edge");
+    }
     c.execute_batch(
         "PRAGMA foreign_keys = OFF; \
          INSERT INTO canonical_role_withdrawal VALUES ('key-a', '2026-12-01T00:00:00Z', 'd', NULL, 'h'); \
@@ -1093,15 +1112,37 @@ async fn what_is_not_carried_over_goes_with_the_old_content() {
     .expect("rows");
     drop(c);
     let l = look(&path).expect("look");
+    #[cfg(feature = "cirisgraph")]
+    assert!(
+        matches!(l.no_place[..], [("cirisgraph_nodes", _, 4)]),
+        "{:?}",
+        l.no_place
+    );
     assert_eq!(
         (l.stops, l.others),
         (vec![], vec![("the_hosts_own".into(), 1)])
     );
     assert_eq!(moves(&path).expect("moved"), moved(&path));
     assert!(is_in(home.path(), b"LEFT-WORDS"));
-    assert!(!is_in(&folder_of(&path), b"LEFT-WORDS"));
     starts_again(&path);
-    assert!(!is_in(home.path(), b"LEFT-WORDS"));
+    #[cfg(feature = "cirisgraph")]
+    {
+        use ciris_persist::graph::{types::GraphScope, GraphService as _};
+        let new = CegBackend::open(folder_of(&path)).await.expect("open");
+        for (id, scope, _, is_there) in NODES {
+            let scope = match scope {
+                "LOCAL" => GraphScope::Local,
+                "IDENTITY" => GraphScope::Identity,
+                _ => GraphScope::Environment,
+            };
+            let node = new.get_node(id, scope).await.expect("read");
+            assert_eq!(node.is_some(), is_there, "{id}");
+            let edges = new.get_edges_for_node(id, scope).await.expect("read");
+            assert_eq!(edges.len(), usize::from(is_there), "{id}");
+        }
+    }
+    let old = std::fs::read(&path).expect("read");
+    assert!(!old.windows(10).any(|w| w == b"LEFT-WORDS"));
     let c = Connection::open(&path).expect("open");
     let words: String = c
         .query_row("SELECT words FROM the_hosts_own", [], |r| r.get(0))

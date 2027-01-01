@@ -26,7 +26,7 @@ const BESIDE: u64 = 64_000_000;
 
 /// The rows that the new store has no place for, though their table is moved or made again: the table, the condition, and what they are. Nothing comes of them, and
 /// they go with the content of the old file.
-const NO_PLACE: [(&str, &str, &str); 4] = [
+const NO_PLACE: [(&str, &str, &str); 5] = [
     (
         "federation_keys",
         "edition <> 2",
@@ -46,6 +46,14 @@ const NO_PLACE: [(&str, &str, &str); 4] = [
         "hard_case_events",
         "NOT EXISTS (SELECT 1 FROM federation_attestations a WHERE a.attestation_id = hard_case_events.attestation_id)",
         "an event without the row that it is made from",
+    ),
+    // as the agent said on 1 January 2027: it makes the first two anew, and the audit's own chain has the third
+    (
+        "cirisgraph_nodes",
+        "node_type = 'tsdb_data' AND node_id GLOB 'metric_*' \
+         OR node_type IN ('tsdb_summary', 'task_summary', 'conversation_summary', 'trace_summary', 'audit_summary') \
+         OR node_type = 'audit_entry' AND scope = 'LOCAL' AND (node_id GLOB 'audit_*' OR node_id GLOB 'incident_*')",
+        "a measurement, a summary of some, or a second copy of the audit's entries",
     ),
 ];
 
@@ -280,8 +288,15 @@ pub(super) fn is_finished(path: &Path, version: &Result<i32, Error>) -> Result<b
     match version {
         Ok(MARK..) => Ok(true),
         Ok(FROM) => {
-            let left: bool = open(path, false)?.query_row(&not_finished(), [], |r| r.get(0))?;
-            Ok(!left)
+            use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+            let left = open(path, false)?.query_row(&not_finished(), [], |r| r.get::<_, bool>(0));
+            match left {
+                // somebody holds it
+                Err(e) if matches!(e.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked)) => {
+                    Ok(true)
+                }
+                left => Ok(!left?),
+            }
         }
         Ok(_) | Err(Error::NotPersists) => Ok(false),
         Err(_) => Ok(true),
