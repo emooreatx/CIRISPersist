@@ -1,0 +1,2 @@
+--lib --test tables_secrets
+test(tables::secrets) | test(restart_tests::ceg) | binary(tables_secrets)
