@@ -20,10 +20,9 @@ if store == "ceg":
     dev, n = re.subn(r'(ciris-persist = \{[^}]*features = \[[^\]]*)\]', r'\1, "ceg", "ceg-under-test"]', dev, count=1)
     assert n == 1
 toml = head + "[dev-dependencies]" + dev
-toml += f'''
-[patch."https://github.com/CIRISAI/CIRISPersist"]
-ciris-persist = {{ path = "{persist}" }}
-'''
+# not by [patch]: Cargo.lock holds the released version, and a patch of another one is then passed over with a warning
+toml, n = re.subn(r'git = "https://github.com/CIRISAI/CIRISPersist", tag = "[^"]*"', f'path = "{persist}"', toml)
+assert n == 2, n
 if store == "ceg":
     toml += '''
 [profile.dev.package.ceg-store]
