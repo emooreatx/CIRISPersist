@@ -1,0 +1,50 @@
+name: the doors of a host
+on:
+  push:
+    branches: ['try/doors**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  named:
+    name: ${{ matrix.on }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: "SQLite and Postgres", features: "postgres sqlite host host-abi test-anchor classify scrub secrets encrypted-kv cirisgraph cirisaudit telemetry cirisincident cirislens_wa_cert cirislens_service_token_revocation" }
+          - { on: "the new store", features: "ceg ceg-under-test sqlite host host-abi test-anchor classify scrub secrets encrypted-kv cirisgraph cirisaudit telemetry cirisincident cirislens_wa_cert cirislens_service_token_revocation" }
+    services:
+      postgres:
+        image: ghcr.io/cirisai/postgres:16
+        env:
+          POSTGRES_USER: ciris
+          POSTGRES_PASSWORD: ciris
+          POSTGRES_DB: ciris_persist_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U ciris" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: the named tests
+        run: |
+          [ "${{ matrix.on }}" = "the new store" ] || export CIRIS_PERSIST_TEST_PG_URL=postgres://ciris:ciris@localhost:5432/ciris_persist_test
+          cargo nextest run --no-fail-fast --features "${{ matrix.features }}" $(sed -n 1p .github/doors_tests.txt) -E "$(sed -n 2p .github/doors_tests.txt)"
+      - name: Clippy
+        if: always()
+        run: cargo clippy --all-targets --features "${{ matrix.features }}" -- -D warnings
