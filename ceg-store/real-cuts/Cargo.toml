@@ -1,0 +1,23 @@
+# Power cuts under real file systems (CIRISPersist#1389). A crate of its own that tests and ships nothing: README.md.
+[workspace]
+
+[package]
+name = "real-cuts"
+version = "0.0.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+ceg-store = { path = "..", features = ["check"] }
+libc = "0.2"
+# the one that Persist has, for the comparison
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true
+
+# with them redb reads its whole file at each open and panics where a release says "corrupted"
+[profile.release.package.redb]
+debug-assertions = false
