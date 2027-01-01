@@ -1,0 +1,27 @@
+name: power cuts under real file systems, a try
+permissions: {contents: read}
+concurrency: {group: 'rc-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  try:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - run: ./prepare.sh
+    - run: ./mended-f2fs.sh module/f2fs
+    - name: f2fs mended and not
+      run: |
+        set +e
+        r() { sudo ./real-cuts run "$@" 2>&1 | tail -26; }
+        sudo rmmod f2fs; sudo insmod module/f2fs/mended.ko
+        sudo ./real-cuts run volume=f2fs work=files seeds=1..5 cuts=400 second=1 explain=1 workers=1 minutes=5 > out.txt 2>&1
+        echo "second cuts that were wrong: $(grep -c 'the first write is' out.txt)"
+        grep 'the first write is' out.txt | head -40
+        sudo ./real-cuts run volume=f2fs work=files seeds=1..40 cuts=600 second=0 explain=1 workers=1 minutes=5 > out2.txt 2>&1
+        grep -E '^==|WRONG' out2.txt; grep -A45 '^  seed' out2.txt | cut -c1-260 | head -130
+        sudo rmmod f2fs; sudo insmod module/f2fs/strict.ko
+        r volume=f2fs-strict seeds=1..25 cuts=600 second=0 minutes=6; r volume=f2fs-strict work=files seeds=1..40 cuts=600 second=0 minutes=6
