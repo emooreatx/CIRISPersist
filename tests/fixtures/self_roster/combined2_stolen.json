@@ -1,0 +1,89 @@
+{
+ "config": "combined2_stolen",
+ "kind": "bound",
+ "checked": "Prop_LostRecoverable",
+ "tlc": "Temporal properties were violated",
+ "reading": "a stated bound: no policy on the wire resolves this behaviour",
+ "lasso_back_to_state": "stutter",
+ "states": [
+  {
+   "n": 1,
+   "tlc_action": "Initial predicate",
+   "member": [
+    "d1",
+    "d2"
+   ],
+   "gone": [],
+   "stolen": 0,
+   "holder": {
+    "d1": "owner",
+    "d2": "owner",
+    "d3": "owner"
+   },
+   "wrong": false,
+   "lostN": 0,
+   "props": [],
+   "started": false,
+   "step": "init"
+  },
+  {
+   "n": 2,
+   "tlc_action": "Steal",
+   "member": [
+    "d1",
+    "d2"
+   ],
+   "gone": [],
+   "stolen": 1,
+   "holder": {
+    "d1": "thief",
+    "d2": "owner",
+    "d3": "owner"
+   },
+   "wrong": false,
+   "lostN": 0,
+   "props": [],
+   "started": false,
+   "step": "Steal(d1)"
+  },
+  {
+   "n": 3,
+   "tlc_action": "Honest",
+   "member": [
+    "d1",
+    "d2"
+   ],
+   "gone": [],
+   "stolen": 1,
+   "holder": {
+    "d1": "thief",
+    "d2": "owner",
+    "d3": "owner"
+   },
+   "wrong": false,
+   "lostN": 0,
+   "props": [
+    {
+     "base": [
+      "d1",
+      "d2"
+     ],
+     "by": "d1",
+     "ans": {
+      "d2": "none"
+     },
+     "held": "none",
+     "heldLate": false,
+     "land": "none",
+     "landLate": false,
+     "kind": "add",
+     "spoke": "no",
+     "wd": false,
+     "target": "d3"
+    }
+   ],
+   "started": true,
+   "step": "Propose(add, by=d1, target=d3)"
+  }
+ ]
+}
