@@ -1,2 +1,2 @@
---test store_copy --test ceg_shell --lib
-test(ceg) or binary(store_copy) or binary(ceg_shell)
+--test store_copy --test ceg_shell --test store_space --test ceg_lost_start --test ceg_lost_key --test piece_doors --lib
+test(ceg) or test(ffi) or test(backup) or kind(test)
