@@ -1,0 +1,2 @@
+--test shared_traces --run-ignored only --no-capture
+test(timing_with_ten_thousand_held_rows)
