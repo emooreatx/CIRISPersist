@@ -1,0 +1,76 @@
+name: the release, its suite
+on:
+  push:
+    branches: ['try/rel**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+  CIRIS_PERSIST_TEST_PG_URL: postgres://ciris:ciris@localhost:5432/ciris_persist_test
+jobs:
+  suite:
+    name: ${{ matrix.leg }} ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { leg: rest, part: "1/2" }
+          - { leg: rest, part: "2/2" }
+          - { leg: core, part: "1/2" }
+          - { leg: core, part: "2/2" }
+          - { leg: secrets, part: "1/1" }
+          - { leg: cirisaudit, part: "1/1" }
+          - { leg: cirisgraph, part: "1/1" }
+          - { leg: telemetry, part: "1/1" }
+          - { leg: test-anchor, part: "1/1" }
+    services:
+      postgres:
+        image: ghcr.io/cirisai/postgres:16
+        env:
+          POSTGRES_USER: ciris
+          POSTGRES_PASSWORD: ciris
+          POSTGRES_DB: ciris_persist_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U ciris" --health-interval 5s --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - name: the tests
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set '${{ matrix.leg }}')"; echo "$F"
+          cargo nextest run --all-targets --no-fail-fast --features "$F" --partition count:${{ matrix.part }} -E 'not kind(bench)'
+      - name: the anchor's files on Postgres
+        if: matrix.leg == 'test-anchor'
+        run: |
+          cargo nextest run --no-fail-fast --features "$(python3 scripts/ci_feature_matrix.py set test-anchor-pg)" $(python3 scripts/ci_feature_matrix.py anchor-tests)
+  mac:
+    name: the Mac row
+    runs-on: macos-15
+    timeout-minutes: 200
+    env:
+      CIRIS_PERSIST_TEST_PG_URL: ""
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - name: cargo test (no postgres feature)
+        env:
+          RUST_MIN_STACK: "67108864"
+        run: unset CIRIS_PERSIST_TEST_PG_URL; cargo test --features sqlite --no-fail-fast
+      - name: release reads on a small stack
+        run: |
+          unset CIRIS_PERSIST_TEST_PG_URL
+          cargo test --release --features sqlite --test small_stack_read
+          cargo test --release --features sqlite --test owner_two_first_records _fit_a_512_kib_stack

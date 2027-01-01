@@ -267,6 +267,17 @@ impl Engine {
                         else {
                             continue;
                         };
+                        // A withdrawal after which a holder drops nothing asks
+                        // nobody whether to keep a copy: a moderator who lays the
+                        // duty down withdraws the room's own record.
+                        let drops = crate::ask::disclosures::descent_of(b, &n.row)
+                            .await
+                            .map_err(|e| Error::Backend(format!("own_copy_scan: {e}")))?;
+                        if drops
+                            == crate::federation::namespace::family_table::WithdrawalDescent::Nothing
+                        {
+                            continue;
+                        }
                         // A withdrawal that does not count asks nobody
                         // anything; one not told yet is the sweep's wait.
                         let read = Box::pin(crate::ask::withdrawals::read_over(
@@ -461,7 +472,7 @@ where
         Some(f) => Some(match (&f.bytes, &f.address) {
             (Some(_), _) => true,
             (None, crate::ask::blobs::FileAddress::Digest(sha)) => {
-                dir.has_blob(sha).await.unwrap_or(false)
+                dir.holds_blob(sha).await.unwrap_or(false)
             }
             _ => false,
         }),
