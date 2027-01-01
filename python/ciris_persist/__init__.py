@@ -51,6 +51,7 @@ from .ciris_persist import (
     engine_teardowns_in_flight,
     jcs_canonicalize,
     key_grant_refusal_is_retryable,
+    move_under_way,
     namespace_manifest_version,
     reset_engine,
     set_caller_scope,
@@ -89,6 +90,8 @@ __all__ = [
     # path becomes a de-facto contract.
     "engine_teardown_wait",
     "engine_teardowns_in_flight",
+    # CIRISPersist#1389 — how far the move of an old store is, from another thread.
+    "move_under_way",
     # CIRISPersist#595 — the rest of what the `#[pymodule]` actually
     # registers. `ScoringFactorStream` is
     # `m.add_class`ed and the three cross-harness functions are
