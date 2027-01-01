@@ -72,7 +72,7 @@ impl Drop for Loop {
 
 /// A `dm-log-writes` device over a device, which writes down in another what is done to it.
 pub struct Logged {
-    name: String,
+    pub name: String,
     pub device: PathBuf,
 }
 
@@ -81,20 +81,14 @@ impl Logged {
         let sectors = run("blockdev", &["--getsz", on.to_str().unwrap()]);
         let table = format!("0 {sectors} log-writes {} {}", on.display(), log.display());
         run("dmsetup", &["create", name, "--noudevrules", "--noudevsync", "--table", &table]);
-        let device = PathBuf::from("/dev/mapper").join(name);
-        // without it a file system's flushes do not come down to the log, and nothing here means anything
-        let number = fs::canonicalize(&device).unwrap();
-        let number = match number.file_name().unwrap().to_str().unwrap() {
-            n if n.starts_with("dm-") => n.to_owned(),
-            _ => {
-                use std::os::unix::fs::MetadataExt;
-                format!("dm-{}", libc::minor(fs::metadata(&device).unwrap().rdev()))
-            }
-        };
-        let queue = PathBuf::from("/sys/block").join(number).join("queue");
+        // the kernel makes this name by itself; the one in /dev/mapper would be udev's work, which is stopped
+        let minor = run("dmsetup", &["info", "-c", "--noheadings", "-o", "minor", name]);
+        let logged = Logged { name: name.to_owned(), device: format!("/dev/dm-{minor}").into() };
+        // without a cache a file system's flushes do not come down to the log, and nothing here means anything
+        let queue = PathBuf::from("/sys/block").join(format!("dm-{minor}")).join("queue");
         let cache = fs::read_to_string(queue.join("write_cache")).unwrap();
         assert_eq!(cache.trim(), "write back", "the logged device has no cache that can be flushed");
-        Logged { name: name.to_owned(), device }
+        logged
     }
 
     pub fn end(self) {}

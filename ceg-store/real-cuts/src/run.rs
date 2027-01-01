@@ -88,9 +88,8 @@ fn write(s: &Settings, v: &Volume, dir: &Path, seed: u64, steps: usize) -> Writt
     let me = std::env::current_exe().unwrap();
     let beside = (s.number("beside", 2) > 0 && seed % s.number("beside", 2) == 1)
         .then(|| Command::new(&me).args(["beside", words(&mounted), &seed.to_string()]).spawn().unwrap());
-    let name = words(&logged.device).rsplit('/').next().unwrap().to_owned();
     let mut writer = Command::new(&me);
-    writer.args(["write", &s.get("work", "store"), words(&mounted), &seed.to_string(), &steps.to_string(), &name]);
+    writer.args(["write", &s.get("work", "store"), words(&mounted), &seed.to_string(), &steps.to_string(), &logged.name]);
     match &s.get("mistake", "none")[..] {
         "none" => {}
         what => _ = writer.env("LD_PRELOAD", s.get("nosync", "./nosync.so")).env("NOSYNC", what),
