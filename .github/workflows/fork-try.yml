@@ -11,6 +11,7 @@ env:
   CARGO_NET_RETRY: "10"
   CARGO_HTTP_MULTIPLEXING: "false"
   CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
   CIRIS_PERSIST_TEST_PG_URL: postgres://ciris:ciris@localhost:5432/ciris_persist_test
 jobs:
   suite:
@@ -55,3 +56,21 @@ jobs:
         if: matrix.leg == 'test-anchor'
         run: |
           cargo nextest run --no-fail-fast --features "$(python3 scripts/ci_feature_matrix.py set test-anchor-pg)" $(python3 scripts/ci_feature_matrix.py anchor-tests)
+  mac:
+    name: the Mac row
+    runs-on: macos-15
+    timeout-minutes: 200
+    env:
+      CIRIS_PERSIST_TEST_PG_URL: ""
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - name: cargo test (no postgres feature)
+        env:
+          RUST_MIN_STACK: "67108864"
+        run: unset CIRIS_PERSIST_TEST_PG_URL; cargo test --features sqlite --no-fail-fast
+      - name: release reads on a small stack
+        run: |
+          unset CIRIS_PERSIST_TEST_PG_URL
+          cargo test --release --features sqlite --test small_stack_read
+          cargo test --release --features sqlite --test owner_two_first_records _fit_a_512_kib_stack
