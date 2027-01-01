@@ -54,7 +54,7 @@ jobs:
       run: |
         cd "$RUNNER_TEMP/server"
         ls rust-toolchain.toml && cat rust-toolchain.toml
-        cargo test --no-run --features test-anchor --lib 2>&1 | tail -40
+        cargo test --no-run --features test-anchor --lib > "$RUNNER_TEMP/build.log" 2>&1 || { grep -E "^error" -A24 "$RUNNER_TEMP/build.log"; exit 1; }
         df -h / | tail -1
     - name: the library's tests and the named suites
       env:
