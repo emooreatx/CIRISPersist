@@ -152,7 +152,7 @@ const READS: &[(&str, Errs, Again, &str, Remedy)] = &[
     ("root_edges_carried", HoldsBack, No, "an acceptance from before an upgrade does not attach its head any more: the node trusts less", None),
     ("sealed_pair", LetsThrough, No, "a host takes itself for no member of a room whose keys it kept, or does not know that a session was ended", Some("the device is added to its rooms again")),
     ("sealed_pairs", LetsThrough, No, "the same, asked for all of a kind", Some("the device is added to its rooms again")),
-    ("sealed_store", LetsThrough, No, "a host's store of room keys begins empty, and it may have had one", Some("the device is added to its rooms again")),
+    ("sealed_store", HoldsBack, No, "a host's store of room keys does not open, for it may have had one that is lost", Some("Engine::delete_mls_state, and the device is added to its rooms again")),
     ("stream_chunk_at", HoldsBack, Partly, "a chunk of a large file counts as not held", Some("the chunk offered again")),
     ("stream_chunks", HoldsBack, Partly, "a chunk is missing in the list, and a withdrawal leaves it in its file", Some("the chunk offered again")),
     ("stream_manifests", HoldsBack, Partly, "a large file has no list of its chunks, and is not shown", Some("the file's manifest offered again with its head")),

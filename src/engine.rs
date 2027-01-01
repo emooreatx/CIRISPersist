@@ -2333,8 +2333,21 @@ impl Engine {
     /// begins with a name, and nothing was changed then: `sealed_file_in_use`,
     /// `sealed_file_damaged`, `sealed_file_put_back`, `sealed_file_gone`,
     /// `sealed_file_unread`, `sealed_store_gone`, `sealed_store_damaged`,
-    /// `sealed_move_full`. Never an empty store in the place of one that was
-    /// there.
+    /// `sealed_store_unsure` (nobody can tell whether this path had a store:
+    /// records were lost, or both folders have moved), `sealed_store_not_begun`
+    /// (the store could not be written), `sealed_move_full`, and
+    /// `sealed_move_differs` (what was copied is not what the file has). Never
+    /// an empty store in the place of one that was there, or may have been. A
+    /// host that wants to begin anew says so:
+    /// [`delete_mls_state`](Self::delete_mls_state). Deleting the file does
+    /// not do it, for the pairs are not in it any more.
+    ///
+    /// **A file can keep its pairs behind the move**: where the store's volume
+    /// does not keep syncs, and where pairs were lost in the store, so that the
+    /// file may be the last copy. What the host deletes or writes over later is
+    /// then still in that file, sealed, for whoever has the master. The log
+    /// says so at the open and at the first such change of each handle;
+    /// `delete_mls_state` is what takes the file away.
     ///
     /// **Clean break:** replaces v49's `XChaChaKvStore::open_mls_state(path)`,
     /// which asked the hardware seed only and so could only refuse on a
@@ -2352,6 +2365,74 @@ impl Engine {
     > {
         self.open_mls_state_with(path, crate::encrypted_kv::hardware_mls_state_key)
             .await
+    }
+
+    /// **Delete the store that [`open_mls_state`](Self::open_mls_state) opens
+    /// at `path`. Its keys are gone for good**: the device is out of the rooms
+    /// that they were for until it is added again, and nothing brings them
+    /// back. The next open begins an empty store there.
+    ///
+    /// It deletes the pairs, in one commit, and the SQLite file at `path` with
+    /// what SQLite has beside it: on every backend, and nothing of another
+    /// path. It needs no key, so it is the way on where the content master is
+    /// lost, the store is damaged, or nobody can tell whether there was one
+    /// (`sealed_store_unsure`). Nothing in Persist calls it by itself. Whether
+    /// there was anything to delete.
+    ///
+    /// Nothing is deleted where the file is open elsewhere
+    /// (`sealed_file_in_use`), where it has tables that are not this store's
+    /// (`sealed_file_shared`), where it cannot be looked at
+    /// (`sealed_file_unread`), and where it is the engine's own
+    /// (`KVError::InvalidArgument`). A call that was cut off or could not
+    /// delete the file (`sealed_file_not_deleted`) is made again. A store that
+    /// is open at the time answers `sealed_store_deleted` from then on, on the
+    /// CEG store; on the others it goes on in a file without a name, as SQLite
+    /// does.
+    #[cfg(feature = "encrypted-kv")]
+    pub async fn delete_mls_state(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<bool, crate::encrypted_kv::KVError> {
+        use crate::encrypted_kv::{delete_its_file, same_database_file, KVError};
+        let path = path.as_ref().to_path_buf();
+        let own = || {
+            KVError::InvalidArgument("delete_mls_state: this path is the Engine's own store".into())
+        };
+        if let Some(file) = self.sqlite_main_database_file().await {
+            if same_database_file(&file, &path) {
+                return Err(own());
+            }
+        }
+        if path.as_os_str().is_empty() || path.as_os_str() == ":memory:" {
+            return Ok(false);
+        }
+        #[cfg(feature = "ceg")]
+        {
+            let file = crate::store::moving::sealed::file_at(&path);
+            if crate::store::moving::sealed::is_in_memory(&path) {
+                return Ok(false);
+            }
+            if let Some(engines) = self.sqlite_main_database_file().await {
+                if same_database_file(&engines, &file)
+                    && !crate::encrypted_kv::bad("no_own_address")
+                {
+                    return Err(own());
+                }
+            }
+            if let BackendDispatch::Ceg(b) = &self.backend {
+                if b.has_in_its_folder(&file) && !crate::encrypted_kv::bad("no_own") {
+                    return Err(own());
+                }
+                return b.delete_sealed_pairs(path).await;
+            }
+        }
+        #[cfg(not(feature = "ceg"))]
+        if path.to_string_lossy().starts_with("file:") {
+            return Err(KVError::InvalidArgument(
+                "delete_mls_state takes the path of a file, and no address".into(),
+            ));
+        }
+        crate::host::rt::dispatch_blocking(move || delete_its_file(&path)).await
     }
 
     /// [`open_mls_state`](Self::open_mls_state) over a supplied hardware
@@ -2392,7 +2473,7 @@ impl Engine {
         // is no file's gives a store for this open alone, as SQLite does.
         #[cfg(feature = "ceg")]
         if let BackendDispatch::Ceg(b) = &self.backend {
-            if !path.as_os_str().is_empty() && path.as_os_str() != ":memory:" {
+            if !crate::store::moving::sealed::is_in_memory(&path) {
                 let older = b.older_masters().await;
                 let opened = b.open_sealed_pairs(path, row, Box::new(hardware), older);
                 return opened.await.map_err(|why| b.why_not_opened(why));

@@ -415,14 +415,10 @@ async fn the_state_of_rooms_says_why_it_does_not_open() {
             .await
             .expect("an engine")
     };
-    let hows = [
-        ("lost", true),
-        ("damaged", true),
-        ("lost", false),
-        ("damaged", false),
-    ];
-    for (how, back, in_a_file) in hows
+    let hows = ["lost", "damaged"].map(|h| ["back", "anew", "ended"].map(|b| (h, b)));
+    for (how, then, in_a_file) in hows
         .iter()
+        .flatten()
         .flat_map(|(h, b)| [(*h, *b, false), (*h, *b, true)])
     {
         let folder = tempfile::tempdir().unwrap();
@@ -470,7 +466,7 @@ async fn the_state_of_rooms_says_why_it_does_not_open() {
         assert!(matches!(why, KVError::ContentKeyMissing(_)), "{how}: {why}");
         assert!(std::error::Error::source(&why).is_some());
         assert!((std::fs::read(&rooms).ok(), sealed_pairs(ceg).await) == before);
-        if back {
+        if then == "back" {
             assert!(engine.bring_back_content_master(&row).await.unwrap());
             let (kept, _) = engine.open_mls_state(&rooms).await.expect("the old key");
             let group = kept.get("mls", b"group").await.unwrap();
@@ -479,16 +475,43 @@ async fn the_state_of_rooms_says_why_it_does_not_open() {
         }
         engine.make_new_content_keys().await.expect("ordered");
         let why = engine.open_mls_state(&rooms).await.err().expect("refused");
-        let KVError::ContentMasterMadeAnew { source, made, .. } = &why else {
+        let KVError::ContentMasterMadeAnew {
+            source,
+            made,
+            remedy,
+        } = &why
+        else {
             panic!("{how}: it says why: {why}")
         };
+        assert!(remedy.contains("Engine::delete_mls_state"), "{remedy}");
         assert!(matches!(
             **source,
             KVError::WrongPassphrase | KVError::HardwareCustodyUnavailable(_)
         ));
         assert_eq!(engine.store_news().unwrap().new_keys[0].made, *made);
         assert!((std::fs::read(&rooms).ok(), sealed_pairs(ceg).await) == before);
+        if then == "ended" {
+            // the old master is gone for good, and the host ends the store that only it opens
+            assert!(engine
+                .delete_mls_state(&rooms)
+                .await
+                .expect("no key is asked for"));
+            assert!(!rooms.exists() && sealed_pairs(ceg).await.is_empty());
+            for first in [true, false] {
+                let (kept, _) = engine.open_mls_state(&rooms).await.expect("a new one");
+                let group = kept.get("mls", b"group").await.unwrap();
+                assert_eq!(group.is_none(), first, "{how}");
+                kept.put("mls", b"group", b"epoch").await.unwrap();
+            }
+            continue;
+        }
         let other = folder.path().join("new.db");
+        if how == "lost" {
+            // records were lost, so nobody can tell whether this path had a store
+            let why = engine.open_mls_state(&other).await.err().expect("refused");
+            assert!(why.to_string().contains("sealed_store_unsure"), "{why}");
+            engine.delete_mls_state(&other).await.expect("the host can");
+        }
         engine.open_mls_state(&other).await.expect("a new file");
         // the old master is brought back beside the new one: each file opens with its own
         assert!(!engine.bring_back_content_master(&row).await.unwrap());
@@ -496,46 +519,5 @@ async fn the_state_of_rooms_says_why_it_does_not_open() {
         let group = kept.get("mls", b"group").await.unwrap();
         assert_eq!(group.as_deref(), Some(&b"epoch"[..]), "{how}");
         engine.open_mls_state(&other).await.expect("the new key");
-    }
-}
-
-const MUTANTS: &[(&str, &str)] = &[
-    ("no_older", "the_state_of_rooms_says_why_it_does_not_open"),
-    (
-        "touch_first",
-        "the_state_of_rooms_says_why_it_does_not_open",
-    ),
-    ("none", "the_state_of_rooms_says_why_it_does_not_open"),
-];
-/// Each mutant against the tests that are to see it.
-#[test]
-#[ignore = "mutants"]
-fn mutants() {
-    for (bad, test) in MUTANTS {
-        let done = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env("CIRIS_BAD", bad)
-            .output()
-            .unwrap();
-        let out = [done.stdout, done.stderr].concat();
-        let out = String::from_utf8_lossy(&out).into_owned();
-        assert!(out.contains("running 1 test"), "{test}");
-        let why = out
-            .split("panicked at")
-            .nth(1)
-            .unwrap_or("")
-            .lines()
-            .take(3)
-            .collect::<Vec<_>>()
-            .join(" ");
-        println!(
-            "MUTANT {} {bad} {test}: {}",
-            if done.status.success() {
-                "LIVES"
-            } else {
-                "red"
-            },
-            why.chars().take(260).collect::<String>()
-        );
     }
 }

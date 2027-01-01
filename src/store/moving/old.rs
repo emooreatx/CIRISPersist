@@ -206,9 +206,6 @@ impl Old {
         checkpoint("RESTART")?;
         // The head first, and for good. Without a head the file counts as empty; with one, a file that is zeros from the middle on would bring back
         // the older pages of its beginning.
-        if std::env::var("CIRIS_BAD").is_ok_and(|b| b == "wal") {
-            return checkpoint("TRUNCATE");
-        }
         if with_zeros(&beside(&self.file, "-wal"), WAL_HEAD)? > Some(0) {
             point("the write-ahead file is zeros");
         }

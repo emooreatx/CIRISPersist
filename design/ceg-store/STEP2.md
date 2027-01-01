@@ -379,8 +379,10 @@ the content master, which seals private words and files here, and the pair that 
 which has the table of its cases). A SQLite file that an earlier release left at the path is taken over by the open that finds it. While the master is missing the open
 says so and changes nothing; under a new master it gives `KVError::ContentMasterMadeAnew`, with what the open itself said as its source, and no byte of the pairs or of the file
 changes. With the old master back they open, also beside a new one: each stays under the master it was made with (`tests/ceg_lost_keys.rs`). A pair whose record is
-damaged is `KVError::AuthFailure`, and this store's news names it. Where facts were lost, "no such pair" may be wrong, and that is counted as `sealed_pair`, `sealed_pairs`
-and `sealed_store`. The hardware's seed is run with a stand-in, not with hardware.
+damaged is `KVError::AuthFailure`, and this store's news names it. Where facts were lost, "no such pair" may be wrong, and that is counted as `sealed_pair` and `sealed_pairs`.
+Where nobody can tell whether a path had a store (its record is lost or cannot be read, or both folders have moved), the open is the error `sealed_store_unsure` and not an
+empty store, and it is counted as `sealed_store`. **A store ends only by the host's word**, `Engine::delete_mls_state(path)`, which needs no key: the pairs in one commit, and the
+SQLite file with what is beside it. The hardware's seed is run with a stand-in, not with hardware.
 
 **A node starts also where a whole log is lost** (`begin_lost_anew` is on). The store sets the files of that log aside in its folder and begins it anew.
 `Signal::LogLost` and `News::logs_lost` say which log, which files, and what it means: with the statements every erasure is forgotten, so an erased

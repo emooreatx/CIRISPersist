@@ -889,8 +889,8 @@ impl CegBackend {
         match new.iter().rev().find(|k| k.what == MASTER) {
             Some(new) if keyed => KVError::ContentMasterMadeAnew {
                 made: new.made,
-                remedy: "Engine::bring_back_content_master, and it opens again; or the device is added to its rooms again, with a new \
-                         file",
+                remedy: "Engine::bring_back_content_master, and it opens again; or, where that master is gone for good, \
+                         Engine::delete_mls_state, and the device is added to its rooms again",
                 source: Box::new(said),
             },
             _ => said,

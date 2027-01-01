@@ -1,2 +1,2 @@
---test tables_sealed --no-capture --run-ignored all
-test(=mutants)
+--lib --test tables_sealed --no-capture --run-ignored all
+test(=mutants) or test(=store::moving::sealed::tests::mutants)
