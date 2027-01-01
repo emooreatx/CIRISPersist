@@ -1,0 +1,60 @@
+name: python on both stores
+on:
+  push:
+    branches: ['try/py-red**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+jobs:
+  wheel:
+    name: pytest, ${{ matrix.on }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: "both stores", with: ",ceg" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: maturin develop
+        run: |
+          python -m venv .venv; source .venv/bin/activate
+          pip install -q maturin pytest
+          F="$(python3 scripts/wheel_features.py line)${{ matrix.with }}"; echo "$F"
+          maturin develop --release --features "$F"
+      - name: pytest
+        run: |
+          source .venv/bin/activate
+          CIRIS_CEG_NOT_YET=$PWD/notyet.txt timeout 1500 pytest tests/python/test_open_surface.py tests/python/test_sign_in_surface.py -v -rs --durations=3 || bad=1
+          echo "--- asked and not written yet"; cut -f1 notyet.txt 2>/dev/null | sort | uniq -c
+          exit ${bad:-0}
+  lint:
+    name: Clippy and the lib tests of the Python surface
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: lib tests of the surface on the new store
+        if: always()
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ postgres/} pyo3-sqlite"
+          cargo nextest run --no-fail-fast --lib --features "$F" -E 'test(/^ffi::/) or test(/engine::/)'
