@@ -4,9 +4,9 @@ use ceg_store::{
     files::Files,
     index::MemoryIndex,
     log::Change,
-    sim::{Fault, Rng, SimFiles},
+    sim::{Fault, SimFiles},
     store::{Store, Text},
-    types::{Held, Put},
+    types::{Held, Id, Put},
     Error,
 };
 use std::sync::Arc;
@@ -104,6 +104,31 @@ fn a_deleted_value_is_gone_and_its_key_is_not() {
     assert_eq!((s.fact(1, key).unwrap(), s.proof(1).unwrap()), (None, None));
 }
 
+/// A statement that was damaged and put again is there twice. Erased by its id both go, and so does what is left
+/// of the damaged text; and the other voice of its row stays.
+#[test]
+fn erasing_a_voice_takes_its_damaged_copy_too() {
+    for made_again in [false, true] {
+        let files = SimFiles::new();
+        let (s, _) = open(&files).unwrap();
+        let (x, y) = (statement(&[], &[4], 0, 0, &[b'x'; 200]), statement(&[], &[4], 0, 0, &[b'y'; 200]));
+        s.put(&[put(1, 1, &x), put(2, 1, &y)]).unwrap();
+        damage(&files, &s.held(&id(101)).unwrap().unwrap(), TEXT);
+        s.put(&[put(1, 1, &x)]).unwrap();
+        drop(s);
+        if made_again {
+            files.delete("index").unwrap();
+        }
+        let (s, _) = open(&files).unwrap();
+        assert!(s.erase_voice(&id(101)).unwrap());
+        assert!(!s.erase_voice(&id(101)).unwrap());
+        let texts: Vec<Text> = s.row(&id(1)).unwrap().into_iter().map(|v| v.text).collect();
+        assert_eq!(texts, [Text::Erased, Text::Whole(y), Text::Erased]);
+        let is_in = |c: u8| files.disk().0.values().any(|f| f.windows(20).any(|w| w == [c; 20]));
+        assert_eq!((is_in(b'x'), is_in(b'y')), (false, true));
+    }
+}
+
 /// "Missing, put it again", step by step, as every read shows it: a statement with a name, a key and a room is
 /// damaged and then put again, and the same is asked of an index made again.
 #[test]
@@ -169,14 +194,14 @@ fn erasing_reaches_a_damaged_statement_the_index_never_saw() {
     s.put(&[put(3, 3, b"\0\0\0\0")]).unwrap();
     drop(s);
     files.delete("index").unwrap();
-    let (s, _) = open(&files).unwrap();
+    let (s, opening) = open(&files).unwrap();
+    assert!(opening.damage.len() == 1 && s.statement(&id(101)).unwrap().unwrap().text == Text::Damaged);
     s.erase(&id(1)).unwrap();
     assert!(!files.disk().0.values().any(|f| f.windows(20).any(|w| w == [b'x'; 20])));
 }
 
-/// An erasure whose record is damaged, and an index made again. In the first case the log tells the index of it
-/// all the same; in the second (it was the last commit, and its end is damaged too) the index says "not erased".
-/// The log has no text for it either way, and that is what counts.
+/// An erasure whose record is damaged, and an index made again. The log tells the index of it all the same, also where it was the
+/// last commit and its end is damaged too: the statement says by its mark that it is erased. And the log has no text for it.
 #[test]
 fn the_log_is_believed_about_an_erasure() {
     for last in [false, true] {
@@ -196,8 +221,9 @@ fn the_log_is_believed_about_an_erasure() {
         }
         drop(s);
         files.delete("index").unwrap();
-        let (s, _) = open(&files).unwrap();
-        assert_eq!(s.held(&id(101)).unwrap().unwrap().erased, !last);
+        let (s, opening) = open(&files).unwrap();
+        assert!(!opening.damage.is_empty(), "last: {last}");
+        assert!(s.held(&id(101)).unwrap().unwrap().erased, "last: {last}");
         let voice = s.statement(&id(101)).unwrap().unwrap();
         assert_eq!((voice.text, voice.held.erased), (Text::Erased, true));
     }
@@ -211,9 +237,10 @@ fn tidying_flushes_the_index_first() {
     let files = SimFiles::new();
     let settings = ceg_store::store::Settings { flush_every: 100_000, ..settings() };
     let (s, _) = open_as(&files, 1, settings).unwrap();
-    let mut rng = Rng(2);
-    let all: Vec<Vec<u8>> = (0..30).map(|_| random_statement(&mut rng)).collect();
-    // flushed in the middle of the first segment
+    let mut rng = seeded(2);
+    let mut all: Vec<Vec<u8>> = (0..30).map(|_| random_statement(&mut rng)).collect();
+    // flushed in the middle of the first segment: the first four fit into it, however long they came out
+    all.iter_mut().take(4).for_each(|b| b.truncate(700));
     for (n, b) in all.iter().enumerate() {
         s.put(&[put(n as u64, n as u64, b)]).unwrap();
         s.change(&[Change { space: 1, key: &[n as u8 % 5], value: Some(&b[..b.len().min(900)]) }]).unwrap();
@@ -261,7 +288,7 @@ fn a_wrong_bit_while_opening() {
     for read in 0..reads {
         for bit in 0..4u64 {
             let files = copy(&files);
-            files.flip_in_read(read, Rng(read << 8 | bit).next());
+            files.flip_in_read(read, seeded(read << 8 | bit).next());
             let (s, opening) = match open(&files) {
                 Ok(it) => it,
                 Err(_) => {
@@ -279,11 +306,11 @@ fn a_wrong_bit_while_opening() {
     assert_eq!(refused, 0);
 }
 
-/// After an error of the disk the store stops, says so, still answers what it is sure of, and has everything
-/// confirmed when it is opened again.
+/// After an error of the disk in the log the store stops, says so, still answers what it is sure of, and has everything
+/// confirmed when it is opened again. An error in the index does not stop it: see `store_again.rs`.
 #[test]
 fn it_stops_after_an_error() {
-    let mut seen = 0;
+    let (mut seen, mut in_index, mut in_word) = (0, 0, 0);
     for fault in [Fault::Full, Fault::ShortWrite, Fault::Sync] {
         for at in 0..30 {
             let files = SimFiles::new();
@@ -293,13 +320,40 @@ fn it_stops_after_an_error() {
             files.fail_at(files.operations() + at, fault);
             let mut n = 2;
             let mut failed = None;
-            while failed.is_none() {
+            while failed.is_none() && s.index_news().is_empty() && n < 99 {
                 n += 1;
                 failed = s.put(&[put(n, 1, &b)]).err();
             }
-            assert!(matches!((fault, failed.unwrap()), (Fault::Full, Error::Full) | (_, Error::Io(_))));
-            assert!(s.is_stopped());
+            if n == 99 {
+                // It was in the word of how far the log is confirmed. The commit was safe already, and the next one writes
+                // that word anew: nothing is wrong, and nothing is lost.
+                assert!(fault == Fault::ShortWrite && !s.is_stopped());
+                files.heal();
+                s.close().unwrap();
+                let (s, opening) = open(&files).unwrap();
+                assert!(opening.damage.is_empty() && s.feed(0, 999).unwrap().len() == 99);
+                in_word += 1;
+                continue;
+            }
+            let Some(failed) = failed else {
+                assert!(!s.is_stopped());
+                in_index += 1;
+                continue;
+            };
+            assert!(matches!((fault, failed), (Fault::Full, Error::Full) | (_, Error::Io(_))));
             files.heal();
+            if fault == Fault::Full {
+                // nothing is left of what did not fit, and there is room now: the same store takes it
+                assert!(!s.is_stopped());
+                s.put(&[put(n, 1, &b)]).unwrap();
+                assert_eq!(s.feed(0, 999).unwrap().len(), n as usize);
+                s.close().unwrap();
+                let (s, opening) = open(&files).unwrap();
+                assert!(opening.damage.is_empty() && s.feed(0, 999).unwrap().len() == n as usize);
+                seen += 1;
+                continue;
+            }
+            assert!(s.is_stopped());
             let before = files.operations();
             assert!(matches!(s.put(&[put(99, 1, &b)]), Err(Error::Stopped)));
             assert!(matches!(s.erase(&id(1)), Err(Error::Stopped)));
@@ -323,7 +377,10 @@ fn it_stops_after_an_error() {
             seen += 1;
         }
     }
-    assert_eq!(seen, 90);
+    assert!(
+        seen + in_index + in_word == 90 && seen > 20 && in_index > 40 && in_word > 0,
+        "{seen}, {in_index}, {in_word}"
+    );
 }
 
 /// A piece that fills the disk gives its room back, and the store goes on.
@@ -365,32 +422,64 @@ fn a_piece_that_does_not_fit() {
 
 /// An index from before, whole: a deletion a power cut took back, or a copy somebody put there. The log tells
 /// it what happened since, or it is made again; never is it believed.
+///
+/// The price of asking an index that is given up: what was removed since it was written, and of whose removal the log has no word any more, is named again
+/// and reads as damaged. Each such name is shown to be one, the open says how many there are, and who removes them is rid of them.
 #[test]
 #[cfg(feature = "redb")]
 fn an_old_index_comes_back() {
-    let (mut fits, mut again) = (0, 0);
+    let (mut fits, mut again, mut named) = (0, 0, 0);
     for seed in 1..=4 {
         let files = SimFiles::new();
         let mut run = Run::new(&files, seed, settings(), None).unwrap();
-        let mut old: Vec<Arc<Vec<u8>>> = vec![];
+        let mut old: Vec<(Arc<Vec<u8>>, Names)> = vec![];
+        // all that was ever there: an index on the disk is behind, so it can have what was removed a moment ago
+        let mut ever = Names::new();
         for step in 0..2 * KINDS.len() {
             run.step().unwrap();
+            ever.extend(run.truth.names());
             if step % 3 == 0 {
-                old.push(files.disk().0["index"].clone());
+                old.push((files.disk().0["index"].clone(), ever.clone()));
             }
         }
-        for index in old {
+        for (index, then) in old {
             let mut disk = files.disk();
             disk.0.insert("index".into(), index);
             let files = SimFiles::from_disk(disk, false);
             let (s, opening) = open(&files).unwrap();
             *(if opening.index_made_again { &mut again } else { &mut fits }) += 1;
-            assert_eq!(content(&s).unwrap(), run.truth.names());
+            let truth = run.truth.names();
+            assert_eq!(content(&s).unwrap(), truth);
+            let was_removed = |name: Vec<u8>| then.contains_key(&name) && !truth.contains_key(&name);
+            let mut names = 0;
+            for space in SPACES {
+                for key in s.facts(space, &[], usize::MAX).unwrap() {
+                    if s.fact(space, &key).is_err() {
+                        assert!(was_removed(fact_name(space, &key)), "{space} {key:?} is named and was not removed");
+                        s.change(&[Change { space, key: &key, value: None }]).unwrap();
+                        names += 1;
+                    }
+                }
+            }
+            for hash in s.pieces(&[0; 32], usize::MAX).unwrap() {
+                if s.read_piece(&hash, 0, 1).is_err() {
+                    assert!(was_removed(piece_name(&hash)), "a piece is named and was not removed");
+                    s.remove_piece(&hash).unwrap();
+                    names += 1;
+                }
+            }
+            assert_eq!(opening.facts_named, names, "{opening:?}");
+            assert!(names == 0 || opening.index_made_again && !opening.facts_lost, "{opening:?}");
+            named += usize::from(names > 0);
+            // and then they are gone, also for the next open
+            assert_eq!(content(&s).unwrap(), truth);
             assert!(index_is_right(&s, files.disk(), settings()).unwrap());
+            s.close().unwrap();
+            assert_eq!(open(&files).unwrap().1.facts_named, 0);
         }
     }
-    println!("{fits} were told the rest, {again} made again");
-    assert!(fits > 5 && again > 5);
+    println!("{fits} were told the rest, {again} made again; {named} named what was removed since");
+    assert!(fits > 5 && again > 5 && named * 2 < again, "{fits}, {again}, {named}");
 }
 
 /// A position alone is what tells it: an index from before a tidying does not look current.
@@ -399,7 +488,7 @@ fn an_old_index_comes_back() {
 fn an_index_from_before_a_tidying_is_not_current() {
     let files = SimFiles::new();
     let (s, _) = open(&files).unwrap();
-    let mut rng = Rng(2);
+    let mut rng = seeded(2);
     let all: Vec<Vec<u8>> = (0..30).map(|_| random_statement(&mut rng)).collect();
     all.iter().enumerate().for_each(|(i, b)| _ = s.put(&[put(i as u64, i as u64, b)]).unwrap());
     s.erase(&id(0)).unwrap();
@@ -438,6 +527,157 @@ fn an_index_of_another_log() {
     assert_eq!(lists(&s).unwrap(), lists(&again).unwrap());
 }
 
+/// The index of a store with more in it, copied into one with less, or the other way: it is told, and nothing is taken from
+/// it, neither names nor how far the log goes, also where this log has lost facts. Then the names are lost, for the right
+/// index is gone.
+#[cfg(feature = "redb")]
+#[test]
+fn an_index_that_was_copied_in() {
+    use ceg_store::store::Broke;
+    let made = |salt: u64, n: u64, hurt: bool| {
+        let files = SimFiles::new();
+        let mut settings = settings();
+        settings.log.salt = Some(salt);
+        let (s, _) = Store::open(Arc::new(files.clone()), || engine(&files), ByBytes(1), settings).unwrap();
+        for i in 0..n {
+            s.put(&[put(i, i, &statement(&[2], &[4], 1, 1, &[salt as u8; 200]))]).unwrap();
+            s.change(&[Change { space: 1, key: &[salt as u8, i as u8], value: Some(&[1; 200]) }]).unwrap();
+        }
+        s.close().unwrap();
+        let mut disk = files.disk();
+        if hurt {
+            let own: Vec<_> = disk.0.keys().filter(|n| n.starts_with("own-0")).cloned().collect();
+            disk.0.remove(&own[1]);
+        }
+        disk
+    };
+    for (n, other) in [(30, 100), (100, 30), (60, 60), (100, 0)] {
+        for hurt in [false, true] {
+            let what = format!("{n} and {other}, hurt: {hurt}");
+            let mut disk = made(1, n, hurt);
+            let right = open(&SimFiles::from_disk(disk.clone(), false)).unwrap();
+            assert_eq!((right.1.index_broke, right.1.facts_lost), (None, false), "{what}");
+            disk.0.remove("index");
+            let without = open(&SimFiles::from_disk(disk.clone(), false)).unwrap();
+            disk.0.insert("index".into(), made(2, other, false).0["index"].clone());
+            let files = SimFiles::from_disk(disk, false);
+            let (s, opening) = open(&files).unwrap();
+            assert_eq!(opening.index_broke, Some(Broke::OtherLog), "{what}");
+            assert_eq!((opening.index_made_again, opening.facts_lost), (true, hurt), "{what}: {:?}", opening.damage);
+            assert_eq!(opening.damage, without.1.damage, "{what}");
+            assert_eq!(lists(&s).unwrap(), lists(&without.0).unwrap(), "{what}");
+            for i in 0..other {
+                assert!(matches!(s.fact(1, &[2, i as u8]), Ok(None)), "{what}: a name of the other store");
+            }
+            s.close().unwrap();
+            let (_, opening) = open(&files).unwrap();
+            assert_eq!((opening.index_made_again, opening.index_broke), (false, None), "{what}: the second open");
+        }
+    }
+}
+
+/// Logs that are lost whole and begun anew have other salts. While one of the two still says the old one, or nothing says any,
+/// the index is this store's and gives the names of the lost facts.
+#[cfg(feature = "redb")]
+#[test]
+fn an_index_whose_logs_are_lost() {
+    use ceg_store::store::Broke;
+    let opened = |files: &SimFiles, salt: u64| {
+        let mut settings = settings();
+        (settings.log.salt, settings.log.begin_lost_anew) = (Some(salt), true);
+        Store::open(Arc::new(files.clone()), || engine(files), ByBytes(1), settings).unwrap()
+    };
+    let without = |files: &SimFiles, log: &str| {
+        let mut disk = files.disk();
+        disk.0.retain(|name, _| !name.starts_with(log));
+        SimFiles::from_disk(disk, false)
+    };
+    let begun = || {
+        let files = SimFiles::new();
+        let (s, _) = opened(&files, 1);
+        (0..9).for_each(|n| _ = s.put(&[put(n, n, &statement(&[2], &[4], 1, 1, b"text"))]).unwrap());
+        (0..9).for_each(|n| s.change(&[Change { space: 1, key: &[n], value: Some(b"v") }]).unwrap());
+        s.close().unwrap();
+        files
+    };
+    let named = |s: &Sim| (0..9).filter(|n| matches!(s.fact(1, &[*n]), Err(Error::Damaged { .. }))).count();
+
+    // both at once
+    let files = without(&without(&begun(), "log-0"), "own-0");
+    let (s, opening) = opened(&files, 2);
+    assert_eq!((named(&s), opening.index_broke, opening.facts_lost), (9, None, true));
+    s.close().unwrap();
+    let (s, opening) = opened(&files, 3);
+    assert_eq!((named(&s), opening.index_broke, opening.index_made_again), (9, None, false));
+
+    // the statements, later the facts
+    let files = without(&begun(), "log-0");
+    let (s, opening) = opened(&files, 2);
+    assert_eq!((s.facts(1, b"", 99).unwrap().len(), opening.index_broke, opening.facts_lost), (9, None, false));
+    assert!(opening.statements_lost);
+    s.close().unwrap();
+    let files = without(&files, "own-0");
+    let (s, opening) = opened(&files, 3);
+    assert_eq!((named(&s), opening.index_broke, opening.facts_lost), (9, None, true));
+    assert!(opening.statements_lost, "of the open before: no file of that log is left to say so");
+
+    // the facts, later the statements: the limit that the docs name
+    drop(s);
+    let files = without(&begun(), "own-0");
+    let (s, opening) = opened(&files, 2);
+    assert!(!opening.statements_lost);
+    assert_eq!((named(&s), opening.index_broke, opening.facts_lost), (9, None, true));
+    s.close().unwrap();
+    let files = without(&files, "log-0");
+    let (s, opening) = opened(&files, 3);
+    assert_eq!((named(&s), opening.index_broke, opening.facts_lost), (0, Some(Broke::OtherLog), true));
+}
+
+/// An open says why the index that was there was of no use, and nothing if there is nothing to say.
+#[cfg(feature = "redb")]
+#[test]
+fn why_the_index_was_made_again() {
+    use ceg_store::store::Broke;
+    let files = SimFiles::new();
+    let b = statement(&[2], &[4], 1, 1, &[b'x'; 200]);
+    let (s, opening) = open(&files).unwrap();
+    assert_eq!(opening.index_broke, None);
+    (0..60).for_each(|n| _ = s.put(&[put(n, n, &b)]).unwrap());
+    s.close().unwrap();
+    let whole = files.disk();
+    let after = |change: &dyn Fn(&mut Vec<u8>)| {
+        let mut disk = whole.clone();
+        let mut index = disk.0["index"].to_vec();
+        change(&mut index);
+        disk.0.insert("index".into(), index.into());
+        let (s, opening) = open(&SimFiles::from_disk(disk, false)).unwrap();
+        assert_eq!(s.feed(0, 99).unwrap().len(), 60);
+        (opening.index_made_again, opening.index_broke)
+    };
+    assert_eq!(after(&|_| ()), (false, None));
+    let (mut damaged, mut other) = (0, 0);
+    for at in (0..whole.0["index"].len()).step_by(4096 / 3) {
+        match after(&|index| index[at] ^= 1) {
+            (true, Some(Broke::Damaged { file, .. })) if file == "index" => damaged += 1,
+            (true, Some(_)) => other += 1,
+            // not looked at in an open
+            (false, None) => {}
+            wrong => panic!("a wrong bit at {at}: {wrong:?}"),
+        }
+    }
+    println!("{damaged} damaged, {other} other reasons");
+    assert!(damaged > 0);
+    assert!(matches!(after(&|index| index.truncate(100)), (true, Some(_))));
+    let mut disk = whole.clone();
+    disk.0.remove("index");
+    let opening = open(&SimFiles::from_disk(disk, false)).unwrap().1;
+    assert_eq!((opening.index_made_again, opening.index_broke), (true, None), "it was gone");
+    let index = SimFiles::from_disk(whole.clone(), false);
+    let of = index.clone();
+    let opening = Store::open(Arc::new(index), || engine(&of), ByBytes(2), settings()).unwrap().1;
+    assert_eq!((opening.index_made_again, opening.index_broke), (true, None), "another rule");
+}
+
 /// A disk that keeps no sync. Only the index in redb has something to lose there.
 #[cfg(feature = "redb")]
 mod no_sync {
@@ -461,6 +701,9 @@ mod no_sync {
         }
         fn delete(&self, name: &str) -> Result<()> {
             self.0.delete(name)
+        }
+        fn names(&self, folder: &str) -> Result<Option<Vec<String>>> {
+            self.0.names(folder)
         }
         fn free_space(&self) -> Result<Option<u64>> {
             Ok(None)
@@ -495,6 +738,18 @@ mod no_sync {
         Store::open(Arc::new(files.clone()), index, ByBytes(1), settings())
     }
 
+    /// A first open that was cut short may leave the note of the statements' first segment alone. That is still a new store.
+    #[test]
+    fn where_syncs_are_not_kept_the_first_note_alone_says_nothing() {
+        let files = SimFiles::new();
+        drop(open_best(&files).unwrap());
+        let mut disk = files.disk();
+        disk.0.retain(|name, _| name == "newest-log");
+        assert_eq!(disk.0.len(), 1);
+        let (_, opening) = open_best(&SimFiles::from_disk(disk, false)).unwrap();
+        assert!(!opening.statements_lost && !opening.facts_lost, "{opening:?}");
+    }
+
     #[test]
     fn where_syncs_are_not_kept_only_a_closed_index_is_believed() {
         let files = SimFiles::new();
@@ -506,6 +761,20 @@ mod no_sync {
         s.close().unwrap();
         let closed = files.disk();
         let made = |files: &SimFiles| open_best(files).unwrap().1.index_made_again;
+        // a log that was begun anew is told of at every open, and that costs no index
+        let mut lost = closed.clone();
+        lost.0.retain(|name, _| !name.starts_with("own-"));
+        let lost = SimFiles::from_disk(lost, false);
+        let (anew, index) = (Loose(lost.clone()), Loose(lost.clone()));
+        let mut word = settings();
+        word.log.begin_lost_anew = true;
+        let index = || ceg_store::index::RedbIndex::open(index);
+        Store::open(Arc::new(anew), index, ByBytes(1), word).unwrap().0.close().unwrap();
+        for _ in 0..2 {
+            let (s, opening) = open_best(&lost).unwrap();
+            assert!(!opening.damage.is_empty() && !opening.index_made_again, "{opening:?}");
+            s.close().unwrap();
+        }
         assert!(!made(&copy(&files)));
         // opened and not closed
         let (s, opening) = open_best(&files).unwrap();
@@ -534,7 +803,7 @@ mod no_sync {
     fn an_old_file_is_back() -> (Disk, Vec<Vec<u8>>) {
         let files = SimFiles::new();
         let (s, _) = open_best(&files).unwrap();
-        let mut rng = Rng(2);
+        let mut rng = seeded(2);
         let all: Vec<Vec<u8>> = (0..30).map(|_| random_statement(&mut rng)).collect();
         all.iter().enumerate().for_each(|(i, b)| _ = s.put(&[put(i as u64, i as u64, b)]).unwrap());
         s.erase(&id(0)).unwrap();
@@ -571,6 +840,55 @@ mod no_sync {
         assert!(all_there(&s, &all));
     }
 
+    /// Only the word of the close says how far the log went, and the first of the two opens has it. What is cut off is gone.
+    #[test]
+    fn a_lost_end_is_told_of_for_good() {
+        let files = SimFiles::new();
+        let b = statement(&[2], &[4], 1, 1, b"text");
+        let (s, _) = open_best(&files).unwrap();
+        (0..4).for_each(|n| _ = s.put(&[put(n, n, &b)]).unwrap());
+        s.close().unwrap();
+        let old_word = files.disk().0["confirmed"].clone();
+        let (s, _) = open_best(&files).unwrap();
+        s.put(&[put(4, 4, &b)]).unwrap();
+        s.close().unwrap();
+        let at = open_best(&copy(&files)).unwrap().0.newest().unwrap().unwrap().at;
+        let mut disk = files.disk();
+        Arc::make_mut(disk.0.get_mut("log-00000001").unwrap()).truncate(at.offset as usize);
+        // the log's own word of how far it is confirmed is an older one that came back, and that far it is all there
+        disk.0.insert("confirmed".into(), old_word);
+        let files = SimFiles::from_disk(disk, false);
+        for close in [false, true, false] {
+            let (s, opening) = open_best(&files).unwrap();
+            assert!(opening.statements_lost && s.feed(0, 9).unwrap().len() == 4, "{opening:?}");
+            if close {
+                s.close().unwrap();
+            }
+        }
+    }
+
+    /// Of a store that was used only the word of its close is left: it is not opened as a new one, and the word stays.
+    #[test]
+    fn the_word_of_a_close_is_all_that_is_left() {
+        let files = SimFiles::new();
+        let close = |put_one: bool| {
+            let (s, _) = open_best(&files).unwrap();
+            if put_one {
+                s.put(&[put(1, 1, &statement(&[2], &[4], 1, 1, b"text"))]).unwrap();
+            }
+            s.close().unwrap();
+            let mut disk = files.disk();
+            disk.0.retain(|n, _| n == "closed");
+            assert_eq!(disk.0.len(), 1);
+            SimFiles::from_disk(disk, false)
+        };
+        assert!(open_best(&close(false)).unwrap().1.damage.is_empty(), "there was nothing in it");
+        let left = close(true);
+        for _ in 0..2 {
+            assert!(matches!(open_best(&left).map(drop), Err(Error::Lost { .. })));
+        }
+    }
+
     /// The gap that is left, for the lead: the same with the word still there. The log then keeps the old file,
     /// deletes the new one and tells nobody, and the index has the places of the new one.
     #[test]
@@ -587,7 +905,7 @@ mod no_sync {
         let (mut opened, mut refused, mut tried) = (0, 0, 0);
         for seed in 0..env("LOOSE", 60) {
             let files = SimFiles::new();
-            let mut rng = Rng(seed);
+            let mut rng = seeded(seed);
             let (mut s, _) = open_best(&files).unwrap();
             let mut texts = vec![];
             for n in 0..60 {
@@ -623,12 +941,14 @@ mod no_sync {
                 }));
                 match looked.expect("a panic") {
                     Ok(()) => opened += 1,
-                    Err(_) => refused += 1,
+                    Err(Error::Damaged { .. } | Error::Lost { .. }) => refused += 1,
+                    Err(e) => panic!("no answer to a damaged disk: {e:?}"),
                 }
             }
         }
         println!("{tried} disks: {opened} opened, {refused} did not");
-        assert!(opened > 0);
+        // with SHIFT 0 to 15: 1165 to 1179 of 1200, and 21 to 35. Without damage none is refused
+        assert!(opened > 1000 && refused > 10, "{opened}, {refused}");
     }
 }
 
@@ -667,6 +987,9 @@ mod no_delete_while_open {
                 Some(n) if *n > 0 => Err(Error::Io(std::io::Error::other(format!("{name} is open")))),
                 _ => self.0.delete(name),
             }
+        }
+        fn names(&self, folder: &str) -> Result<Option<Vec<String>>> {
+            self.0.names(folder)
         }
         fn free_space(&self) -> Result<Option<u64>> {
             self.0.free_space()
@@ -739,6 +1062,56 @@ mod no_delete_while_open {
             s.put_piece(&id(2), 3, &mut &b"new"[..]).unwrap();
             assert_eq!(s.read_piece(&id(2), 0, 9).unwrap().unwrap(), b"new");
             s.close().unwrap();
+        }
+    }
+}
+
+/// A piece that is damaged is held: putting it again says so, reads nothing and mends nothing. Removing it first does.
+#[test]
+fn a_damaged_piece_is_mended_by_removing_it_first() {
+    let name = |h: &Id| format!("bytes/{:02x}/{}", h[0], h.iter().map(|b| format!("{b:02x}")).collect::<String>());
+    for what in ["its file", "its file is gone", "its record"] {
+        for index in [true, false] {
+            let (files, hash) = (SimFiles::new(), id(7));
+            let (s, _) = open(&files).unwrap();
+            assert!(s.put_piece(&hash, 5, &mut &b"piece"[..]).unwrap());
+            // the last commit of a log would look like one that was never confirmed
+            s.change(&[Change { space: 1, key: b"last", value: Some(b"v") }]).unwrap();
+            s.close().unwrap();
+            match what {
+                "its file" => assert!(files.damage(&name(&hash), 2, 1)),
+                "its file is gone" => files.delete(&name(&hash)).unwrap(),
+                _ => {
+                    // the checksum in the record's value, 4 bytes behind the two lengths
+                    let log = files.disk().0["own-00000001"].to_vec();
+                    let value = [5u64.to_le_bytes(), (64u64 << 10).to_le_bytes()].concat();
+                    let at = log.windows(16).position(|w| w == value).unwrap() as u64;
+                    assert!(files.damage("own-00000001", at + 17, 1));
+                }
+            }
+            if !index {
+                files.delete("index").unwrap();
+            }
+            let (s, opening) = open(&files).unwrap();
+            assert!(!opening.facts_lost, "{what}: its key is known");
+            let damaged = || matches!(s.read_piece(&hash, 0, 9), Err(Error::Damaged { .. }));
+            assert!(s.has_piece(&hash).unwrap() && damaged(), "{what}");
+            // nothing is asked of whoever has the bytes
+            struct Nobody;
+            impl std::io::Read for Nobody {
+                fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                    panic!("it was read");
+                }
+            }
+            assert!(!s.put_piece(&hash, 5, &mut Nobody).unwrap() && damaged(), "{what}");
+            assert!(matches!(s.begin_piece(&hash, 5), Err(Error::Invalid(_))));
+
+            assert!(s.remove_piece(&hash).unwrap() && !s.has_piece(&hash).unwrap());
+            assert!(s.put_piece(&hash, 5, &mut &b"piece"[..]).unwrap());
+            assert_eq!(s.read_piece(&hash, 0, 9).unwrap().unwrap(), b"piece");
+            drop(s);
+            let (s, _) = open(&files).unwrap();
+            assert_eq!(s.read_piece(&hash, 0, 9).unwrap().unwrap(), b"piece", "{what}");
         }
     }
 }
