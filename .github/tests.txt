@@ -1,2 +1,2 @@
---lib --test tables_secrets
-test(tables::secrets) | test(restart_tests::ceg) | binary(tables_secrets)
+--lib
+test(a_store_with_two_seeds) | test(what_comes_during)
