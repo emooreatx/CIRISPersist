@@ -975,6 +975,7 @@ async fn found(founders: &[&Person]) -> Result<Founded, Fail> {
         })
         .collect();
     let nonce = fresh();
+    let holder = [founders[0].pen.iss.as_str()];
     let f = setup(
         "found_room",
         found_room(
@@ -983,7 +984,7 @@ async fn found(founders: &[&Person]) -> Result<Founded, Fail> {
                 kind: GroupKind::Community,
                 name: "table",
                 founders: &fs,
-                duty_holders: &[],
+                duty_holders: &[("moderate", &holder)],
                 consensus_protocol: "majority",
                 founded_at_ms: 1_000,
                 nonce: &nonce,
@@ -1087,6 +1088,7 @@ async fn accept_scene(c: &Cast, plan: &Plan) -> Result<Scene, Fail> {
                     &prop_row.0,
                     None,
                     &rv(&s.voice),
+                    &[],
                     s.at,
                 ),
             )?
@@ -1122,6 +1124,7 @@ async fn accept_scene(c: &Cast, plan: &Plan) -> Result<Scene, Fail> {
                 group: &fo.group,
                 member: &c.a.pen.iss,
                 head: &fo.row.0,
+                further_heads: &[],
                 effective_at_ms: 7_000,
                 asserted_at_ms: 7_000,
                 voice: RoomVoice::Public,
@@ -1199,6 +1202,7 @@ async fn vote_scene(c: &Cast, plan: &Plan, votes: Votes) -> Result<Scene, Fail> 
                 group: &fo.group,
                 member: &c.x.pen.iss,
                 head: &fo.row.0,
+                further_heads: &[],
                 effective_at_ms: 5_500,
                 asserted_at_ms: 5_500,
                 // the row names the newest place of the device that signs it
@@ -1676,6 +1680,19 @@ async fn run(dsns: [&str; 3], backend: &'static str, acts: &[Act]) -> Report {
                         *b,
                         *c,
                         "stands: a vote is judged at the past of its own row",
+                        Some(Class::Effect),
+                    )
+                } else if act == Act::Accept && *a == "9a" {
+                    // Kernel 0.19, its change log: "A reading of a key's place on a
+                    // list leaves out that key's own ends, and no others". So B, on the
+                    // list again when it accepts, is linked to its person on a row that
+                    // does not name the new place (CC 2.6.1.7: "A device added today
+                    // can therefore sign a row written yesterday").
+                    (
+                        *a,
+                        *b,
+                        *c,
+                        "is the person's: B is on the list again when it accepts",
                         Some(Class::Effect),
                     )
                 } else if act == Act::Accept && matches!(*a, "8b" | "9c") {
