@@ -1,0 +1,2 @@
+--test tables_audit --lib
+binary(tables_audit) | test(/tables::audit/) | test(/lost::/) | test(/not_kept/)
