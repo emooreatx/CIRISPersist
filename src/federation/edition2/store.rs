@@ -133,6 +133,25 @@ pub fn mint_address(community: &str, minter: &str, epoch: u64) -> String {
     format!("mint:{epoch}:{community}:{minter}")
 }
 
+/// Whether [`address_of`] gives rows of `family` an address.
+#[must_use]
+pub fn has_addresses(family: &str) -> bool {
+    use ciris_verify_core::namespace_match::family_id;
+    static FAMILIES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        let custody = crate::federation::custody_ack::CUSTODY_ACK_DIMENSION;
+        let mut all = vec![
+            FILE_FAMILY.to_owned(),
+            crate::ingest::TRACE_FAMILY_ID.to_owned(),
+            family_id(crate::ask::builds::BUILD_MANIFEST_FAMILY),
+            family_id(crate::ask::file_trees::FILE_MANIFEST_FAMILY),
+        ];
+        all.extend(super::emit::family_of_dimension(custody));
+        all.extend(super::emit::family_of_dimension("key_grant:epoch:v1"));
+        all
+    });
+    FAMILIES.iter().any(|f| f == family)
+}
+
 /// v62.2.0 (V306; Edge's file wiring) — the `address` column of a stored
 /// row, read from the already-decoded row: a file row's body `digest` (as
 /// `sha256:` and 64 lowercase hex) or `stream_id`, a trace row's
@@ -413,6 +432,15 @@ pub fn put_row_sqlite(
     // v62.0.0 (P10) — a held statement takes a later copy's receipts.
     if n == 0 {
         merge_receipts_sqlite(tx, &row.statement_id, &row.bytes).map_err(be)?;
+    }
+    // v63.7.0 (V318) — a room's membership record, by the room's group id.
+    if super::index_reads::room_families().contains(&row.family) {
+        let group = super::index_reads::room_of(&row.family, &row.payload);
+        tx.execute(
+            "INSERT OR IGNORE INTO ceg_room_rows (statement_id, group_id) VALUES (?1, ?2)",
+            rusqlite::params![&row.statement_id[..], group.as_ref().map(|g| &g[..])],
+        )
+        .map_err(be)?;
     }
     // v62.7.0 (V309) — the attached head, as one more name of the row.
     if let Some(att) = cols.attached {
@@ -1221,6 +1249,18 @@ where
     // v62.0.0 (P10) — a held statement takes a later copy's receipts.
     if n == 0 {
         merge_receipts_postgres(client, &row.statement_id, &row.bytes)
+            .await
+            .map_err(be)?;
+    }
+    // v63.7.0 (V318) — a room's membership record, by the room's group id.
+    if super::index_reads::room_families().contains(&row.family) {
+        let group = super::index_reads::room_of(&row.family, &row.payload).map(|g| g.to_vec());
+        client
+            .execute(
+                "INSERT INTO cirislens.ceg_room_rows (statement_id, group_id) VALUES ($1, $2) \
+                 ON CONFLICT DO NOTHING",
+                &[&&row.statement_id[..], &group],
+            )
             .await
             .map_err(be)?;
     }
