@@ -1,0 +1,2 @@
+--test moderator_election
+test(adult_report)
