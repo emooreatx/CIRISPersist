@@ -1,0 +1,2 @@
+--success-output immediate --lib --test ceg_traces
+test(rev_)
