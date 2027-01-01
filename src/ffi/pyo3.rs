@@ -45,70 +45,6 @@ use crate::store::PostgresBackend;
 use crate::store::SqliteBackend;
 use crate::verify::PythonJsonDumpsCanonicalizer;
 
-// v11.8.0 (CIRISPersist#328) — postgres-free `pyo3-sqlite` build. The
-// `pyo3-sqlite` feature enables this whole FFI surface (same as `pyo3`)
-// but WITHOUT the `postgres` feature, so `PostgresBackend`, the
-// `BackendDispatch::Postgres` variant, and every postgres match arm are
-// `#[cfg(feature = "postgres")]`-gated out (sqlite is the floor). A
-// `postgresql://` dsn is rejected at construction with this message.
-// Method bodies never break: every `match &self.backend` already carries a
-// `Sqlite` arm (Group 1 = native sqlite impl, Group 2 = a stable
-// `…is Postgres-only` runtime error), so gating the `Postgres` arm out
-// leaves a clean, exhaustive sqlite floor — no silent no-ops.
-#[cfg(not(feature = "postgres"))]
-const POSTGRES_ONLY_MSG: &str = "this build has no postgres backend — build \
-ciris-persist with feature `pyo3` (not `pyo3-sqlite`) for postgres";
-
-/// v62.0.0 (JSON-cut slice D, with C2's boot; GB-fix1) — the wheel's open
-/// reports the genesis posture after [`import_baked_genesis_at_open`]: the
-/// bundle(s) in force (`genesis_held`), or, when no bundle Verify reads Valid
-/// is held (or the held bundles cannot be read), the `pre_genesis` banner.
-/// Never fatal.
-/// v62.0.0 (GB-fix1) — the wheel's open imports the baked genesis on a store
-/// that holds no bundle: the Engine's open leg, the ONE function
-/// (`edition2::genesis::import_baked_genesis_at_boot`). Importing is not
-/// accepting: nothing is rooted until the node accepts the root.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
-async fn import_baked_genesis_at_open<F>(dir: &F)
-where
-    F: crate::federation::FederationDirectory + ?Sized,
-{
-    let _ = crate::federation::edition2::genesis::import_baked_genesis_at_boot(dir).await;
-}
-
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
-async fn report_genesis_at_boot<F>(dir: &F)
-where
-    F: crate::federation::FederationDirectory + ?Sized,
-{
-    match crate::federation::edition2::genesis::genesis_in_force(dir).await {
-        // v62.0.0 (GB-fix1) — what is in force (the baked genesis on a fresh
-        // store): held, not accepted.
-        Ok(state) if state.is_held() => tracing::info!(
-            posture = "genesis_held",
-            bundles = ?state
-                .tips()
-                .iter()
-                .map(|t| hex::encode(t.object_id))
-                .collect::<Vec<_>>(),
-            "GENESIS HELD: the bundle(s) in force; the node is rooted only once it accepts the \
-             root"
-        ),
-        Ok(_) => tracing::warn!(
-            posture = "pre_genesis",
-            "PRE-GENESIS BOOT: this node holds no ceg-genesis-bundle/2. It roots nothing until \
-             a bundle arrives at the import door under its anchor; every operation that \
-             resolves authority to the accord root is refused until then."
-        ),
-        Err(e) => tracing::warn!(
-            posture = "pre_genesis",
-            error = %e,
-            "PRE-GENESIS BOOT: the held genesis bundles could not be read; this node treats \
-             itself as holding no root."
-        ),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // v1.0.0-scaffold (CIRISPersist#193 + #194) — backend dispatch, typed
 // exception hierarchy, URL-sniff constructor. v1.4.0 ported the 9
@@ -124,29 +60,8 @@ where
 //     cargo check --features "pyo3 sqlite"  (Postgres + SQLite, new)
 // ---------------------------------------------------------------------------
 
-/// Backend selector for [`PyEngine`]. Constructor sniffs the URL prefix
-/// and instantiates exactly one arm; every method matches on this to
-/// dispatch to the right concrete impl.
-///
-/// CIRISAgent#755 Option A: URL-sniff single Engine class, internal enum
-/// dispatch. Smallest agent-side diff — the Python API is identical
-/// across backends.
-///
-/// `Clone` is cheap — each arm wraps an `Arc`, so cloning a
-/// `BackendDispatch` shares the same pool/connection (v1.6.8: the
-/// process-singleton cell hands `Arc`-shared clones to every
-/// `PyEngine` handle).
-#[derive(Clone)]
-pub(crate) enum BackendDispatch {
-    #[cfg(feature = "postgres")]
-    Postgres(Arc<PostgresBackend>),
-    /// v1.5.1 — every PyEngine method body now reads this arm via
-    /// `match &self.backend { … }` dispatch. Group 1 methods call the
-    /// SqliteBackend trait impl; Group 2 methods (lens-read + ratchet
-    /// primitives, v0.5.0 FSD) return a stable Postgres-only error.
-    #[cfg(feature = "sqlite")]
-    Sqlite(Arc<SqliteBackend>),
-}
+// The Python engine holds the backend as the Rust one does: one enum, each arm an `Arc`, so a clone shares the open store.
+pub(crate) use crate::engine::BackendDispatch;
 
 // ---------------------------------------------------------------------------
 // Typed Python exception hierarchy (CIRISPersist#194).
@@ -673,14 +588,41 @@ struct EngineCell {
 static ENGINE_SINGLETON: std::sync::OnceLock<std::sync::Mutex<Option<Arc<EngineCell>>>> =
     std::sync::OnceLock::new();
 
+/// Take the slot. A constructor holds it for the whole of an open, and lets the GIL go meanwhile: who waited here with the GIL
+/// would stop that thread from ever coming back. So whoever waits lets the GIL go too, if it has it.
 fn engine_slot() -> std::sync::MutexGuard<'static, Option<Arc<EngineCell>>> {
-    ENGINE_SINGLETON
-        .get_or_init(|| std::sync::Mutex::new(None))
-        .lock()
-        // Recover from a poisoned lock rather than cascading the
-        // panic — a prior panicked construction shouldn't wedge the
-        // singleton permanently.
-        .unwrap_or_else(|e| e.into_inner())
+    use std::sync::TryLockError;
+    let slot = ENGINE_SINGLETON.get_or_init(|| std::sync::Mutex::new(None));
+    let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+    loop {
+        match slot.try_lock() {
+            Ok(guard) => return guard,
+            // A panicked construction must not wedge the singleton for good.
+            Err(TryLockError::Poisoned(e)) => return e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                // `None`: no Python runs in this process, or it is ending.
+                if Python::try_attach(|py| py.detach(wait)).is_none() {
+                    wait();
+                }
+            }
+        }
+    }
+}
+
+/// A refused open as Python gets it: an address this build cannot open is a `ValueError`, what the store said a
+/// `RuntimeError` with the store's whole sentence, for hosts look for parts of it.
+fn open_err_to_py(dsn: &str, e: crate::engine::EngineError) -> PyErr {
+    use crate::engine::EngineError;
+    match e {
+        EngineError::UnrecognizedDsn(_) => PyValueError::new_err(format!(
+            "unrecognized dsn scheme: {dsn:?} (expected `postgresql://…`, `postgres://…`, `sqlite:///…`, \
+             `sqlite::memory:`, `ceg://<folder>`, or `ceg::memory:`)"
+        )),
+        EngineError::FeatureMissing { feature, .. } => PyValueError::new_err(format!(
+            "dsn `{dsn}` needs the `{feature}` feature, which was not compiled in for this ciris_persist build"
+        )),
+        e => PyRuntimeError::new_err(format!("open: {e}")),
+    }
 }
 
 /// Fingerprint the construction config. Two `Engine(...)` calls are
@@ -1020,6 +962,8 @@ impl PyEngine {
         match &self.backend {
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => crate::engine::AuditDispatch::Postgres(b.clone()),
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => crate::engine::AuditDispatch::Ceg(b.clone()),
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => crate::engine::AuditDispatch::Sqlite(Arc::new(
                 crate::audit::sqlite::SqliteAuditBackend::new(b.conn_handle()),
@@ -1057,12 +1001,7 @@ impl PyEngine {
     /// than the PyEngine directly.
     #[cfg(any(feature = "postgres", feature = "sqlite"))]
     pub fn federation_directory(&self) -> crate::engine::BackendDispatch {
-        match &self.backend {
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(b) => crate::engine::BackendDispatch::Postgres(b.clone()),
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(b) => crate::engine::BackendDispatch::Sqlite(b.clone()),
-        }
+        self.backend.clone()
     }
 
     /// v62.0.0 (JSON-cut slice D) — this handle's backend as the object-safe
@@ -1072,6 +1011,8 @@ impl PyEngine {
         match &self.backend {
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => b.clone(),
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.clone(),
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.clone(),
         }
@@ -1089,12 +1030,7 @@ impl PyEngine {
     /// consumer is using.
     #[cfg(any(feature = "postgres", feature = "sqlite"))]
     pub fn outbound_queue(&self) -> crate::engine::BackendDispatch {
-        match &self.backend {
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(b) => crate::engine::BackendDispatch::Postgres(b.clone()),
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(b) => crate::engine::BackendDispatch::Sqlite(b.clone()),
-        }
+        self.backend.clone()
     }
 
     /// v1.6.8 — guard run at the top of every method that touches
@@ -1126,12 +1062,7 @@ impl PyEngine {
     /// shape `federation_directory()` produces) — for the wrappers that
     /// reconstruct a hybrid-capable `Engine` (the cohabitation path).
     fn engine_backend(&self) -> crate::engine::BackendDispatch {
-        match &self.backend {
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(b) => crate::engine::BackendDispatch::Postgres(b.clone()),
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(b) => crate::engine::BackendDispatch::Sqlite(b.clone()),
-        }
+        self.backend.clone()
     }
 
     /// CIRISPersist#851 §20.5 (operator ruling) — **the announcing signer:
@@ -1236,17 +1167,30 @@ impl PyEngine {
         Ok(engine)
     }
 
+    /// v63.8.0 — run one of the verbs over an agent's records, off the GIL.
+    #[cfg(feature = "cirisgraph")]
+    fn on_agent_records<T, Fut>(
+        &self,
+        py: Python<'_>,
+        verb: impl FnOnce(crate::Engine) -> Fut + Send,
+    ) -> PyResult<T>
+    where
+        T: Send,
+        Fut: std::future::Future<Output = Result<T, crate::AgentRecordsError>>,
+    {
+        let (signer, local) = (self.signer.clone(), self.local_signer.clone());
+        let engine = shared_view(self.engine_dispatch(), signer, local)?;
+        let runtime = self.runtime.clone();
+        py.detach(move || runtime.block_on(async move { verb(engine).await }))
+            .map_err(agent_records_err_to_py)
+    }
+
     /// v4.0 (FSD §11) — map this PyEngine's backend dispatch to the
     /// crate-level [`crate::engine::BackendDispatch`] so a thin
     /// [`crate::engine::Engine`] view can be built for
     /// admission resolution. Cheap — each arm clones an `Arc`.
     fn engine_dispatch(&self) -> crate::engine::BackendDispatch {
-        match &self.backend {
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(b) => crate::engine::BackendDispatch::Postgres(b.clone()),
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(b) => crate::engine::BackendDispatch::Sqlite(b.clone()),
-        }
+        self.backend.clone()
     }
 
     /// v4.0 (FSD §11) — resolve a [`crate::scope::CallerScope`] from the
@@ -1292,6 +1236,15 @@ macro_rules! accord_dispatch {
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(pg) => {
                 let $b = pg.clone();
+                $runtime.block_on(async move {
+                    #[allow(unused_imports)]
+                    use crate::federation::FederationDirectory;
+                    $body
+                })
+            }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(ceg) => {
+                let $b = ceg.clone();
                 $runtime.block_on(async move {
                     #[allow(unused_imports)]
                     use crate::federation::FederationDirectory;
@@ -1532,106 +1485,17 @@ impl PyEngine {
         // does so without blocking. See [`SharedRuntime`].
         let runtime = SharedRuntime::new(runtime);
 
-        // v1.0.0-scaffold (CIRISPersist#193) — URL-sniff backend
-        // construction. `dsn` retains its name for the Python kwarg
-        // (back-compat: `Engine(dsn="postgresql://…", …)`) but now
-        // accepts either:
-        //   * `postgresql://…` / `postgres://…`  → PostgresBackend
-        //   * `sqlite:///path.db` / `sqlite::memory:` → SqliteBackend
-        //     (only when the `sqlite` feature is compiled in)
-        // Anything else → ValueError. Other arms compile to the right
-        // arm of [`BackendDispatch`]; method bodies still hard-code
-        // the Postgres path (follow-up agent ports them).
-        let backend: BackendDispatch =
-            if dsn.starts_with("postgresql://") || dsn.starts_with("postgres://") {
-                #[cfg(feature = "postgres")]
-                {
-                    let pg = py.detach(|| {
-                        runtime.block_on(async {
-                            let pg = PostgresBackend::connect(dsn)
-                                .await
-                                .map_err(|e| PyRuntimeError::new_err(format!("connect: {e}")))?;
-                            pg.run_migrations()
-                                .await
-                                .map_err(|e| PyRuntimeError::new_err(format!("migrations: {e}")))?;
-                            // v62.0.0 (JSON-cut slice D, with C2's boot) — boot
-                            // pre-genesis: no bundle/1 seed; report the posture.
-                            import_baked_genesis_at_open(&pg).await;
-                            report_genesis_at_boot(&pg).await;
-                            Ok::<_, PyErr>(Arc::new(pg))
-                        })
-                    })?;
-                    BackendDispatch::Postgres(pg)
-                }
-                // v11.8.0 (CIRISPersist#328) — sqlite-only build: no postgres
-                // backend compiled in, so a `postgresql://` dsn is rejected
-                // cleanly rather than silently falling through.
-                #[cfg(not(feature = "postgres"))]
-                {
-                    return Err(PyValueError::new_err(format!(
-                        "dsn `{dsn}` uses a postgres:// scheme but {POSTGRES_ONLY_MSG}"
-                    )));
-                }
-            } else if dsn.starts_with("sqlite://") || dsn == "sqlite::memory:" {
-                #[cfg(feature = "sqlite")]
-                {
-                    // URL parsing follows the SQLAlchemy / Python sqlite3
-                    // convention the CIRISAgent ecosystem already uses:
-                    //   `sqlite:///abs/path.db`  → file at `/abs/path.db`
-                    //   `sqlite:///relative.db`  → file at `relative.db`
-                    //                              (strip leading `/`)
-                    //   `sqlite:///:memory:`     → in-memory
-                    //   `sqlite::memory:`        → in-memory (compact form)
-                    //
-                    // The `sqlite://` prefix is the URL scheme;
-                    // `sqlite:///` is scheme + empty authority + path.
-                    let in_memory = dsn == "sqlite::memory:"
-                        || dsn == "sqlite:///:memory:"
-                        || dsn == "sqlite://:memory:";
-                    let sq = py.detach(|| {
-                        runtime.block_on(async {
-                            let sq = if in_memory {
-                                SqliteBackend::open_in_memory().await.map_err(|e| {
-                                    PyRuntimeError::new_err(format!("sqlite open: {e}"))
-                                })?
-                            } else {
-                                // Strip the `sqlite:///` (3-slash) or
-                                // `sqlite://` (2-slash) prefix to recover
-                                // the on-disk path. rusqlite::open takes a
-                                // path verbatim.
-                                let path = dsn
-                                    .strip_prefix("sqlite:///")
-                                    .or_else(|| dsn.strip_prefix("sqlite://"))
-                                    .unwrap_or(dsn);
-                                SqliteBackend::open(path).await.map_err(|e| {
-                                    PyRuntimeError::new_err(format!("sqlite open: {e}"))
-                                })?
-                            };
-                            sq.run_migrations()
-                                .await
-                                .map_err(|e| PyRuntimeError::new_err(format!("migrations: {e}")))?;
-                            // v62.0.0 (JSON-cut slice D, with C2's boot) — boot
-                            // pre-genesis: no bundle/1 seed; report the posture.
-                            import_baked_genesis_at_open(&sq).await;
-                            report_genesis_at_boot(&sq).await;
-                            Ok::<_, PyErr>(Arc::new(sq))
-                        })
-                    })?;
-                    BackendDispatch::Sqlite(sq)
-                }
-                #[cfg(not(feature = "sqlite"))]
-                {
-                    return Err(PyValueError::new_err(format!(
-                        "dsn `{dsn}` uses sqlite:// scheme but the `sqlite` feature \
-                     was not compiled in for this ciris_persist build"
-                    )));
-                }
-            } else {
-                return Err(PyValueError::new_err(format!(
-                    "unrecognized dsn scheme: {dsn:?} \
-                 (expected `postgresql://…`, `postgres://…`, `sqlite:///…`, or `sqlite::memory:`)"
-                )));
-            };
+        // The engine's own way to a store: `postgres://…`, `sqlite:///path.db`, `sqlite::memory:`, `ceg://<folder>` or
+        // `ceg::memory:`, as far as this build has them. An open of the new store moves an SQLite store that stands beside
+        // its folder and can take long, so the GIL is not held: another thread asks `move_under_way()`.
+        let backend = py
+            .detach(|| {
+                runtime.block_on(crate::engine::build_backend(
+                    dsn,
+                    crate::store::HostStoreProfile::Native,
+                ))
+            })
+            .map_err(|e| open_err_to_py(dsn, e))?;
 
         // ciris-keyring: hardware-backed signer where available,
         // SoftwareSigner fallback otherwise. get_platform_signer
@@ -1704,14 +1568,17 @@ impl PyEngine {
                 }
             }
         })?;
+        // v63.12.0 — what was opened says where the key is. A machine with a TPM can have a key
+        // in a file, and until now this line called that one hardware-backed.
+        let in_hardware = matches!(
+            signer.storage_descriptor(),
+            StorageDescriptor::Hardware { .. }
+        );
         tracing::info!(
             signing_key_id = signer_key_id_owned.as_str(),
-            hardware_backed = hardware_available,
-            variant = if hardware_available {
-                "hardware"
-            } else {
-                "software"
-            },
+            hardware_backed = in_hardware,
+            hardware_available,
+            variant = if in_hardware { "hardware" } else { "software" },
             "ciris-persist: signer initialised"
         );
 
@@ -2003,74 +1870,12 @@ impl PyEngine {
             _ => signer,
         };
 
-        // CIRISPersist#848 (I66) — resolve the V145 minter sentinel
-        // to this node's own key, exactly as `Engine::with_signer` does: the
-        // first moment the backend and the signer exist together, before any
-        // read. A survivor aborts the boot. CIRISPersist#580 clause 1 — the
-        // signer's public key may be a device round trip: `py.detach`.
-        {
-            let signer_for_key = signer.clone();
-            // A signer that cannot name itself resolves nothing — and a
-            // sentinel that exists still aborts (fail-secure).
-            // The node's identity-ref, as `Engine::local_derived_key_id` names it
-            // (`LocalSigner::federation_id`); a signer with no local key names
-            // itself by its derived id.
-            let ls_for_key = local_signer.clone();
-            let key: Option<String> = py
-                .detach(|| {
-                    runtime.block_on(async {
-                        match ls_for_key.as_ref() {
-                            Some(ls) => Ok(ls.federation_id().await),
-                            None => crate::signing::federation_key_id_of(&*signer_for_key).await,
-                        }
-                    })
-                })
-                .map_err(|e| {
-                    tracing::warn!(
-                        error = %e,
-                        "the node's key id could not be read from its signer; the backend is not told which node it is"
-                    );
-                })
-                .ok();
-            // v50.0.0 (CIRISPersist#916 review, N1) — tell the backend who
-            // this node is, exactly as the `Engine` constructors do
-            // (`set_backend_node_key_id`): the receive doors' re-wrap, the
-            // device door and every "do I trust this" gate ask the backend's
-            // `node_key_id()`, and a wheel host that never set it answered
-            // them as nobody.
-            if let Some(k) = key.as_deref() {
-                match &backend {
-                    #[cfg(feature = "postgres")]
-                    BackendDispatch::Postgres(pg) => pg.set_node_key_id(k),
-                    #[cfg(feature = "sqlite")]
-                    BackendDispatch::Sqlite(sq) => sq.set_node_key_id(k),
-                }
-            }
-            match &backend {
-                #[cfg(feature = "postgres")]
-                BackendDispatch::Postgres(pg) => {
-                    let pg = pg.clone();
-                    let k = key.clone();
-                    py.detach(|| runtime.block_on(pg.repair_minter_sentinel(k.as_deref())))
-                        .map_err(|e| {
-                            PyRuntimeError::new_err(format!(
-                                "V145 minter sentinel resolution (#848): {e}"
-                            ))
-                        })?;
-                }
-                #[cfg(feature = "sqlite")]
-                BackendDispatch::Sqlite(sq) => {
-                    let sq = sq.clone();
-                    let k = key.clone();
-                    py.detach(|| runtime.block_on(sq.repair_minter_sentinel(k.as_deref())))
-                        .map_err(|e| {
-                            PyRuntimeError::new_err(format!(
-                                "V145 minter sentinel resolution (#848): {e}"
-                            ))
-                        })?;
-                }
-            }
-        }
+        // What every open does with its store, as the Rust constructors do it: the backend learns which node it is, the
+        // minter sentinel is resolved, the genesis is put where none is held and no root was lost. The signer's public key
+        // may be a round trip to a device: off the GIL.
+        let engine = shared_view(backend.clone(), signer.clone(), local_signer.clone())?;
+        py.detach(|| runtime.block_on(engine.start()))
+            .map_err(|e| open_err_to_py(dsn, e))?;
 
         // v62: the boot emission of pending key-grant rows (`emit_dirty_with_local_signer`,
         // `rewrap_own_epochs_to_member_devices`) is deleted: devices mint and sign key grants.
@@ -2099,11 +1904,22 @@ impl PyEngine {
             }
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(_) => None,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(_) => None,
         };
         #[cfg(all(feature = "cirisaudit", feature = "postgres"))]
         if let BackendDispatch::Postgres(pg) = &backend {
             if let Some(signer) = local_signer.as_ref() {
                 pg.set_merkle_signer(Some(signer.clone()));
+            }
+        }
+
+        #[cfg(all(feature = "cirisaudit", feature = "ceg"))]
+        if let BackendDispatch::Ceg(ceg) = &backend {
+            #[allow(unused_imports)] // until the store has its own
+            use on_ceg::AuditOnCeg as _;
+            if let Some(signer) = local_signer.as_ref() {
+                ceg.set_merkle_signer(Some(signer.clone()));
             }
         }
 
@@ -2733,12 +2549,7 @@ impl PyEngine {
         self.ensure_usable()?;
         catch_panic(|| {
             let runtime = self.runtime.clone();
-            let backend = match &self.backend {
-                #[cfg(feature = "postgres")]
-                BackendDispatch::Postgres(b) => crate::engine::BackendDispatch::Postgres(b.clone()),
-                #[cfg(feature = "sqlite")]
-                BackendDispatch::Sqlite(b) => crate::engine::BackendDispatch::Sqlite(b.clone()),
-            };
+            let backend = self.backend.clone();
             let signer = self.signer.clone();
             let local_signer = self.local_signer.clone();
             let engine = shared_view(backend, signer, local_signer)?;
@@ -2870,6 +2681,13 @@ impl PyEngine {
                 let content = match &self.backend {
                     #[cfg(feature = "postgres")]
                     BackendDispatch::Postgres(pg) => {
+                        let backend = pg.clone();
+                        runtime.block_on(async move {
+                            backend.load_or_init_content_kem_identity().await
+                        })
+                    }
+                    #[cfg(feature = "ceg")]
+                    BackendDispatch::Ceg(pg) => {
                         let backend = pg.clone();
                         runtime.block_on(async move {
                             backend.load_or_init_content_kem_identity().await
@@ -3034,6 +2852,25 @@ impl PyEngine {
                             .map_err(|e| PyRuntimeError::new_err(format!("register: {e}")))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        #[allow(unused_imports)] // until the store has its own
+                        use on_ceg::AuditOnCeg as _;
+                        backend
+                            .register_accord_public_key(
+                                &key_id,
+                                &pub_b64,
+                                &algo,
+                                desc.as_deref(),
+                                expires_dt,
+                                added.as_deref(),
+                            )
+                            .await
+                            .map_err(|e| PyRuntimeError::new_err(format!("register: {e}")))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = sq.clone();
@@ -3115,6 +2952,19 @@ impl PyEngine {
             let summary = py.detach(|| match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        let pipeline = IngestPipeline {
+                            backend: &*backend,
+                            canonicalizer: &PythonJsonDumpsCanonicalizer,
+                            scrubber: &*scrubber,
+                            signer_key_id: &signer_key_id,
+                        };
+                        pipeline.receive_and_persist_with(&bytes, verify_mode).await
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         let pipeline = IngestPipeline {
@@ -3217,12 +3067,7 @@ impl PyEngine {
                 None => None,
                 Some(s) => Some(parse_digest32_hex("offered_row_id", s)?),
             };
-            let backend = match &self.backend {
-                #[cfg(feature = "postgres")]
-                BackendDispatch::Postgres(b) => crate::engine::BackendDispatch::Postgres(b.clone()),
-                #[cfg(feature = "sqlite")]
-                BackendDispatch::Sqlite(b) => crate::engine::BackendDispatch::Sqlite(b.clone()),
-            };
+            let backend = self.backend.clone();
             let signer = self.signer.clone();
             let local_signer = self.local_signer.clone();
             let runtime = self.runtime.clone();
@@ -3255,13 +3100,25 @@ impl PyEngine {
     /// Raises `ValueError` for an event that does not decode or is no valid
     /// detection (`edition2_payload_invalid: …`, the V008 shape refusals) and
     /// for a detector that is not an identity-ref.
-    #[pyo3(signature = (event_json, subject = None))]
-    fn detection_draft(&self, event_json: &str, subject: Option<&str>) -> PyResult<String> {
+    ///
+    /// v63.7.0 (CC 2.1): `cohort_scope` (one of the seven) says where the row is
+    /// placed and has no default; `cohort_target` is the group id that `family`,
+    /// `community` and `affiliations` need, and is refused beside the others.
+    #[pyo3(signature = (event_json, cohort_scope, cohort_target = None, subject = None))]
+    fn detection_draft(
+        &self,
+        event_json: &str,
+        cohort_scope: &str,
+        cohort_target: Option<&str>,
+        subject: Option<&str>,
+    ) -> PyResult<String> {
         self.ensure_usable()?;
         catch_panic(|| {
+            let at = crate::ask::produce::BindingScope::of(cohort_scope, cohort_target)
+                .map_err(federation_err_to_py)?;
             let event: crate::derived::DetectionEvent = serde_json::from_str(event_json)
                 .map_err(|e| PyValueError::new_err(format!("DetectionEvent JSON decode: {e}")))?;
-            let draft = crate::derived::detection_row::draft_detection(&event, subject)
+            let draft = crate::derived::detection_row::draft_detection(&event, subject, &at)
                 .map_err(federation_err_to_py)?;
             Ok(draft.to_json().to_string())
         })
@@ -3308,12 +3165,7 @@ impl PyEngine {
             sig_structure,
         };
         catch_panic(|| {
-            let backend = match &self.backend {
-                #[cfg(feature = "postgres")]
-                BackendDispatch::Postgres(b) => crate::engine::BackendDispatch::Postgres(b.clone()),
-                #[cfg(feature = "sqlite")]
-                BackendDispatch::Sqlite(b) => crate::engine::BackendDispatch::Sqlite(b.clone()),
-            };
+            let backend = self.backend.clone();
             let signer = self.signer.clone();
             let local_signer = self.local_signer.clone();
             let runtime = self.runtime.clone();
@@ -3363,12 +3215,7 @@ impl PyEngine {
             // v62.0.0 (WD-fix3) — through the Engine's door: the door's own
             // descent step then evicts under the Engine's bytes plane (which
             // retracts this node's holding claims).
-            let backend = match &self.backend {
-                #[cfg(feature = "postgres")]
-                BackendDispatch::Postgres(b) => crate::engine::BackendDispatch::Postgres(b.clone()),
-                #[cfg(feature = "sqlite")]
-                BackendDispatch::Sqlite(b) => crate::engine::BackendDispatch::Sqlite(b.clone()),
-            };
+            let backend = self.backend.clone();
             let engine = shared_view(backend, self.signer.clone(), self.local_signer.clone())?;
             let runtime = self.runtime.clone();
             let statement = statement.to_vec();
@@ -3405,12 +3252,7 @@ impl PyEngine {
             // v62.0.0 (WD-fix3) — through the Engine's door: the door's own
             // descent step then evicts under the Engine's bytes plane (which
             // retracts this node's holding claims).
-            let backend = match &self.backend {
-                #[cfg(feature = "postgres")]
-                BackendDispatch::Postgres(b) => crate::engine::BackendDispatch::Postgres(b.clone()),
-                #[cfg(feature = "sqlite")]
-                BackendDispatch::Sqlite(b) => crate::engine::BackendDispatch::Sqlite(b.clone()),
-            };
+            let backend = self.backend.clone();
             let engine = shared_view(backend, self.signer.clone(), self.local_signer.clone())?;
             let runtime = self.runtime.clone();
             let statement = statement.to_vec();
@@ -4363,6 +4205,21 @@ impl PyEngine {
                             .await
                         })
                     }
+                    #[cfg(feature = "ceg")]
+                    BackendDispatch::Ceg(pg) => {
+                        let backend = pg.clone();
+                        runtime.block_on(async move {
+                            crate::federation::key_grant::publish_self_occurrence_with_local_signer(
+                                backend.as_ref(),
+                                &local,
+                                &identity,
+                                &class,
+                                valid_until,
+                                None,
+                            )
+                            .await
+                        })
+                    }
                     #[cfg(feature = "sqlite")]
                     BackendDispatch::Sqlite(sq) => {
                         let backend = sq.clone();
@@ -4401,6 +4258,13 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        crate::federation::is_canonical_effective(backend.as_ref(), &key_id).await
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         crate::federation::is_canonical_effective(backend.as_ref(), &key_id).await
@@ -4460,6 +4324,18 @@ impl PyEngine {
                         .await
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        crate::federation::has_accord_conferred_role(
+                            backend.as_ref(),
+                            &key_id,
+                            &role,
+                        )
+                        .await
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = sq.clone();
@@ -4504,6 +4380,16 @@ impl PyEngine {
                             .await
                         })
                     }
+                    #[cfg(feature = "ceg")]
+                    BackendDispatch::Ceg(pg) => {
+                        let backend = pg.clone();
+                        runtime.block_on(async move {
+                            crate::federation::edition2::genesis::accord_roster_now(
+                                backend.as_ref(),
+                            )
+                            .await
+                        })
+                    }
                     #[cfg(feature = "sqlite")]
                     BackendDispatch::Sqlite(sq) => {
                         let backend = sq.clone();
@@ -4536,6 +4422,14 @@ impl PyEngine {
                 .detach(move || match &self.backend {
                     #[cfg(feature = "postgres")]
                     BackendDispatch::Postgres(pg) => {
+                        let backend = pg.clone();
+                        runtime.block_on(async move {
+                            crate::federation::admission::canonical_servers_by_seats(&*backend)
+                                .await
+                        })
+                    }
+                    #[cfg(feature = "ceg")]
+                    BackendDispatch::Ceg(pg) => {
                         let backend = pg.clone();
                         runtime.block_on(async move {
                             crate::federation::admission::canonical_servers_by_seats(&*backend)
@@ -4588,6 +4482,16 @@ impl PyEngine {
                             .await
                         })
                     }
+                    #[cfg(feature = "ceg")]
+                    BackendDispatch::Ceg(pg) => {
+                        let backend = pg.clone();
+                        runtime.block_on(async move {
+                            crate::federation::edition2::genesis::canonical_bootstrap_hints_of(
+                                backend.as_ref(),
+                            )
+                            .await
+                        })
+                    }
                     #[cfg(feature = "sqlite")]
                     BackendDispatch::Sqlite(sq) => {
                         let backend = sq.clone();
@@ -4622,6 +4526,16 @@ impl PyEngine {
                 .detach(move || match &self.backend {
                     #[cfg(feature = "postgres")]
                     BackendDispatch::Postgres(pg) => {
+                        let backend = pg.clone();
+                        runtime.block_on(async move {
+                            crate::federation::FederationDirectory::list_canonical_withdrawals(
+                                backend.as_ref(),
+                            )
+                            .await
+                        })
+                    }
+                    #[cfg(feature = "ceg")]
+                    BackendDispatch::Ceg(pg) => {
                         let backend = pg.clone();
                         runtime.block_on(async move {
                             crate::federation::FederationDirectory::list_canonical_withdrawals(
@@ -4694,12 +4608,7 @@ impl PyEngine {
                     PyValueError::new_err(format!("attestation_evidence JSON decode: {e}"))
                 })?),
             };
-            let backend = match &self.backend {
-                #[cfg(feature = "postgres")]
-                BackendDispatch::Postgres(b) => crate::engine::BackendDispatch::Postgres(b.clone()),
-                #[cfg(feature = "sqlite")]
-                BackendDispatch::Sqlite(b) => crate::engine::BackendDispatch::Sqlite(b.clone()),
-            };
+            let backend = self.backend.clone();
             let signer = self.signer.clone();
             let local_signer = self.local_signer.clone();
             let runtime = self.runtime.clone();
@@ -4730,6 +4639,24 @@ impl PyEngine {
                     runtime.block_on(async move {
                         use crate::federation::FederationDirectory;
                         let opt = <PostgresBackend as FederationDirectory>::lookup_public_key(
+                            &backend, &key_id,
+                        )
+                        .await
+                        .map_err(federation_err_to_py)?;
+                        match opt {
+                            None => Ok(None),
+                            Some(rec) => Ok(Some(serde_json::to_string(&rec).map_err(|e| {
+                                PyRuntimeError::new_err(format!("KeyRecord JSON encode: {e}"))
+                            })?)),
+                        }
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::federation::FederationDirectory;
+                        let opt = <crate::store::ceg::CegBackend as FederationDirectory>::lookup_public_key(
                             &backend, &key_id,
                         )
                         .await
@@ -4943,6 +4870,12 @@ impl PyEngine {
                     runtime
                         .block_on(async move { attestation_query_page_json(&*backend, &q).await })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime
+                        .block_on(async move { attestation_query_page_json(&*backend, &q).await })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = sq.clone();
@@ -4965,6 +4898,20 @@ impl PyEngine {
             py.detach(|| match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::federation::FederationDirectory;
+                        let peers = backend
+                            .list_consent_peers(&node_key_id)
+                            .await
+                            .map_err(federation_err_to_py)?;
+                        serde_json::to_string(&peers).map_err(|e| {
+                            PyRuntimeError::new_err(format!("Vec<String> JSON encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::federation::FederationDirectory;
@@ -5004,6 +4951,20 @@ impl PyEngine {
             py.detach(|| match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::federation::FederationDirectory;
+                        let rows = backend
+                            .revocations_for(&revoked_key_id)
+                            .await
+                            .map_err(federation_err_to_py)?;
+                        serde_json::to_string(&rows).map_err(|e| {
+                            PyRuntimeError::new_err(format!("Vec<Revocation> JSON encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::federation::FederationDirectory;
@@ -5071,6 +5032,8 @@ impl PyEngine {
                     match &self.backend {
                         #[cfg(feature = "postgres")]
                         BackendDispatch::Postgres(pg) => dispatch!(pg),
+                        #[cfg(feature = "ceg")]
+                        BackendDispatch::Ceg(pg) => dispatch!(pg),
                         #[cfg(feature = "sqlite")]
                         BackendDispatch::Sqlite(sq) => dispatch!(sq),
                     }
@@ -5103,6 +5066,8 @@ impl PyEngine {
                     match &self.backend {
                         #[cfg(feature = "postgres")]
                         BackendDispatch::Postgres(pg) => dispatch!(pg),
+                        #[cfg(feature = "ceg")]
+                        BackendDispatch::Ceg(pg) => dispatch!(pg),
                         #[cfg(feature = "sqlite")]
                         BackendDispatch::Sqlite(sq) => dispatch!(sq),
                     }
@@ -5156,6 +5121,18 @@ impl PyEngine {
             py.detach(|| match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    let (reason, delegation) = (reason.clone(), delegation.clone());
+                    runtime.block_on(async move {
+                        use crate::federation::FederationDirectory;
+                        backend
+                            .remove_peer_record(&key_id, hard, &reason, delegation.as_deref())
+                            .await
+                            .map_err(federation_err_to_py)
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     let (reason, delegation) = (reason.clone(), delegation.clone());
                     runtime.block_on(async move {
@@ -5268,6 +5245,15 @@ impl PyEngine {
                                 .map_err(federation_err_to_py)
                         })?
                     }
+                    #[cfg(feature = "ceg")]
+                    BackendDispatch::Ceg(pg) => {
+                        let backend = pg.clone();
+                        runtime.block_on(async move {
+                            crate::federation::edition2::genesis::genesis_statements(&*backend)
+                                .await
+                                .map_err(federation_err_to_py)
+                        })?
+                    }
                     #[cfg(feature = "sqlite")]
                     BackendDispatch::Sqlite(sq) => {
                         let backend = sq.clone();
@@ -5365,6 +5351,22 @@ impl PyEngine {
                             .await
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::store::Backend;
+                        // As `Engine::delete_traces_for_agent_id_hash`.
+                        crate::ask::blobs::drop_trace_bodies_of(backend.as_ref(), &agent_id_hash)
+                            .await
+                            .map_err(|e| {
+                                crate::store::Error::Backend(format!("erasing trace bodies: {e}"))
+                            })?;
+                        backend
+                            .delete_traces_for_agent_id_hash(&agent_id_hash)
+                            .await
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = sq.clone();
@@ -5438,6 +5440,20 @@ impl PyEngine {
                 .detach(move || match &self.backend {
                     #[cfg(feature = "postgres")]
                     BackendDispatch::Postgres(pg) => {
+                        let backend = pg.clone();
+                        runtime.block_on(async move {
+                            use crate::store::Backend;
+                            backend
+                                .fetch_trace_events_page(
+                                    after_event_id,
+                                    limit,
+                                    agent_filter.as_deref(),
+                                )
+                                .await
+                        })
+                    }
+                    #[cfg(feature = "ceg")]
+                    BackendDispatch::Ceg(pg) => {
                         let backend = pg.clone();
                         runtime.block_on(async move {
                             use crate::store::Backend;
@@ -5540,6 +5556,16 @@ impl PyEngine {
                             .await
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::store::Backend;
+                        backend
+                            .evict_fountain_content_hard_delete(&content_id, &corpus_kind)
+                            .await
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = sq.clone();
@@ -5584,6 +5610,14 @@ impl PyEngine {
                 match &self.backend {
                     #[cfg(feature = "postgres")]
                     BackendDispatch::Postgres(pg) => {
+                        let backend = pg.clone();
+                        runtime.block_on(async move {
+                            use crate::store::Backend;
+                            backend.list_held_fountain_content(&publisher).await
+                        })
+                    }
+                    #[cfg(feature = "ceg")]
+                    BackendDispatch::Ceg(pg) => {
                         let backend = pg.clone();
                         runtime.block_on(async move {
                             use crate::store::Backend;
@@ -5713,6 +5747,22 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::read::ReadEngine;
+                        let scope =
+                            Self::resolve_scope(dispatch, signer, caller_occurrence_key_id).await?;
+                        let page = backend
+                            .list_trace_summaries(filter, cursor, limit, scope)
+                            .await
+                            .map_err(read_err_to_py)?;
+                        serde_json::to_string(&page).map_err(|e| {
+                            PyRuntimeError::new_err(format!("TraceListPage encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = sq.clone();
@@ -5751,6 +5801,29 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::read::ReadEngine;
+                        let scope = Self::resolve_scope(
+                            dispatch.clone(),
+                            signer.clone(),
+                            caller_occurrence_key_id.clone(),
+                        )
+                        .await?;
+                        let opt = backend
+                            .get_trace_summary(&trace_id, scope)
+                            .await
+                            .map_err(read_err_to_py)?;
+                        match opt {
+                            None => Ok(None),
+                            Some(s) => Ok(Some(serde_json::to_string(&s).map_err(|e| {
+                                PyRuntimeError::new_err(format!("TraceSummary encode: {e}"))
+                            })?)),
+                        }
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::read::ReadEngine;
@@ -5819,6 +5892,29 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::read::ReadEngine;
+                        let scope = Self::resolve_scope(
+                            dispatch.clone(),
+                            signer.clone(),
+                            caller_occurrence_key_id.clone(),
+                        )
+                        .await?;
+                        let opt = backend
+                            .get_trace_detail(&trace_id, scope)
+                            .await
+                            .map_err(read_err_to_py)?;
+                        match opt {
+                            None => Ok(None),
+                            Some(d) => Ok(Some(serde_json::to_string(&d).map_err(|e| {
+                                PyRuntimeError::new_err(format!("TraceDetail encode: {e}"))
+                            })?)),
+                        }
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::read::ReadEngine;
@@ -5922,6 +6018,26 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::read::ReadEngine;
+                        let scope = Self::resolve_scope(
+                            dispatch.clone(),
+                            signer.clone(),
+                            caller_occurrence_key_id.clone(),
+                        )
+                        .await?;
+                        let page = backend
+                            .list_tasks(filter, cursor, limit, scope)
+                            .await
+                            .map_err(read_err_to_py)?;
+                        serde_json::to_string(&page).map_err(|e| {
+                            PyRuntimeError::new_err(format!("TaskListPage encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = sq.clone();
@@ -5982,6 +6098,26 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::read::ReadEngine;
+                        let scope = Self::resolve_scope(
+                            dispatch.clone(),
+                            signer.clone(),
+                            caller_occurrence_key_id.clone(),
+                        )
+                        .await?;
+                        let page = backend
+                            .list_attestations(filter, cursor, limit, scope)
+                            .await
+                            .map_err(read_err_to_py)?;
+                        serde_json::to_string(&page).map_err(|e| {
+                            PyRuntimeError::new_err(format!("AttestationListPage encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::read::ReadEngine;
@@ -6071,6 +6207,26 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::read::ReadEngine;
+                        let scope = Self::resolve_scope(
+                            dispatch.clone(),
+                            signer.clone(),
+                            caller_occurrence_key_id.clone(),
+                        )
+                        .await?;
+                        let page = backend
+                            .list_attestations_for(&target, cursor, limit, scope)
+                            .await
+                            .map_err(read_err_to_py)?;
+                        serde_json::to_string(&page).map_err(|e| {
+                            PyRuntimeError::new_err(format!("AttestationListPage encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = sq.clone();
@@ -6121,6 +6277,26 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::read::ReadEngine;
+                        let scope = Self::resolve_scope(
+                            dispatch.clone(),
+                            signer.clone(),
+                            caller_occurrence_key_id.clone(),
+                        )
+                        .await?;
+                        let page = backend
+                            .list_revocations(filter, cursor, limit, scope)
+                            .await
+                            .map_err(read_err_to_py)?;
+                        serde_json::to_string(&page).map_err(|e| {
+                            PyRuntimeError::new_err(format!("RevocationListPage encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::read::ReadEngine;
@@ -6200,6 +6376,23 @@ impl PyEngine {
                             .map_err(read_err_to_py)
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::read::ReadEngine;
+                        let scope = Self::resolve_scope(
+                            dispatch.clone(),
+                            signer.clone(),
+                            caller_occurrence_key_id.clone(),
+                        )
+                        .await?;
+                        backend
+                            .count_traces(filter, scope)
+                            .await
+                            .map_err(read_err_to_py)
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = sq.clone();
@@ -6248,6 +6441,23 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        let opt = backend
+                            .recall_secret(&uuid, purpose, accessor, decrypt)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        match opt {
+                            None => Ok(None),
+                            Some(r) => Ok(Some(serde_json::to_string(&r).map_err(|e| {
+                                PyRuntimeError::new_err(format!("SecretRecallResult encode: {e}"))
+                            })?)),
+                        }
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::secrets::SecretsService;
@@ -6316,6 +6526,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        let refs = backend
+                            .list_stored_secrets(limit, filter)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&refs).map_err(|e| {
+                            PyRuntimeError::new_err(format!("Vec<SecretReference> encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -6346,6 +6570,17 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        backend
+                            .forget_secret(&uuid, accessor)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::secrets::SecretsService;
@@ -6425,6 +6660,24 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        let (filtered, refs) = backend
+                            .process_incoming_text(&text, &smi, accessor)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        let body = serde_json::json!({
+                            "filtered_text": filtered,
+                            "refs": refs,
+                        });
+                        serde_json::to_string(&body).map_err(|e| {
+                            PyRuntimeError::new_err(format!("process_incoming_text encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::secrets::SecretsService;
@@ -6529,6 +6782,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        let outcome = backend
+                            .store_detected_secret(payload, accessor)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        encode_secret_claim_result(outcome).map_err(|e| {
+                            PyRuntimeError::new_err(format!("store_detected_secret encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -6587,6 +6854,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        let out = backend
+                            .decapsulate_secrets_in_parameters(&action_type, action_params, ctx)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&out).map_err(|e| {
+                            PyRuntimeError::new_err(format!("decapsulate encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -6617,6 +6898,17 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        backend
+                            .encrypt(&pt)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::secrets::SecretsService;
@@ -6661,6 +6953,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        backend
+                            .decrypt(&ct)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -6687,6 +6990,20 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        let cfg = backend
+                            .get_filter_config()
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&cfg).map_err(|e| {
+                            PyRuntimeError::new_err(format!("FilterConfig encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::secrets::SecretsService;
@@ -6748,6 +7065,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        let res = backend
+                            .update_filter_config(req, accessor)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&res).map_err(|e| {
+                            PyRuntimeError::new_err(format!("FilterUpdateResult encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -6777,6 +7108,20 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        let s = backend
+                            .get_service_stats()
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&s).map_err(|e| {
+                            PyRuntimeError::new_err(format!("SecretsServiceStats encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::secrets::SecretsService;
@@ -6827,6 +7172,20 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        let res = backend
+                            .reencrypt_all(key_ref, accessor)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&res).map_err(|e| {
+                            PyRuntimeError::new_err(format!("RotationResult encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::secrets::SecretsService;
@@ -6897,6 +7256,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        let r = backend
+                            .rotate_master_key(new_master, accessor)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&r).map_err(|e| {
+                            PyRuntimeError::new_err(format!("MasterKeyRef encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -6934,6 +7307,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        backend
+                            .test_encryption()
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -6962,6 +7346,20 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::secrets::SecretsService;
+                        let r = backend
+                            .migrate_to_hardware_key(accessor)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&r).map_err(|e| {
+                            PyRuntimeError::new_err(format!("MasterKeyRef encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::secrets::SecretsService;
@@ -7047,6 +7445,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::graph::GraphService;
+                        backend
+                            .upsert_node(node, expected_version, bulk_import)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::graph::sqlite::SqliteGraphBackend::new(sq.conn_handle());
@@ -7083,6 +7492,17 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::graph::GraphService;
+                        backend
+                            .upsert_edge(edge, bulk_import)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::graph::GraphService;
@@ -7135,6 +7555,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::graph::GraphService;
+                        backend
+                            .delete_node(&node_id, scope, hard)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::graph::sqlite::SqliteGraphBackend::new(sq.conn_handle());
@@ -7168,6 +7599,23 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::graph::GraphService;
+                        let opt = backend
+                            .get_node(&node_id, scope)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        match opt {
+                            None => Ok(None),
+                            Some(n) => Ok(Some(serde_json::to_string(&n).map_err(|e| {
+                                PyRuntimeError::new_err(format!("GraphNode encode: {e}"))
+                            })?)),
+                        }
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::graph::GraphService;
@@ -7247,6 +7695,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::graph::GraphService;
+                        let edges = backend
+                            .get_edges_for_node(&node_id, scope, direction, rel_filter.as_deref())
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&edges).map_err(|e| {
+                            PyRuntimeError::new_err(format!("Vec<GraphEdge> encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::graph::sqlite::SqliteGraphBackend::new(sq.conn_handle());
@@ -7302,6 +7764,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::graph::GraphService;
+                        let page = backend
+                            .query_nodes(filter, cursor, limit)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&page).map_err(|e| {
+                            PyRuntimeError::new_err(format!("NodeListPage encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::graph::sqlite::SqliteGraphBackend::new(sq.conn_handle());
@@ -7342,6 +7818,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::graph::GraphService;
+                        backend
+                            .count_nodes(filter)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::graph::sqlite::SqliteGraphBackend::new(sq.conn_handle());
@@ -7369,6 +7856,17 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::graph::GraphService;
+                        backend
+                            .count_edges(scope_parsed)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::graph::GraphService;
@@ -7418,6 +7916,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::graph::GraphService;
+                        let map = backend
+                            .count_nodes_by_type(scope_parsed)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&map).map_err(|e| {
+                            PyRuntimeError::new_err(format!("count_nodes_by_type encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::graph::sqlite::SqliteGraphBackend::new(sq.conn_handle());
@@ -7432,6 +7944,203 @@ impl PyEngine {
                         })
                     })
                 }
+            })
+        })
+    }
+
+    // ── v63.8.0 — an agent's durable records, and its graph over them ──
+    //
+    // `Engine`'s verbs of the same names (`src/engine/agent_doors.rs`). An
+    // agent that runs in several places, each with its own store, has what one
+    // of them keeps in all of them.
+
+    /// v63.8.0 (CC 3.3.6, CC 4.4.3.16) — **put a node the agent keeps** into its
+    /// graph, and into its records: it comes to every place the agent runs in.
+    /// `node_json` and `expected_version` as for `cirisgraph_upsert_node`; an
+    /// attribute that is missing is taken away.
+    ///
+    /// Returns JSON `{"version": int, "recorded": bool, "reason"?: str}`: the
+    /// node's version now, and whether a record says so. Where none can be made
+    /// the node is on this node only, and `reason` says why: `not_an_agent`,
+    /// `agent_without_owner`, `key_record_ended`, `waiting`, `too_large`,
+    /// `newer_form`.
+    ///
+    /// Raises `Conflict` where the node has changed since it was read, here or
+    /// in another place (the graph then has the change): read it and put it
+    /// again. `ValueError` for JSON that is no node.
+    #[cfg(feature = "cirisgraph")]
+    fn agent_graph_put_node(
+        &self,
+        py: Python<'_>,
+        node_json: &str,
+        expected_version: i32,
+    ) -> PyResult<String> {
+        self.ensure_usable()?;
+        catch_panic(|| {
+            let node: crate::graph::GraphNode = serde_json::from_str(node_json)
+                .map_err(|e| PyValueError::new_err(format!("GraphNode decode: {e}")))?;
+            let put = self.on_agent_records(py, |engine| async move {
+                engine.agent_graph_put_node(node, expected_version).await
+            })?;
+            to_json(&put)
+        })
+    }
+
+    /// v63.8.0 (CC 3.3.6, CC 4.4.3.16) — **put an edge between nodes the agent
+    /// keeps** into its graph and its records. An edge that has a record stays
+    /// as it is. Its id becomes a UUID, one in every place and in either kind of
+    /// store: any other id is mapped to one, as `run_legacy_graph_migration`
+    /// maps them.
+    ///
+    /// Returns JSON as `agent_graph_put_node` (its `version` is 0). With the
+    /// `reason` `node_forgotten` the edge is not written at all: the agent has
+    /// forgotten one of its nodes. `ValueError` for JSON that is no edge.
+    #[cfg(feature = "cirisgraph")]
+    fn agent_graph_put_edge(&self, py: Python<'_>, edge_json: &str) -> PyResult<String> {
+        self.ensure_usable()?;
+        catch_panic(|| {
+            let edge: crate::graph::GraphEdge = serde_json::from_str(edge_json)
+                .map_err(|e| PyValueError::new_err(format!("GraphEdge decode: {e}")))?;
+            let put = self.on_agent_records(py, |engine| async move {
+                engine.agent_graph_put_edge(edge).await
+            })?;
+            to_json(&put)
+        })
+    }
+
+    /// v63.8.0 (CC 2.4.1.1) — **forget a node** of the agent's with its edges:
+    /// the content goes from every place the agent runs in, with whatever was
+    /// written of the node there without knowing. Whether there was anything.
+    ///
+    /// Raises `ValueError` (`agent_without_owner: …`, `key_record_ended: …`)
+    /// where the node has a record and this place cannot sign for the agent
+    /// now: then nothing is forgotten, and the host asks again.
+    #[cfg(feature = "cirisgraph")]
+    fn agent_graph_forget_node(
+        &self,
+        py: Python<'_>,
+        node_id: &str,
+        scope: &str,
+    ) -> PyResult<bool> {
+        self.ensure_usable()?;
+        catch_panic(|| {
+            let scope = crate::graph::GraphScope::from_sql_str(scope)
+                .ok_or_else(|| PyValueError::new_err(format!("unknown scope: {scope}")))?;
+            self.on_agent_records(py, |engine| async move {
+                engine.agent_graph_forget_node(node_id, scope).await
+            })
+        })
+    }
+
+    /// v63.8.0 (CC 3.3.6, CC 4.4.3.16) — **bring the agent's graph on this node
+    /// to its records**: what other places wrote and forgot since the last call.
+    /// It also gives the agent's other keys the keys of the records they lack.
+    /// The host calls it when rows came in, or every few seconds, and again at
+    /// once while `more`. With `full` every record is looked at: when the host
+    /// starts, and some time after a call with `failed`.
+    ///
+    /// Returns JSON `{"shown", "deleted", "taken_over", "unrecorded", "sealed",
+    /// "given", "of_another_owner", "places", "keyless", "failed": int, "more":
+    /// bool, "nodes":
+    /// [{"scope", "node_id"}], "agent"?: str, "not_ready"?: str}`. `nodes` are
+    /// those it wrote or deleted: what the host keeps of one it reads again.
+    /// `agent` is the agent whose records these are: a host that has not put the
+    /// nodes it keeps as this one puts them all again. `not_ready` says why
+    /// nothing was read, with the words of `agent_graph_put_node`'s `reason`.
+    /// `of_another_owner` counts what went because the agent has another owner now:
+    /// what the host kept of the agent's elsewhere goes too.
+    #[cfg(feature = "cirisgraph")]
+    #[pyo3(signature = (full = false))]
+    fn agent_graph_sync(&self, py: Python<'_>, full: bool) -> PyResult<String> {
+        self.ensure_usable()?;
+        catch_panic(|| {
+            let done =
+                self.on_agent_records(
+                    py,
+                    |engine| async move { engine.agent_graph_sync(full).await },
+                )?;
+            to_json(&done)
+        })
+    }
+
+    /// v63.8.0 (CC 3.3.6, CC 4.4.3.16) — **write a record of the agent's that is
+    /// no node or edge**, under a `name` of the host's own, over the versions
+    /// that count. Those must be exactly `expect`, the `row` of each head
+    /// `agent_record_read` gave: none for a record that is new. Returns the
+    /// row's id (64 hex).
+    ///
+    /// Raises `Conflict` (`agent_record_changed: …`) where other versions count
+    /// here. `ValueError`: `not_an_agent: …`, `agent_without_owner: …`,
+    /// `key_record_ended: …`; `agent_record_too_large: …`;
+    /// `agent_record_name: …` for a name that begins with `graph/`. `Waiting`
+    /// where it cannot be told yet who the engine writes as.
+    #[cfg(feature = "cirisgraph")]
+    fn agent_record_put(
+        &self,
+        py: Python<'_>,
+        name: &str,
+        content: &[u8],
+        expect: Vec<String>,
+    ) -> PyResult<String> {
+        self.ensure_usable()?;
+        catch_panic(|| {
+            let expect = expect
+                .iter()
+                .map(|r| {
+                    parse_digest32_hex("expect", r).map(crate::federation::edition2::names::RowId)
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            let row = self.on_agent_records(py, |engine| async move {
+                engine.agent_record_put(name, content, &expect).await
+            })?;
+            Ok(row.hex())
+        })
+    }
+
+    /// v63.8.0 (CC 3.3.6) — **what this node knows of a record of the agent's**,
+    /// as of the last `agent_graph_sync`.
+    ///
+    /// Returns JSON `{"standing": str, "heads": [{"row": hex, "signer": str,
+    /// "asserted_at_ms": int, "content_b64": str}]}`. The heads are the versions
+    /// that count, in the order of their row ids: several where two places wrote
+    /// without knowing of each other. `standing` is `counts` where there are
+    /// any, `forgotten`, `void` (what was written of it is not held good) or
+    /// `unknown` (there is none here, or what counts is still to come).
+    #[cfg(feature = "cirisgraph")]
+    fn agent_record_read(&self, py: Python<'_>, name: &str) -> PyResult<String> {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        self.ensure_usable()?;
+        catch_panic(|| {
+            let read =
+                self.on_agent_records(
+                    py,
+                    |engine| async move { engine.agent_record_read(name).await },
+                )?;
+            let head = |v: &crate::ask::agent_records::Version| {
+                serde_json::json!({
+                    "row": v.row.hex(),
+                    "signer": v.signer,
+                    "asserted_at_ms": v.asserted_at_ms,
+                    "content_b64": B64.encode(&v.content),
+                })
+            };
+            let heads: Vec<_> = read.heads.iter().map(head).collect();
+            Ok(serde_json::json!({"standing": read.standing.token(), "heads": heads}).to_string())
+        })
+    }
+
+    /// v63.8.0 (CC 2.4.1.1) — **forget a record of the agent's that is no node
+    /// or edge**: its content goes from every place the agent runs in, with
+    /// whatever was written of it there without knowing. Whether there was
+    /// anything. It can be written again, over nothing.
+    ///
+    /// Raises `ValueError` and `Waiting` as `agent_record_put`.
+    #[cfg(feature = "cirisgraph")]
+    fn agent_record_forget(&self, py: Python<'_>, name: &str) -> PyResult<bool> {
+        self.ensure_usable()?;
+        catch_panic(|| {
+            self.on_agent_records(py, |engine| async move {
+                engine.agent_record_forget(name).await
             })
         })
     }
@@ -7545,6 +8254,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::audit::AuditService;
+                        backend
+                            .record_entry(entry)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::audit::sqlite::SqliteAuditBackend::new(sq.conn_handle());
@@ -7597,6 +8317,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::audit::AuditService;
+                        let page = backend
+                            .list_entries(filter, cursor, limit)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&page).map_err(|e| {
+                            PyRuntimeError::new_err(format!("AuditListPage encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::audit::sqlite::SqliteAuditBackend::new(sq.conn_handle());
@@ -7633,6 +8367,20 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::audit::AuditService;
+                        let verif = backend
+                            .verify_chain(&tenant_id, from_sequence, to_sequence)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&verif).map_err(|e| {
+                            PyRuntimeError::new_err(format!("ChainVerification encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::audit::AuditService;
@@ -7809,6 +8557,15 @@ impl PyEngine {
                                 .map_err(federation_err_to_py)
                         })?
                     }
+                    #[cfg(feature = "ceg")]
+                    BackendDispatch::Ceg(pg) => {
+                        let backend = pg.clone();
+                        runtime.block_on(async move {
+                            crate::federation::admission::owner_of(&*backend, &key_id)
+                                .await
+                                .map_err(federation_err_to_py)
+                        })?
+                    }
                     #[cfg(feature = "sqlite")]
                     BackendDispatch::Sqlite(sq) => {
                         let backend = sq.clone();
@@ -7850,6 +8607,17 @@ impl PyEngine {
                 let pos = match &self.backend {
                     #[cfg(feature = "postgres")]
                     BackendDispatch::Postgres(pg) => {
+                        let backend = pg.clone();
+                        runtime.block_on(async move {
+                            use crate::audit::AuditService;
+                            backend
+                                .next_chain_position(&tenant_id)
+                                .await
+                                .map_err(audit_err_to_py)
+                        })?
+                    }
+                    #[cfg(feature = "ceg")]
+                    BackendDispatch::Ceg(pg) => {
                         let backend = pg.clone();
                         runtime.block_on(async move {
                             use crate::audit::AuditService;
@@ -7903,6 +8671,20 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::telemetry::TelemetryService;
+                        let outcome = backend
+                            .consolidate_period(req)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&outcome).map_err(|e| {
+                            PyRuntimeError::new_err(format!("ConsolidationOutcome encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::telemetry::TelemetryService;
@@ -7970,6 +8752,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::telemetry::TelemetryService;
+                        backend
+                            .prune_summaries(level, &tenant_id, before)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -8005,6 +8798,22 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::telemetry::TelemetryService;
+                        let outcome = backend
+                            .consolidate_tasks(req)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&outcome).map_err(|e| {
+                            PyRuntimeError::new_err(format!(
+                                "TypedConsolidationOutcome encode: {e}"
+                            ))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::telemetry::TelemetryService;
@@ -8067,6 +8876,22 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::telemetry::TelemetryService;
+                        let outcome = backend
+                            .consolidate_conversations(req)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&outcome).map_err(|e| {
+                            PyRuntimeError::new_err(format!(
+                                "TypedConsolidationOutcome encode: {e}"
+                            ))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -8114,6 +8939,22 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::telemetry::TelemetryService;
+                        let outcome = backend
+                            .consolidate_traces(req)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&outcome).map_err(|e| {
+                            PyRuntimeError::new_err(format!(
+                                "TypedConsolidationOutcome encode: {e}"
+                            ))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -8147,6 +8988,22 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::telemetry::TelemetryService;
+                        let outcome = backend
+                            .consolidate_audit(req)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&outcome).map_err(|e| {
+                            PyRuntimeError::new_err(format!(
+                                "TypedConsolidationOutcome encode: {e}"
+                            ))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::telemetry::TelemetryService;
@@ -8232,6 +9089,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::telemetry::TelemetryService;
+                        let rows = backend
+                            .query_summary_nodes(&node_type, level, &tenant_id, from, to)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&rows).map_err(|e| {
+                            PyRuntimeError::new_err(format!("query_summary_nodes encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -8268,6 +9139,17 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::incident::IncidentService;
+                        backend
+                            .record_incident(inc)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::incident::IncidentService;
@@ -8317,6 +9199,20 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::incident::IncidentService;
+                        let page = backend
+                            .list_incidents(filter, cursor, limit)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&page).map_err(|e| {
+                            PyRuntimeError::new_err(format!("IncidentListPage encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::incident::IncidentService;
@@ -8390,6 +9286,21 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        // UFCS — PostgresBackend has a Phase-3
+                        // `Backend::upsert_task` placeholder; disambiguate
+                        // to the concrete TaskService impl here.
+                        let outcome = crate::tasks::TaskService::upsert_task(&*backend, task)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&outcome).map_err(|e| {
+                            PyRuntimeError::new_err(format!("TaskUpsertOutcome encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::tasks::sqlite::SqliteTaskBackend::new(sq.conn_handle());
@@ -8419,6 +9330,23 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::tasks::TaskService;
+                        let row = backend
+                            .get_task(&task_id)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        match row {
+                            None => Ok(None),
+                            Some(t) => Ok(Some(serde_json::to_string(&t).map_err(|e| {
+                                PyRuntimeError::new_err(format!("Task encode: {e}"))
+                            })?)),
+                        }
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::tasks::TaskService;
@@ -8492,6 +9420,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::tasks::TaskService;
+                        let page =
+                            crate::tasks::TaskService::list_tasks(&*backend, filter, cursor, limit)
+                                .await
+                                .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&page).map_err(|e| {
+                            PyRuntimeError::new_err(format!("TaskListPage encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::tasks::sqlite::SqliteTaskBackend::new(sq.conn_handle());
@@ -8549,6 +9491,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::tasks::TaskService;
+                        backend
+                            .update_task_status(&task_id, status, outcome)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::tasks::sqlite::SqliteTaskBackend::new(sq.conn_handle());
@@ -8577,6 +9530,23 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        // UFCS — PostgresBackend has a Phase-3
+                        // `Backend::try_claim_shared_task` placeholder;
+                        // disambiguate to the concrete TaskService impl
+                        // here.
+                        let outcome =
+                            crate::tasks::TaskService::try_claim_shared_task(&*backend, task)
+                                .await
+                                .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        encode_claim_result(outcome).map_err(|e| {
+                            PyRuntimeError::new_err(format!("ClaimResult encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         // UFCS — PostgresBackend has a Phase-3
@@ -8632,6 +9602,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::tasks::TaskService;
+                        backend
+                            .delete_task(&task_id)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::tasks::sqlite::SqliteTaskBackend::new(sq.conn_handle());
@@ -8678,6 +9659,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::thoughts::ThoughtService;
+                        backend
+                            .upsert_thought(thought)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -8705,6 +9697,23 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::thoughts::ThoughtService;
+                        let row = backend
+                            .get_thought(&thought_id)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        match row {
+                            None => Ok(None),
+                            Some(t) => Ok(Some(serde_json::to_string(&t).map_err(|e| {
+                                PyRuntimeError::new_err(format!("Thought encode: {e}"))
+                            })?)),
+                        }
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::thoughts::ThoughtService;
@@ -8779,6 +9788,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::thoughts::ThoughtService;
+                        let page = backend
+                            .list_thoughts(filter, cursor, limit)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&page).map_err(|e| {
+                            PyRuntimeError::new_err(format!("ThoughtListPage encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -8837,6 +9860,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::thoughts::ThoughtService;
+                        backend
+                            .update_thought_status(&thought_id, status, final_action)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -8878,6 +9912,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::thoughts::ThoughtService;
+                        backend
+                            .delete_thought(&thought_id)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -8907,6 +9952,20 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::thoughts::ThoughtService;
+                        let rows = backend
+                            .get_descendants(&thought_id)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&rows).map_err(|e| {
+                            PyRuntimeError::new_err(format!("Vec<Thought> encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::thoughts::ThoughtService;
@@ -8977,6 +10036,22 @@ impl PyEngine {
                         .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        // UFCS — PostgresBackend has a Phase-3
+                        // `Backend::record_correlation` placeholder
+                        // (`store::backend.rs`); disambiguate to the
+                        // concrete CorrelationService impl here.
+                        crate::correlations::CorrelationService::record_correlation(
+                            &*backend,
+                            correlation,
+                        )
+                        .await
+                        .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::correlations::sqlite::SqliteCorrelationBackend::new(
@@ -9005,6 +10080,23 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::correlations::CorrelationService;
+                        let row = backend
+                            .get_correlation(&correlation_id)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        match row {
+                            None => Ok(None),
+                            Some(c) => Ok(Some(serde_json::to_string(&c).map_err(|e| {
+                                PyRuntimeError::new_err(format!("Correlation encode: {e}"))
+                            })?)),
+                        }
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::correlations::CorrelationService;
@@ -9084,6 +10176,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::correlations::CorrelationService;
+                        backend
+                            .update_correlation_status(&correlation_id, status, response_data)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::correlations::sqlite::SqliteCorrelationBackend::new(
@@ -9093,6 +10196,106 @@ impl PyEngine {
                         use crate::correlations::CorrelationService;
                         backend
                             .update_correlation_status(&correlation_id, status, response_data)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+            })
+        })
+    }
+
+    /// v63.7.0 — Delete one correlation by id. Returns true when there was
+    /// one, false when not (no error, so a retry is safe).
+    #[cfg(feature = "cirislens_correlations")]
+    fn correlation_delete(&self, py: Python<'_>, correlation_id: &str) -> PyResult<bool> {
+        self.ensure_usable()?;
+        catch_panic(|| {
+            let runtime = self.runtime.clone();
+            let correlation_id = correlation_id.to_owned();
+            py.detach(move || match &self.backend {
+                #[cfg(feature = "postgres")]
+                BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::correlations::CorrelationService;
+                        backend
+                            .delete_correlation(&correlation_id)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::correlations::CorrelationService;
+                        backend
+                            .delete_correlation(&correlation_id)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+                #[cfg(feature = "sqlite")]
+                BackendDispatch::Sqlite(sq) => {
+                    let backend = crate::correlations::sqlite::SqliteCorrelationBackend::new(
+                        sq.conn_handle(),
+                    );
+                    runtime.block_on(async move {
+                        use crate::correlations::CorrelationService;
+                        backend
+                            .delete_correlation(&correlation_id)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+            })
+        })
+    }
+
+    /// v63.7.0 — Delete the correlations with these ids in one transaction.
+    /// Returns how many there were: an id that names none is not counted and
+    /// is no error. Raises `ValueError` on an empty id, and deletes nothing.
+    #[cfg(feature = "cirislens_correlations")]
+    fn correlation_delete_many(
+        &self,
+        py: Python<'_>,
+        correlation_ids: Vec<String>,
+    ) -> PyResult<u64> {
+        self.ensure_usable()?;
+        catch_panic(|| {
+            let runtime = self.runtime.clone();
+            py.detach(move || match &self.backend {
+                #[cfg(feature = "postgres")]
+                BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::correlations::CorrelationService;
+                        backend
+                            .delete_correlations(&correlation_ids)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::correlations::CorrelationService;
+                        backend
+                            .delete_correlations(&correlation_ids)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+                #[cfg(feature = "sqlite")]
+                BackendDispatch::Sqlite(sq) => {
+                    let backend = crate::correlations::sqlite::SqliteCorrelationBackend::new(
+                        sq.conn_handle(),
+                    );
+                    runtime.block_on(async move {
+                        use crate::correlations::CorrelationService;
+                        backend
+                            .delete_correlations(&correlation_ids)
                             .await
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
@@ -9130,6 +10333,20 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::correlations::CorrelationService;
+                        let page = backend
+                            .query_correlations(filter, cursor, limit)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&page).map_err(|e| {
+                            PyRuntimeError::new_err(format!("CorrelationListPage encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::correlations::CorrelationService;
@@ -9202,6 +10419,15 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        crate::tickets::TicketService::upsert_ticket(&*backend, ticket)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -9229,6 +10455,23 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::tickets::TicketService;
+                        let got = backend
+                            .get_ticket(&ticket_id)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        match got {
+                            None => Ok(None),
+                            Some(t) => serde_json::to_string(&t).map(Some).map_err(|e| {
+                                PyRuntimeError::new_err(format!("Ticket encode: {e}"))
+                            }),
+                        }
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::tickets::TicketService;
@@ -9307,6 +10550,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::tickets::TicketService;
+                        let page = backend
+                            .list_tickets(filter, cursor, limit)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&page).map_err(|e| {
+                            PyRuntimeError::new_err(format!("TicketListPage encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -9364,6 +10621,22 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::tickets::TicketService;
+                        backend
+                            .update_ticket_status(
+                                &ticket_id_owned,
+                                new_status_parsed,
+                                completed_at,
+                                notes_owned,
+                            )
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::tickets::TicketService;
@@ -9448,6 +10721,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::deferral_reports::DeferralReportService;
+                        let outcome = backend
+                            .record_deferral(report)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        encode_deferral_claim_result(outcome).map_err(|e| {
+                            PyRuntimeError::new_err(format!("ClaimResult encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend = crate::deferral_reports::sqlite::SqliteDeferralReportBackend::new(
@@ -9480,6 +10767,23 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::deferral_reports::DeferralReportService;
+                        let got = backend
+                            .get_deferral(&message_id)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        match got {
+                            None => Ok(None),
+                            Some(r) => serde_json::to_string(&r).map(Some).map_err(|e| {
+                                PyRuntimeError::new_err(format!("DeferralReport encode: {e}"))
+                            }),
+                        }
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::deferral_reports::DeferralReportService;
@@ -9560,6 +10864,20 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::creation_ceremonies::CreationCeremonyService;
+                        let outcome = backend
+                            .record_ceremony(ceremony)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        encode_ceremony_claim_result(outcome).map_err(|e| {
+                            PyRuntimeError::new_err(format!("ClaimResult encode: {e}"))
+                        })
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::creation_ceremonies::CreationCeremonyService;
@@ -9677,6 +10995,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::wa_cert::WaCertService;
+                        backend
+                            .upsert_wa_cert(cert)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -9704,6 +11033,23 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::wa_cert::WaCertService;
+                        let row = backend
+                            .get_wa_cert(&wa_id)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        match row {
+                            None => Ok(None),
+                            Some(r) => serde_json::to_string(&r).map(Some).map_err(|e| {
+                                PyRuntimeError::new_err(format!("WaCert encode: {e}"))
+                            }),
+                        }
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::wa_cert::WaCertService;
@@ -9753,6 +11099,23 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::wa_cert::WaCertService;
+                        let row = backend
+                            .get_by_kid(&kid)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        match row {
+                            None => Ok(None),
+                            Some(r) => serde_json::to_string(&r).map(Some).map_err(|e| {
+                                PyRuntimeError::new_err(format!("WaCert encode: {e}"))
+                            }),
+                        }
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::wa_cert::WaCertService;
@@ -9824,6 +11187,23 @@ impl PyEngine {
                         }
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::wa_cert::WaCertService;
+                        let row = backend
+                            .get_by_oauth(&provider, &ext)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        match row {
+                            None => Ok(None),
+                            Some(r) => serde_json::to_string(&r).map(Some).map_err(|e| {
+                                PyRuntimeError::new_err(format!("WaCert encode: {e}"))
+                            }),
+                        }
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -9876,6 +11256,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::wa_cert::WaCertService;
+                        let items = backend
+                            .list_by_role(role_enum, limit)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&items).map_err(|e| {
+                            PyRuntimeError::new_err(format!("WaCert list encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -9907,6 +11301,17 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::wa_cert::WaCertService;
+                        backend
+                            .set_active(&wa_id, active)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::wa_cert::WaCertService;
@@ -9956,6 +11361,17 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::wa_cert::WaCertService;
+                        backend
+                            .update_last_login(&wa_id, login_time)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::wa_cert::WaCertService;
@@ -10026,6 +11442,17 @@ impl PyEngine {
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
                     })
                 }
+#[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::service_token_revocation::ServiceTokenRevocationService;
+                        backend
+                            .record_revocation(revocation)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -10062,6 +11489,21 @@ impl PyEngine {
                         use crate::service_token_revocation::ServiceTokenRevocationService;
                         let items = backend
                             .list_revocations()
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&items).map_err(|e| {
+                            PyRuntimeError::new_err(format!(
+                                "RevokedServiceToken list encode: {e}"
+                            ))
+                        })
+                    })
+                }
+#[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::service_token_revocation::ServiceTokenRevocationService;
+                        let items = ServiceTokenRevocationService::list_revocations(&*backend)
                             .await
                             .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
                         serde_json::to_string(&items).map_err(|e| {
@@ -10111,6 +11553,25 @@ impl PyEngine {
             py.detach(move || match &self.backend {
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::service_token_revocation::ServiceTokenRevocationService;
+                        let row = backend
+                            .check_revocation(&token_hash)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        match row {
+                            None => Ok(None),
+                            Some(r) => serde_json::to_string(&r).map(Some).map_err(|e| {
+                                PyRuntimeError::new_err(format!(
+                                    "RevokedServiceToken encode: {e}"
+                                ))
+                            }),
+                        }
+                    })
+                }
+#[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
                     let backend = pg.clone();
                     runtime.block_on(async move {
                         use crate::service_token_revocation::ServiceTokenRevocationService;
@@ -10233,6 +11694,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let backend = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::legacy_migration::LegacyMigrationService;
+                        let stats = backend
+                            .run_legacy_graph_migration(options)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&stats).map_err(|e| {
+                            PyRuntimeError::new_err(format!("LegacyMigrationStats encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let backend =
@@ -10303,6 +11778,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let svc = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::maintenance::MaintenanceService;
+                        let report = svc
+                            .prune_audit_chain(&tenant, before_dt)
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&report).map_err(|e| {
+                            PyRuntimeError::new_err(format!("PruneReport encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let svc =
@@ -10352,6 +11841,20 @@ impl PyEngine {
                         })
                     })
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(pg) => {
+                    let svc = pg.clone();
+                    runtime.block_on(async move {
+                        use crate::maintenance::MaintenanceService;
+                        let report = svc
+                            .maintain()
+                            .await
+                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        serde_json::to_string(&report).map_err(|e| {
+                            PyRuntimeError::new_err(format!("MaintenanceReport encode: {e}"))
+                        })
+                    })
+                }
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(sq) => {
                     let svc =
@@ -10377,20 +11880,14 @@ impl PyEngine {
     fn store_space(&self, py: Python<'_>) -> PyResult<Option<String>> {
         self.ensure_usable()?;
         catch_panic(|| {
-            let runtime = self.runtime.clone();
-            py.detach(move || match &self.backend {
-                #[cfg(feature = "postgres")]
-                BackendDispatch::Postgres(_) => Ok(None),
-                #[cfg(feature = "sqlite")]
-                BackendDispatch::Sqlite(sq) => runtime.block_on(async move {
-                    let fp = crate::maintenance::sqlite::store_space(sq)
-                        .await
-                        .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+            let engine = self.hold_engine_view()?;
+            py.detach(|| self.runtime.block_on(engine.store_space()))
+                .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?
+                .map(|fp| {
                     serde_json::to_string(&fp)
-                        .map(Some)
                         .map_err(|e| PyRuntimeError::new_err(format!("StoreFootprint encode: {e}")))
-                }),
-            })
+                })
+                .transpose()
         })
     }
 
@@ -10480,12 +11977,7 @@ impl PyEngine {
         Arc<dyn HardwareSigner>,
         Arc<crate::signing::LocalSigner>,
     )> {
-        let backend = match &self.backend {
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(b) => crate::engine::BackendDispatch::Postgres(b.clone()),
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(b) => crate::engine::BackendDispatch::Sqlite(b.clone()),
-        };
+        let backend = self.backend.clone();
         let local_signer = self.local_signer.clone().ok_or_else(|| {
             PyValueError::new_err(
                 "this emit ceremony requires a PQC-configured local signer \
@@ -11195,12 +12687,7 @@ impl PyEngine {
         Fut: std::future::Future<Output = Result<T, crate::federation::Error>> + Send,
     {
         catch_panic(|| {
-            let backend = match &self.backend {
-                #[cfg(feature = "postgres")]
-                BackendDispatch::Postgres(b) => crate::engine::BackendDispatch::Postgres(b.clone()),
-                #[cfg(feature = "sqlite")]
-                BackendDispatch::Sqlite(b) => crate::engine::BackendDispatch::Sqlite(b.clone()),
-            };
+            let backend = self.backend.clone();
             let signer = self.signer.clone();
             let local_signer = self.local_signer.clone();
             let runtime = self.runtime.clone();
@@ -11443,6 +12930,29 @@ fn federation_err_to_py(e: crate::federation::Error) -> PyErr {
     } else {
         err
     }
+}
+
+/// v63.8.0 — a verb over an agent's records: `Conflict` where the host reads
+/// again and writes again, `ValueError` with the word for why this place writes
+/// none, and the store's and the graph's own errors as their doors raise them.
+#[cfg(feature = "cirisgraph")]
+fn agent_records_err_to_py(e: crate::AgentRecordsError) -> PyErr {
+    use crate::AgentRecordsError as E;
+    let msg = e.to_string();
+    match e {
+        e if e.is_conflict() => Conflict::new_err(msg),
+        E::Records(e) => federation_err_to_py(*e),
+        E::Graph(e) => translate_error_kind(e.kind(), msg),
+        E::Changed(_) | E::NotReady(_) | E::TooLarge | E::GraphsOwnName => {
+            PyValueError::new_err(msg)
+        }
+    }
+}
+
+/// An answer as JSON.
+#[cfg(feature = "cirisgraph")]
+fn to_json<T: serde::Serialize>(answer: &T) -> PyResult<String> {
+    serde_json::to_string(answer).map_err(|e| PyRuntimeError::new_err(format!("encode: {e}")))
 }
 
 /// [`federation_err_to_py`]'s wait arm: `err` (a `ValueError`) re-raised as
@@ -12103,12 +13613,15 @@ fn blob_err_to_py(e: crate::federation::BlobError) -> PyErr {
         crate::federation::BlobError::InvalidArgument(ref detail) => {
             PyValueError::new_err(format!("{kind}: {detail}"))
         }
+        // The node's own key is gone and the host has to decide: the sentence says what it can do.
+        #[cfg(feature = "ceg")]
+        crate::federation::BlobError::ContentKeyMissing(ref missing) => {
+            PyRuntimeError::new_err(format!("{kind}: {missing}"))
+        }
         crate::federation::BlobError::HashMismatch { .. }
         | crate::federation::BlobError::InlineSizeExceeded { .. } => PyValueError::new_err(kind),
         // v3.4.0 (CIRISPersist#123) — trust gate rejection.
         crate::federation::BlobError::TrustBelowThreshold { .. } => PyValueError::new_err(kind),
-        // v3.6.0 (CIRISPersist#134) — perceptual-hash matcher hit.
-        crate::federation::BlobError::HashMatchedKnownBad { .. } => PyValueError::new_err(kind),
         // v4.1 (CIRISPersist#142, Cut A) — unsatisfiable byte range.
         crate::federation::BlobError::RangeNotSatisfiable { .. } => PyValueError::new_err(kind),
         // v4.1 (CIRISPersist#142, Cut B) — range over a chunk DAG whose
@@ -12525,23 +14038,6 @@ fn parse_sha256_hex(hex_str: &str) -> PyResult<[u8; 32]> {
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&v);
-    Ok(out)
-}
-
-/// v9.1.0 (CIRISPersist#271) — extract a Python `bytes` of an exact
-/// fixed length into `[u8; N]`, raising a typed `ValueError` on a
-/// length mismatch. Used by the scope-blob FFI (`record_id` = 32,
-/// `nonce` = 24, `tag` = 16).
-fn parse_fixed_bytes<const N: usize>(b: &Bound<'_, PyBytes>, field: &str) -> PyResult<[u8; N]> {
-    let v = b.as_bytes();
-    if v.len() != N {
-        return Err(PyValueError::new_err(format!(
-            "{field} must be exactly {N} bytes, got {}",
-            v.len()
-        )));
-    }
-    let mut out = [0u8; N];
-    out.copy_from_slice(v);
     Ok(out)
 }
 
@@ -12996,6 +14492,34 @@ struct BootAuditBreak {
     reason: String,
 }
 
+/// Every entry of a tenant, or every one about `subject`, the newest first.
+#[cfg(all(feature = "cirisaudit", feature = "ceg"))]
+async fn audit_entries(
+    ceg: &crate::store::ceg::CegBackend,
+    tenant: &str,
+    subject: Option<&str>,
+) -> Result<Vec<crate::audit::AuditEntry>, crate::audit::Error> {
+    use crate::audit::AuditService;
+    let filter = crate::audit::AuditFilter {
+        tenant_id: tenant.to_owned(),
+        action_type: None,
+        actor_id: None,
+        subject_kind: None,
+        subject_id: subject.map(str::to_owned),
+        recorded_after: None,
+        recorded_before: None,
+    };
+    let (mut all, mut cursor) = (Vec::new(), None);
+    loop {
+        let page = AuditService::list_entries(ceg, filter.clone(), cursor, 1_000).await?;
+        all.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(all);
+        }
+    }
+}
+
 /// v2.7.0 (CIRISPersist#104) — build an
 /// [`crate::federation::AuditChainProof`] for a given `trace_id`.
 ///
@@ -13051,6 +14575,29 @@ async fn build_audit_chain_proof(
                     r.get::<_, i64>("sequence_number"),
                 )
             })
+        }
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(ceg) => {
+            // the earliest entry about it of each tenant, and of those the one with the lowest number
+            let mut first: Option<(String, i64)> = None;
+            #[allow(unused_imports)] // until the store has its own
+            use on_ceg::AuditOnCeg as _;
+            let tenants = ceg
+                .audit_tenants()
+                .await
+                .map_err(|e| format!("list tenants: {e}"))?;
+            for tenant in tenants {
+                let about = audit_entries(ceg, &tenant, Some(trace_id))
+                    .await
+                    .map_err(|e| format!("locate trace: {e}"))?;
+                let Some(seq) = about.iter().map(|e| e.sequence_number).min() else {
+                    continue;
+                };
+                if first.as_ref().is_none_or(|(_, s)| seq < *s) {
+                    first = Some((tenant, seq));
+                }
+            }
+            first
         }
         #[cfg(feature = "sqlite")]
         BackendDispatch::Sqlite(sq) => {
@@ -13132,6 +14679,25 @@ async fn build_audit_chain_proof(
                 });
             }
             out
+        }
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(ceg) => {
+            let mut chain = audit_entries(ceg, &tenant_id, None)
+                .await
+                .map_err(|e| format!("walk chain: {e}"))?;
+            chain.retain(|e| (1..=anchor_seq).contains(&e.sequence_number));
+            chain.sort_by_key(|e| e.sequence_number);
+            chain
+                .into_iter()
+                .map(|e| AuditChainEntry {
+                    sequence_number: e.sequence_number,
+                    tenant_id: e.tenant_id,
+                    action_type: e.action_type,
+                    timestamp: e.recorded_at,
+                    row_hash: hex::encode(&e.entry_hash),
+                    prev_hash: (e.sequence_number != 1).then(|| hex::encode(&e.prev_hash)),
+                })
+                .collect()
         }
         #[cfg(feature = "sqlite")]
         BackendDispatch::Sqlite(sq) => {
@@ -13218,6 +14784,8 @@ async fn build_audit_chain_proof(
     let head_signature: Option<String> = match backend {
         #[cfg(feature = "postgres")]
         BackendDispatch::Postgres(pg) => head_json(pg.current_sth(&tenant_id).await)?,
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(pg) => head_json(pg.current_sth(&tenant_id).await)?,
         #[cfg(feature = "sqlite")]
         BackendDispatch::Sqlite(sq) => {
             let audit = crate::audit::sqlite::SqliteAuditBackend::new(sq.conn_handle());
@@ -13276,12 +14844,7 @@ impl PyEngine {
     /// A view of this node that shares the reported device keys, so every
     /// cut asks the one own-copy rule with the keys the host gave.
     fn keyed_view(&self) -> PyResult<crate::Engine> {
-        let backend = match &self.backend {
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(b) => crate::engine::BackendDispatch::Postgres(b.clone()),
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(b) => crate::engine::BackendDispatch::Sqlite(b.clone()),
-        };
+        let backend = self.backend.clone();
         Ok(
             shared_view(backend, self.signer.clone(), self.local_signer.clone())?
                 .with_device_keys_cell(self.device_keys.clone()),
@@ -13573,12 +15136,7 @@ impl EngineCell {
     /// is a cheap `match` + `Arc::clone` — the same connection pool,
     /// **no second pool**.
     fn engine_backend_dispatch(&self) -> crate::engine::BackendDispatch {
-        match &self.backend {
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(pg) => crate::engine::BackendDispatch::Postgres(pg.clone()),
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(sq) => crate::engine::BackendDispatch::Sqlite(sq.clone()),
-        }
+        self.backend.clone()
     }
 
     /// v6.8.0 (CIRISPersist#149) — build the canonical cohabitation
@@ -13896,6 +15454,8 @@ fn dimension_rejection_is_retryable(reason: &str) -> PyResult<bool> {
 
 #[cfg(test)]
 mod node_seat_view_tests;
+#[cfg(feature = "ceg")]
+mod on_ceg;
 #[cfg(test)]
 mod waits_tests;
 
@@ -13919,6 +15479,14 @@ async fn boot_audit_self_verify(backend: &BackendDispatch) -> Result<BootAuditSu
             .iter()
             .map(|r| r.get::<_, String>(0))
             .collect(),
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(ceg) => {
+            #[allow(unused_imports)] // until the store has its own
+            use on_ceg::AuditOnCeg as _;
+            ceg.audit_tenants()
+                .await
+                .map_err(|e| format!("list tenants: {e}"))?
+        }
         #[cfg(feature = "sqlite")]
         BackendDispatch::Sqlite(sq) => {
             let conn = sq.conn_handle();
@@ -13950,6 +15518,8 @@ async fn boot_audit_self_verify(backend: &BackendDispatch) -> Result<BootAuditSu
         let verif = match backend {
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(pg) => pg.verify_chain(tid, 1, None).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(pg) => pg.verify_chain(tid, 1, None).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(sq) => {
                 let audit = crate::audit::sqlite::SqliteAuditBackend::new(sq.conn_handle());
@@ -13985,6 +15555,15 @@ async fn boot_audit_self_verify(backend: &BackendDispatch) -> Result<BootAuditSu
     }
 
     Ok(summary)
+}
+
+/// How far the move of an old SQLite store is that an open of the new store is making at this moment, in any thread of this
+/// process, as one line for a person; `None` when none is under way. `Engine(...)` lets the GIL go while it moves, so a second
+/// thread can ask this and show it.
+#[pyfunction]
+fn move_under_way() -> Option<String> {
+    // with the move at the open: crate::store::moving::under_way().map(|at| format!("{at:?}"))
+    None
 }
 
 /// Mirrors `ciris-lens-core`'s `pub fn register`. The `#[pymodule]` entry
@@ -14045,6 +15624,7 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(engine_teardowns_in_flight, m)?)?;
     // v61.1.0 (CIRISPersist#1235) — this thread's read-attribution caller.
     m.add_function(pyo3::wrap_pyfunction!(set_caller_scope, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(move_under_way, m)?)?;
     // v21.7.0 (CIRISPersist#519 / CIRISConformance#83) — the manifest-driven
     // field-conformance surface: a shared harness drives the real wheel
     // against the fields persist is tagged to own in the shared table.
