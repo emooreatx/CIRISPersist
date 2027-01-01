@@ -380,7 +380,12 @@ mod tests {
         let file = KeyFile::take(&path).unwrap().unwrap();
         assert!(file.verifier().unwrap().is_some());
         let mut n = 0;
-        let each = file.each(&mut |_| {
+        let each = file.each(&mut |pair| {
+            // the index has another key for it
+            assert_eq!(
+                [pair.ns_blind, pair.key_blind],
+                Keys::VERIFIER_AT.map(Vec::from)
+            );
             n += 1;
             Ok(())
         });

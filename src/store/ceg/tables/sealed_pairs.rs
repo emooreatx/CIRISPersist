@@ -461,6 +461,7 @@ impl CegBackend {
             };
             let store = s.store;
             let (id, _) = find(store, &names, mark.map(|m| m.store))?;
+            step("what is deleted is found");
             let had_file = delete_its_file(&path)?;
             step("its file is deleted");
             let _alone = s.lock();

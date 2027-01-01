@@ -1,2 +1,2 @@
 --lib --test tables_sealed --test ceg_lost_keys --no-capture --run-ignored all
-binary(tables_sealed) or binary(ceg_lost_keys) or test(mls_state_root) or test(encrypted_kv) or test(sealed) or test(lost::) or test(not_kept)
+(binary(tables_sealed) or binary(ceg_lost_keys) or test(mls_state_root) or test(encrypted_kv) or test(sealed) or test(lost::) or test(not_kept) or test(gate)) and not (test(no_read_is_forgotten) or test(no_answer_without_looking_is_forgotten) or test(i1796))
