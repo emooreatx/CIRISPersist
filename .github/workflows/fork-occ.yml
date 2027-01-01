@@ -27,7 +27,7 @@ jobs:
           F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ ceg ceg-under-test/}"
           cat .github/probe_list.rs >> tests/ask_occurrence_withdrawals.rs
           cat .github/probe_voice.rs >> tests/blob_gate_private_room.rs
-          go() { cargo test --features "$F" --test ask_occurrence_withdrawals --test blob_gate_private_room zz_probe -- --nocapture 2>&1 | tee "out.$1" | grep -E "^error|PROBE|panicked|test result" -A3; }
+          go() { cargo test --no-fail-fast --features "$F" --test ask_occurrence_withdrawals --test blob_gate_private_room zz_probe -- --nocapture 2>&1 | tee "out.$1" | grep -E "^error|PROBE|panicked|test result" -A3; }
           echo "== with"; go with
           python3 .github/change.py occurrences
           echo "== without"; go without

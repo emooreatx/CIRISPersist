@@ -1,14 +1,15 @@
 
 /// `who`'s yes to `proposal`, as P, with `cited` among the rows it names.
-async fn naming(p: &Person, who: &Person, proposal: &RowId, cited: &RowId) -> Vec<u8> {
+async fn naming(p: &Person, who: &Person, proposal: &RowId, cited: Option<&RowId>, asker: &str) -> Vec<u8> {
     use ciris_verify_core::cde::{self, Value};
     let dir = p.engine.federation_directory();
     let at = u64::try_from(now_ms()).unwrap() + 4_000;
     let mut d = ciris_persist::ask::moderation::roster_vote(
-        dir.as_ref(), &who.pen, VoteState::Assent, &p.pen.iss, &proposal.0, &p.pen.iss, None, at,
+        dir.as_ref(), &who.pen, VoteState::Assent, &p.pen.iss, &proposal.0, asker, None, at,
     )
     .await
     .expect("vote");
+    let Some(cited) = cited else { return sign(who, &d).await };
     let Value::Map(mut m) = cde::decode(&d.payload).unwrap() else { panic!() };
     for (k, v) in &mut m {
         if *k == Value::Text("refs".into()) {
@@ -72,15 +73,15 @@ async fn zz_probe_withdrawals() {
     // 4. the proposer withdraws, and the assent has the withdrawal in its past
     let w = roster_world(dsn).await;
     let wd = withdraw(&w, &w.a, &w.prop_st).await;
-    let yes = naming(&w.a, &w.b, &w.prop, &wd).await;
-    println!("PROBE 4 put: {:?}", w.a.engine.put_edition2_statement(&yes, None).await);
+    let yes = naming(&w.a, &w.b, &w.prop, Some(&wd), &w.a.pen.iss).await;
+    put(&w.a.engine, &yes).await;
     show(&w, "proposer, open, assent naming it").await;
     // 5. as 4, by a proposer that the list has removed since. A, B and D2 are on the list; B asks
     // for D3 and takes it back; A and D2 remove B; then A and D2 assent to D3.
     for names_it in [false, true] {
         let w = roster_world(dsn).await;
         let yes = w.vote(&w.b, VoteState::Assent, &w.prop).await;
-        put(&w.a.engine, &yes).await;
+        let yes_id = put(&w.a.engine, &yes).await;
         let dir = w.a.engine.federation_directory();
         let p = w.a.pen.iss.clone();
         let names = next_list_change(dir.as_ref(), &p, &w.b.pen.iss, &[]).await.unwrap();
@@ -98,15 +99,31 @@ async fn zz_probe_withdrawals() {
         show(&w, "5: asked").await;
         let wd = withdraw(&w, &w.b, &st).await;
         show(&w, "5: taken back").await;
-        let out = w.asks_for_removal(&w.a, &w.b, &w.prop).await;
+        let at = u64::try_from(now_ms()).unwrap() + 3_000;
+        let cites = [RowId::of_statement(&w.a.record).unwrap().0, yes_id.0];
+        let d = evict_device(&w.a.pen, &Eviction {
+            placement: GrantPlacement::SelfScope,
+            identity_key_id: &p,
+            occurrence_key_id: &w.b.pen.iss,
+            author: None,
+            for_key_id: None,
+            revoked_at_ms: at,
+            effective_at_ms: at,
+            head: &w.prop.0,
+            further_heads: &[],
+            cites: &cites,
+            trusted_through: &[],
+            asserted_at_ms: at,
+        });
+        let out = put(&w.a.engine, &sign(&w.a, &d.unwrap()).await).await;
         let yes = w.vote(&w.d2, VoteState::Assent, &out).await;
         put(&w.a.engine, &yes).await;
         show(&w, "5: B removed").await;
         for who in [&w.a, &w.d2] {
             let yes = if names_it {
-                naming(&w.a, who, &row, &wd).await
+                naming(&w.a, who, &row, Some(&wd), &w.b.pen.iss).await
             } else {
-                w.vote(who, VoteState::Assent, &row).await
+                naming(&w.a, who, &row, None, &w.b.pen.iss).await
             };
             put(&w.a.engine, &yes).await;
         }
