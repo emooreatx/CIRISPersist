@@ -1,0 +1,2 @@
+--test tables_sealed --test ceg_lost_keys --no-capture --run-ignored all --no-tests=pass
+test(=mutants)
