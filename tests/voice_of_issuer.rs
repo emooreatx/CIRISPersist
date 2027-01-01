@@ -470,6 +470,7 @@ async fn join_room(
         &prop_row.0,
         None,
         &RoomVoice::Public,
+        &[],
         at + 10,
     )
     .expect("acceptance");
@@ -482,6 +483,7 @@ async fn join_room(
             group,
             member: &m.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: at + 20,
             asserted_at_ms: at + 20,
             voice: RoomVoice::Public,
@@ -527,6 +529,7 @@ async fn grant_epoch(
             kind: GroupKind::Community,
             id: group,
             head: &head.0,
+            further_heads: &[],
         },
         "xwing_hpke_aes256_gcm_hkdf_sha256",
         b"wrapped",
