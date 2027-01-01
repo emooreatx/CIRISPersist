@@ -3,7 +3,8 @@
 //! The rows are read over the gathered set, before it is presented. An
 //! "opener" is the row a window row names under `refs.target`. Moderation
 //! windows (their opener is a `content_class` row) are read as they always
-//! were.
+//! were, and the windows of a moderator election, which have no opener, are the
+//! Kernel's to read.
 //!
 //! A window row is left out when:
 //!
@@ -39,8 +40,8 @@
 //! and a pass that leaves out nothing new ends it.
 
 use super::{
-    fam, is_moderation_window, present_rows_with, with_concluded, AskError, Key, PRow, RowId,
-    RowSet, SeatLaw, POLICY_JSON, P_WINDOW,
+    fam, is_election_window, is_moderation_window, present_all, with_concluded, AskError, Key,
+    PRow, RowId, RowSet, SeatLaw, POLICY_JSON, P_WINDOW,
 };
 use crate::federation::edition2::names::single;
 use crate::present::k5::seat::{self, CommunityKind, Obj};
@@ -103,11 +104,18 @@ fn step_of(r: &PRow) -> Option<Step> {
     }
 }
 
+/// A window row no rule here is about: of a moderation report, read as it always was, or
+/// (v63.9.0) of a moderator election, whose windows the Kernel reads whole
+/// (`seat::election_stands`: who may hold one, which landing closes it).
+fn read_elsewhere(raw: &BTreeMap<RowId, PRow>, r: &PRow) -> bool {
+    is_moderation_window(raw, r) || is_election_window(raw, r)
+}
+
 /// The window rows of `raw` that are read here: every one whose state is
-/// stated and that is no moderation window.
+/// stated and that is no moderation or election window.
 fn classify(raw: &BTreeMap<RowId, PRow>) -> BTreeMap<RowId, Win<'_>> {
     raw.iter()
-        .filter(|(_, r)| fam(r, P_WINDOW) && !is_moderation_window(raw, r))
+        .filter(|(_, r)| fam(r, P_WINDOW) && !read_elsewhere(raw, r))
         .filter_map(|(id, r)| {
             Some((
                 *id,
@@ -208,6 +216,7 @@ pub(super) fn left_out(
     law: &'static SeatLaw,
     asked: &BTreeSet<RowId>,
     reading: &super::stalled_rows::Reading,
+    here: &super::RoomNames,
 ) -> Result<BTreeSet<RowId>, AskError> {
     let rosters = &reading.rosters;
     let wins = classify(raw);
@@ -218,7 +227,7 @@ pub(super) fn left_out(
         .iter()
         .filter(|(i, r)| {
             fam(r, P_WINDOW)
-                && !is_moderation_window(raw, r)
+                && !read_elsewhere(raw, r)
                 && !wins.contains_key(*i)
                 && !asked.contains(*i)
                 && !reading.answer_of_target(raw, r)
@@ -233,22 +242,27 @@ pub(super) fn left_out(
     // is read as a row of no kind.
     let base: BTreeMap<RowId, PRow> = raw
         .iter()
-        .filter(|(_, r)| !(fam(r, P_WINDOW) && !is_moderation_window(raw, r)))
+        .filter(|(_, r)| !(fam(r, P_WINDOW) && !read_elsewhere(raw, r)))
         .map(|(i, r)| (*i, r.clone()))
         .collect();
+    // Rows with a gap are among them, so one of these may be a row the reading has not met:
+    // none keeps the rules from being read. What cannot be read without the window rows, a
+    // change of a list made after one that landed, is not read here: its windows stay.
     let standins: BTreeSet<RowId> = reading.defects.keys().copied().collect();
-    let Ok(presented) = present_rows_with(&base, law, &standins) else {
-        return Ok(loose);
-    };
+    let (presented, unread) = present_all(&base, law, &standins, here)?;
     let by: BTreeMap<RowId, &PRow> = presented.iter().map(|r| (r.id, r)).collect();
     let bad = |e: String| AskError::Law(e);
     let rows = policy_rows(POLICY_JSON).map_err(|e| bad(format!("{e:?}")))?;
     let table = policy_table(POLICY_JSON).map_err(|e| bad(format!("{e:?}")))?;
     let mut openers: BTreeMap<RowId, Opener> = BTreeMap::new();
     for t in wins.values().filter_map(|w| w.target) {
-        openers
-            .entry(t)
-            .or_insert_with(|| read_opener(&t, raw, &by, law, &rows, &table, rosters));
+        openers.entry(t).or_insert_with(|| {
+            if unread.contains_key(&t) {
+                Opener::Unread
+            } else {
+                read_opener(&t, raw, &by, law, &rows, &table, rosters)
+            }
+        });
     }
     let out = with_concluded(&presented, law, |c, spec| {
         let rows_c: Vec<&PRow> = c.cs().iter().map(|&i| c.g.row(i)).collect();
@@ -261,7 +275,7 @@ pub(super) fn left_out(
         let standing = |ids: &BTreeSet<RowId>, out: &BTreeSet<RowId>| {
             ids.iter().any(|i| {
                 raw.get(i)
-                    .is_some_and(|r| fam(r, P_WINDOW) && !is_moderation_window(raw, r))
+                    .is_some_and(|r| fam(r, P_WINDOW) && !read_elsewhere(raw, r))
                     && !out.contains(i)
             })
         };
