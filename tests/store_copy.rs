@@ -149,14 +149,18 @@ impl Room {
     }
 }
 
-async fn holds(node: &Engine, statement: &[u8]) -> bool {
-    let id = ciris_persist::ask::rows::decode_statement(statement)
+/// The statement as it is held: private words are kept beside it, so it can have other bytes than what was put.
+async fn held(node: &Engine, statement: &[u8]) -> Option<Vec<u8>> {
+    let read = ciris_persist::ask::rows::decode_statement(statement).unwrap();
+    let directory = node.federation_directory();
+    directory
+        .edition2_statement(&read.statement_id)
+        .await
         .unwrap()
-        .statement_id;
-    let read = node.federation_directory().edition2_statement(&id).await;
-    let read = read.unwrap();
-    assert!(read.as_deref().is_none_or(|b| b == statement));
-    read.is_some()
+}
+
+async fn holds(node: &Engine, statement: &[u8]) -> bool {
+    held(node, statement).await.is_some()
 }
 
 async fn blob(node: &Engine, bytes: &[u8]) -> bool {
@@ -210,6 +214,8 @@ async fn a_copy_put_back_answers_as_the_first_did() {
     assert!(news.from_a_copy.is_none() && news.is_well(), "{news:?}");
     let (before, counted) = (records(ceg(node)).await, t.counts().await.unwrap());
 
+    let first = [held(node, &row).await, held(node, &words).await];
+    assert!(first.iter().all(Option::is_some));
     let begun = scene_clock::now();
     let said = copy(node, &to).await;
     assert!(
@@ -268,9 +274,8 @@ async fn a_copy_put_back_answers_as_the_first_did() {
 
         assert_eq!(says(&node, "user/1").await.unwrap()["words"], "before");
         assert_eq!(says(&node, "user/2").await.unwrap()["words"], "another");
-        for (st, is) in [(&row, true), (&words, true), (&later, false)] {
-            assert_eq!(holds(&node, st).await, is);
-        }
+        assert_eq!([held(&node, &row).await, held(&node, &words).await], first);
+        assert!(!holds(&node, &later).await);
         assert!(blob(&node, &bytes).await);
         let now = records(ceg(&node)).await;
         let differs: Vec<_> = before
@@ -468,11 +473,11 @@ async fn the_look_names_what_is_damaged() {
         }
         panic!("it is in no file");
     };
-    let statement = ciris_persist::ask::rows::decode_statement(&words)
+    let statement = ciris_persist::ask::rows::decode_statement(&row)
         .unwrap()
         .statement_id;
     let cases = [
-        (words.clone(), WrongInCopy::Statement(statement)),
+        (row.clone(), WrongInCopy::Statement(statement)),
         (
             bytes[40_000..40_100].to_vec(),
             WrongInCopy::Blob(Sha256::digest(&bytes).into()),

@@ -170,7 +170,7 @@ ALL = [
     ("copy: a piece that was put again is the first one", [(K, "self.gone = gone.into_iter().filter(|hash| self.have.remove(hash)).collect();", "self.gone = gone.into_iter().filter(|hash| self.have.contains(hash)).collect();")], COPY, "put_again"),
     ("copy: and goes with the first one", [(K, "                self.gone.retain(|g| *g != hash);\n", "")], COPY, "put_again"),
     ("copy: a piece that is not finished is in it", [(K, "!is_none(&hash) && ", "(is_none(&hash) || true) && ")], COPY, "put_again"),
-    ("copy: the word of a close is in it", [(K, '["reserve", "closed", MAKING', '["reserve", "reserve", MAKING')], COPY, "what_the_store_has"),
+    ("copy: the word of a close is in it", [(K, '["reserve", "closed", MAKING', '["reserve", "reserve", MAKING')], COPY, "can_go"),
     ("copy: what was left out is not told", [(K, "facts, left_out, ..", "facts, left_out: vec![], ..")], COPY, "can_go"),
     ("copy: a store that has stopped is not copied", [(K, "            _ = store.flush_index(&mut w);\n", ""), (K, "        if !store.is_stopped() {\n", "        if store.is_stopped() {\n            return Err(Error::Stopped);\n        }\n        if true {\n")], COPY, "stopped"),
     # when it is whole
@@ -190,7 +190,7 @@ ALL = [
     ("copy: its word goes before it is known where it came from", [(K, "            write_from(files, known.unwrap_or(FromACopy { made: c.made, put_back: now }))?;\n            lost::take_away(files, COPIED)?;\n", "            lost::take_away(files, COPIED)?;\n            write_from(files, known.unwrap_or(FromACopy { made: c.made, put_back: now }))?;\n")], COPY, "first_open"),
     ("copy: where it came from is not synced", [(K, "        f.write_at(&b, at)?;\n        f.sync()?;\n", "        f.write_at(&b, at)?;\n")], COPY, "first_open"),
     ("copy: each open says another time", [(K, "known.unwrap_or(FromACopy", "known.filter(|_| false).unwrap_or(FromACopy")], COPY, "is_back"),
-    ("copy: it says an earlier copy", [(K, ".filter(|f| f.made == c.made);", ";")], COPY, "of_a_copy"),
+    ("copy: it says an earlier copy", [(K, ".filter(|f| f.made == c.made);", ";")], COPY, "other_files"),
     ("copy: where it came from goes into the next one", [(K, 'MAKING, COPIED, FROM, "copy"];', 'MAKING, COPIED, COPIED, "copy"];')], COPY, "of_a_copy"),
     ("copy: its second place is never read", [(K, "for at in [0, SECOND, 0, SECOND] {", "for at in [0, 0] {")], COPY, "of_a_copy"),
     ("copy: the files are not compared", [(K, "            if known.is_none() {\n", "            if known.is_some() {\n")], COPY, "other_files"),
