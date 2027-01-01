@@ -1,0 +1,2 @@
+--lib
+test(bad_7)
