@@ -27,6 +27,8 @@
 //! | held by somebody, damaged | its error | its error | opens |
 //!
 //! Only the host ends a store ([`CegBackend::delete_sealed_pairs`]). No open and no error does it.
+//!
+//! **Known:** whoever can write the store's files can put an older value of a pair back, or the pair of another path in its place, and it opens, as in SQLite's file.
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};

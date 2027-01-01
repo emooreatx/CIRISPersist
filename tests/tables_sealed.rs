@@ -1638,6 +1638,52 @@ mod in_the_store {
         panic!("it waits for something")
     }
 
+    /// **A write-ahead file is zeros before it is cut**: SQLite only cuts it, and the keys in it would stay on the disk. Here a killed process left all pairs in one.
+    #[test]
+    fn a_write_ahead_file_is_zeros_before_it_is_cut() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (first, left) = (home.path().join("first"), home.path().join("left"));
+        let (_, before) = rt.block_on(with_a_file(&first, 50));
+        let sealed = sealed_in(&first.join("rooms.db"));
+        let c = Connection::open(first.join("rooms.db")).unwrap();
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; \
+             UPDATE encrypted_kv SET value_ct = value_ct, key_ct = key_ct",
+        )
+        .unwrap();
+        // as a kill leaves them: the connection is open still
+        copy_folder(&first, &left);
+        drop(c);
+        let path = left.join("rooms.db");
+        let wal = bytes_of(&path, "-wal");
+        assert!(sealed.iter().all(|s| has(&wal, s)), "they are not in it");
+
+        let engine = rt.block_on(on_ceg(left.join("store")));
+        let seen = Arc::new(Mutex::new(vec![]));
+        let look = (seen.clone(), path.clone());
+        at_each_point(move |at| {
+            if at == "the write-ahead file is zeros" {
+                let wal = bytes_of(&look.1, "-wal");
+                assert!(wal.iter().all(|b| *b == 0), "it is not zeros");
+                look.0.lock().unwrap().push(wal.len());
+            }
+        });
+        let (kv, _) = here(engine.open_mls_state(&path)).unwrap();
+        at_each_point(|_| ());
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.first().is_some_and(|len| *len >= wal.len()),
+            "{seen:?}, and it had {}",
+            wal.len()
+        );
+        assert!(rt.block_on(all(&kv)) == before);
+        is_emptied(&path, &sealed);
+    }
+
     /// The power goes at every operation on the store's files, with what was not safe there, missing or torn; the file is as it was at that moment.
     #[test]
     fn a_power_cut_under_the_store() {
@@ -1771,6 +1817,8 @@ mod in_the_store {
 
     /// **The power goes at operations all along on the real files of both**, SQLite's too. What a move does to them is written down by
     /// `design/ceg-store/bench/trace.c`. A new, renamed or deleted name counts as safe at once.
+    ///
+    /// And what is cut off a file of SQLite's or goes with its name had no sealed pair in it: nobody can write over it any more, and it stays on the disk.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "it needs a C compiler"]
@@ -1790,6 +1838,15 @@ mod in_the_store {
         assert!(made.expect("a C compiler").success());
         let mut disk = BTreeMap::new();
         files(&first, &first, &mut disk);
+        // SQLite's files as the system shows them, and how many writes beside the database had a pair in them
+        let mut shown: BTreeMap<String, Vec<u8>> = disk
+            .iter()
+            .map(|(name, file)| (name.clone(), file.safe.to_vec()))
+            .collect();
+        let mut beside = 0;
+        let parts: std::collections::HashSet<&[u8]> = sealed.iter().map(Vec::as_slice).collect();
+        let has_some = |bytes: &[u8]| bytes.windows(16).any(|w| parts.contains(w));
+        assert!(sealed.iter().all(|s| s.len() == 16) && has_some(&shown["/rooms.db"]));
         let moved = home.path().join("moved");
         copy_folder(&first, &moved);
         let child = a_child(&moved)
@@ -1815,6 +1872,22 @@ mod in_the_store {
                 _ => &[],
             };
             p += data.len();
+            if let (b'w' | b't' | b'd', Some(name)) = (op, names.get(file)) {
+                if name.starts_with("/rooms.db") {
+                    let img = shown.entry(name.clone()).or_default();
+                    if op == b'w' {
+                        beside += usize::from(name != "/rooms.db" && has_some(data));
+                        apply(img, &Op::Write(off, data.to_vec()), None);
+                    } else {
+                        let from = if op == b't' { len.min(img.len()) } else { 0 };
+                        let gone = img.split_off(from);
+                        assert!(
+                            !has_some(&gone),
+                            "{name}: a sealed pair stays on the disk where the file was cut"
+                        );
+                    }
+                }
+            }
             match op {
                 b'n' => names.push(String::from_utf8(data.to_vec()).unwrap()),
                 b'm' => {}
@@ -1845,6 +1918,8 @@ mod in_the_store {
                 disks.push(disk.clone());
             }
         }
+        assert!(beside > 0, "no pair came into a file beside the database");
+        println!("{beside} writes beside the database had a sealed pair in them");
         let (mut marked, mut wrote) = (0, 0);
         for (n, disk) in disks.iter().enumerate() {
             wrote += usize::from(disk.contains_key("/rooms.db-wal"));
