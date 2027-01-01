@@ -1,0 +1,3 @@
+--test tables_tasks --test tables_thoughts --test tables_tickets
+binary(/tables_/)
+t_assign round
