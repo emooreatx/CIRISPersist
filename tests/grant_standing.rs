@@ -23,6 +23,8 @@
 //! On sqlite, and on postgres when `CIRIS_PERSIST_TEST_PG_URL` is set.
 #![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
 
+#[path = "common/big_stack.rs"]
+mod big_stack;
 #[path = "common/fresh_pg.rs"]
 mod fresh_pg;
 
@@ -573,8 +575,20 @@ async fn slot_build_at(
 /// into a build's verdict: a citation of a standing row stands; of an unheld
 /// row waits, naming it; of a row that fails fails, naming row and line; two
 /// levels deep; past eight levels waits.
+///
+/// v63.8.0 — one function per case, each with a frame of its own: as one, its
+/// frame was a third of the 2 MiB stack a test runs on.
 async fn a_build_that_cites_folds_its_cited_rows(w: &World) {
-    use ciris_verify_core::edition2::build_standing::{StandingRefusal, StandingWait};
+    let ok = Box::pin(a_citation_of_a_standing_or_an_unheld_row(w)).await;
+    Box::pin(a_citation_of_a_failing_row(w, &ok)).await;
+    Box::pin(a_chain_of_citations_past_the_bound(w)).await;
+    Box::pin(the_order_of_the_citations(w)).await;
+}
+
+/// Cites a standing row (returned: a row that cites one and stands), and one
+/// nobody holds.
+async fn a_citation_of_a_standing_or_an_unheld_row(w: &World) -> RowId {
+    use ciris_verify_core::edition2::build_standing::StandingWait;
     let base = cited_build(w, "c-base", &[], true).await;
     assert!(w.node.build_standing(&base).await.unwrap().standing.stands);
 
@@ -606,7 +620,12 @@ async fn a_build_that_cites_folds_its_cited_rows(w: &World) {
         e.standing.cited_verdicts,
         vec![(ghost, "not_held".to_owned())]
     );
+    ok
+}
 
+/// Cites a row that fails, at one level and at two; `ok` cites a standing row.
+async fn a_citation_of_a_failing_row(w: &World, ok: &RowId) {
+    use ciris_verify_core::edition2::build_standing::StandingRefusal;
     // Cites a row that fails (its blob is not held): refused, naming the row
     // and its line.
     let bad = cited_build(w, "c-bad", &[], false).await;
@@ -644,8 +663,11 @@ async fn a_build_that_cites_folds_its_cited_rows(w: &World) {
         e.standing.token(),
         "refused:cited_row_refused:cited_row_refused:build_manifest_descriptor_mismatch"
     );
+}
 
-    // A chain past the depth bound (8) waits where one within it stands.
+/// A chain past the depth bound (8) waits where one within it stands.
+async fn a_chain_of_citations_past_the_bound(w: &World) {
+    use ciris_verify_core::edition2::build_standing::StandingWait;
     let mut prev = cited_build(w, "c-chain-0", &[], true).await;
     let mut chain = vec![prev];
     for i in 1..=9 {
@@ -669,9 +691,11 @@ async fn a_build_that_cites_folds_its_cited_rows(w: &World) {
         "{:?}",
         past.standing.waiting
     );
+}
 
-    // The same rows within the bound stand whatever the order of the cites
-    // (R cites A and B; A -> a2 -> .. -> a6 -> B; B -> C -> D).
+/// The same rows within the bound stand whatever the order of the cites
+/// (R cites A and B; A -> a2 -> .. -> a6 -> B; B -> C -> D).
+async fn the_order_of_the_citations(w: &World) {
     let d = cited_build(w, "o-d", &[], true).await;
     let c = cited_build(w, "o-c", &[d.0], true).await;
     let b = cited_build(w, "o-b", &[c.0], true).await;
@@ -1448,14 +1472,19 @@ async fn run(dsn: impl Fn() -> String) {
 }
 
 #[cfg(feature = "sqlite")]
-#[tokio::test(flavor = "multi_thread")]
-async fn sqlite_an_acceptance_outside_the_rule_is_admitted_and_concludes_nothing() {
-    run(|| "sqlite::memory:".to_owned()).await;
+#[test]
+fn sqlite_an_acceptance_outside_the_rule_is_admitted_and_concludes_nothing() {
+    big_stack::big(|| run(|| "sqlite::memory:".to_owned()));
 }
 
 #[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_an_acceptance_outside_the_rule_is_admitted_and_concludes_nothing() {
+#[test]
+fn postgres_an_acceptance_outside_the_rule_is_admitted_and_concludes_nothing() {
+    big_stack::big(outside_the_rule_on_postgres);
+}
+
+#[cfg(feature = "postgres")]
+async fn outside_the_rule_on_postgres() {
     let Some((first, base, name)) = fresh_pg::fresh_pg().await else {
         eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
         return;
