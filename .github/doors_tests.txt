@@ -1,0 +1,2 @@
+--test host_doors --test host_doors_records --lib
+binary(host_doors) or binary(host_doors_records) or test(/store::ceg::(lost|spaces|asks)::/)
