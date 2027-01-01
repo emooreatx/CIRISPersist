@@ -76,6 +76,7 @@ use crate::federation::FederationDirectory;
 use crate::present::root::{BUNDLE_TYP, HALT_FAMILY};
 use crate::present::route::PRoute;
 use ciris_verify_core::cde::Value;
+use ciris_verify_core::edition2::identity_ref;
 use ciris_verify_core::namespace_match::family_id;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -659,9 +660,10 @@ where
             what: "the accord holders in force cannot be read",
         })?
         .into_iter()
-        .map(|h| h.identity_ref)
+        // By identity, and by the key a later bundle may have moved them to.
+        .flat_map(|h| [identity_ref(&h.kid), h.identity_ref])
         .collect();
-    let mut halts: BTreeMap<String, Option<RowId>> = BTreeMap::new();
+    let mut halts: BTreeMap<String, Vec<RowId>> = BTreeMap::new();
     let mut out = Vec::with_capacity(held.len());
     for (id, kind, at, r) in held {
         let accord_root = r
@@ -677,9 +679,9 @@ where
                         // The instant is unused: a halt's fuse is counted
                         // time, never the wall clock.
                         let h = halt_in_force(dir, root, chrono::DateTime::UNIX_EPOCH).await?;
-                        halts.insert(root.clone(), h.and_then(|h| h.halt_row));
+                        halts.insert(root.clone(), h.map(|h| h.standing).unwrap_or_default());
                     }
-                    halts[root] == Some(id)
+                    halts[root].contains(&id)
                 }
                 None => false,
             }
