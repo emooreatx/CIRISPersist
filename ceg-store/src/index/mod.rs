@@ -29,10 +29,10 @@
 //!
 //! # After an error
 //!
-//! After any error but `Error::Invalid` an index stops: every call but `reset` gives `Error::Stopped`.
-//! Open it again: it is at the last `flush` that worked, and the log says the rest. That holds on a full disk
-//! too, where rows are still found: `add` needs the disk only when its cache is full. If what was read did
-//! not match its checksum, or a sync failed, the file is emptied and the next open begins a new one.
+//! After any error but `Error::Invalid` an index stops: every call but `open_again` and `reset` gives `Error::Stopped`.
+//! Open it again, with [`Index::open_again`] or anew: it is at the last `flush` that worked, and the log says the rest. That
+//! holds on a full disk too, where a write that found no room leaves the file as sound as it was. If what was read did
+//! not match its checksum, or a sync failed, for want of room too, the file is emptied and the next open begins a new one.
 use crate::{
     types::{Entry, Held, Id, Key, Number, Position, Space},
     Error, Result,
@@ -45,7 +45,9 @@ pub mod in_redb;
 pub mod memory;
 
 #[cfg(feature = "redb")]
-pub use in_redb::RedbIndex;
+pub use blocks::FORMAT;
+#[cfg(feature = "redb")]
+pub use in_redb::{RedbIndex, CACHE};
 pub use memory::MemoryIndex;
 
 /// What walking a list should do next.
@@ -86,6 +88,62 @@ pub struct Commit {
     pub covers_facts: Position,
 }
 
+/// The tables that [`Index::lines`] walks: all but the rows themselves, which are `feed`.
+#[cfg(feature = "check")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(missing_docs)] // each is the `Line` of its name
+pub enum Table {
+    Voices,
+    Statements,
+    Names,
+    Keys,
+    ByRow,
+    Rooms,
+    Waiting,
+    Proofs,
+    Facts,
+}
+
+#[cfg(feature = "check")]
+impl Table {
+    /// Every one of them.
+    pub const ALL: [Table; 9] = [
+        Table::Voices,
+        Table::Statements,
+        Table::Names,
+        Table::Keys,
+        Table::ByRow,
+        Table::Rooms,
+        Table::Waiting,
+        Table::Proofs,
+        Table::Facts,
+    ];
+}
+
+/// One entry of a table. In one table they sort as the table does.
+#[cfg(feature = "check")]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Line {
+    /// A row and the number of a voice.
+    Voice(Id, Number),
+    /// A statement and the first of its numbers.
+    Statement(Id, Number),
+    /// A row that is named, and who names it.
+    Name(Id, Number),
+    /// A key and what is under it.
+    Key(Key, Number),
+    /// `Reading::by_row`: a key, the first 8 bytes of the row id as a big-endian number, and the number.
+    ByRow(Key, u64, Number),
+    /// A room, a family and what is in it.
+    Room(Key, u16, Number),
+    /// A row that is missing, and who waits for it.
+    Waiting(Id, Number),
+    /// A number, the rules its proof was made under, and the proof.
+    Proof(Number, u64, Vec<u8>),
+    /// A space, a key, and where the fact is.
+    Fact(Space, Vec<u8>, crate::types::At),
+}
+
 /// Do the entries' numbers rise from `last` on?
 fn rising(mut last: Number, entries: &[Entry]) -> Result<()> {
     for e in entries {
@@ -97,17 +155,50 @@ fn rising(mut last: Number, entries: &[Entry]) -> Result<()> {
     Ok(())
 }
 
+/// So many bytes at least the file of an index of so many statements takes: for telling somebody how much room is missing where
+/// one cannot be made. It is a lower bound, for statements that name nothing and are under no key. Usual ones took up to six
+/// times as much, so if there was an index before, its length says more.
+pub fn least_room(statements: u64) -> u64 {
+    statements.saturating_mul(200).saturating_add(60_000)
+}
+
 /// What an engine has to do to be the index.
 pub trait Index: Send {
     /// The log positions it covers (statements, own facts) and the rule's version it was made under.
     /// A fresh index covers `Position::default()`.
     fn covers(&self) -> (Position, Position, u64);
+    /// Which log it was made from: what [`Index::tie`] was last told, 0 if nothing or after a `reset`. An index of another
+    /// log says nothing about this one, not even which facts were lost, though its position may fit.
+    fn tied_to(&self) -> u64;
+    /// Say which log it is made from, by the salt of its checksums, before anything of that log is added. Safe after the
+    /// next `flush` as `add` is, and never later than what is added after it.
+    fn tie(&mut self, log: u64) -> Result<()>;
+    /// Why the file that was there was not used when this index was opened, and a new one was begun. `None`: it was used,
+    /// or there was none. A panic of the engine is `Error::Invalid`.
+    fn thrown_away(&self) -> Option<&Error> {
+        None
+    }
     /// Apply one commit: seen at once by the reads below, and safe after the next `flush`.
     /// After a power cut the index is at some earlier commit, whole.
     fn add(&mut self, commit: &Commit) -> Result<()>;
     /// Make everything added so far safe. Reads go on meanwhile, also while the disk syncs, and a second
     /// flush waits for the first.
     fn flush(&self) -> Result<()>;
+    /// After an error: close it, and open the same file again. Nothing is deleted, and nothing is begun anew. It also works
+    /// on an index that did not stop.
+    ///
+    /// Ok: it answers again. It is at the last `flush` that worked or at a later commit, whole and with its proofs, and
+    /// [`Index::covers`] says at which: **what the log has behind that it does not know, so nobody may ask it before it is told.**
+    /// An error: it is stopped. `Error::Full`: there was no room even to open it, and the file is as it was, so try once more
+    /// later. After any other the file is of no use, and `reset` begins a new one.
+    ///
+    /// While the disk is full it can be told only what fits in its cache and in the free places of its file. Told more, `add` is
+    /// `Error::Full` and it is stopped once more. It never says of a row that it was told that it is not there.
+    ///
+    /// An index that has no file, or does not say how, is of no use after an error: `Error::Stopped`.
+    fn open_again(&mut self) -> Result<()> {
+        Err(Error::Stopped)
+    }
     /// Empty it, for a new rule's version: the store then reads the log into it again.
     fn reset(&mut self, rule_version: u64) -> Result<()>;
 
@@ -148,8 +239,52 @@ pub trait Index: Send {
     /// Table 7 again: the statements whose proof was made under these rules, in order of arrival, those with a
     /// number greater than `after`. It walks over the proofs made under other rules.
     fn proofs_under(&self, rules: u64, after: Number, f: &mut dyn FnMut(Held) -> Walk) -> Result<()>;
+    /// Every entry of a table, in its order, also those of erased statements. It reads all of the table. An index
+    /// made again from the log has no `Line::ByRow` for a statement that was erased.
+    #[cfg(feature = "check")]
+    fn lines(&self, table: Table, f: &mut dyn FnMut(Line) -> Walk) -> Result<()>;
+    /// While `leave` is true the index changes nothing in its file: not to make room in its cache, and not when it
+    /// finds the file damaged. It answers as ever, and stops at the damage as ever; the file is then emptied by whoever
+    /// opens it next and reads the damage. A `flush` or a `reset` meanwhile is `Error::Invalid`. Whoever sets it keeps every
+    /// change out.
+    ///
+    /// After `leave_file(false)` the index is as if it had never been set: what could not be written meanwhile was kept in
+    /// memory, and the next `flush` makes all of it safe. That is so while the index answers. After an error, or a
+    /// panic of the engine, leave it set until the index is closed, for closing it writes too.
+    #[cfg(feature = "check")]
+    fn leave_file(&self, leave: bool) {
+        let _ = leave;
+    }
     /// Table 8, space, key → place in the log: this device's own facts.
     fn fact(&self, space: Space, key: &[u8]) -> Result<Option<crate::types::At>>;
     /// Table 8 again: the keys of a space from `from` on, in order.
     fn facts(&self, space: Space, from: &[u8], f: &mut dyn FnMut(&[u8], crate::types::At) -> Walk) -> Result<()>;
+    /// Table 8 again: every fact of every space, in order of space and key. It reads all of the table. It says nothing
+    /// of what the log has behind [`Index::covers`], and a fact that was deleted is not in it.
+    fn all_facts(&self, f: &mut dyn FnMut(Space, &[u8], crate::types::At) -> Walk) -> Result<()> {
+        let mut walk = Walk::On;
+        for space in 0..=Space::MAX {
+            self.facts(space, &[], &mut |key, at| {
+                walk = f(space, key, at);
+                walk
+            })?;
+            if walk == Walk::Stop {
+                break;
+            }
+        }
+        Ok(())
+    }
+    /// How many statements it has, each copy and the erased ones among them, and how many facts, of every space.
+    fn counts(&self) -> Result<(u64, u64)> {
+        let (mut statements, mut facts) = (0, 0);
+        self.feed(0, &mut |_| {
+            statements += 1;
+            Walk::On
+        })?;
+        self.all_facts(&mut |_, _, _| {
+            facts += 1;
+            Walk::On
+        })?;
+        Ok((statements, facts))
+    }
 }
