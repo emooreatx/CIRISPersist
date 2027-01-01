@@ -1314,6 +1314,10 @@ impl ciris_keyring::SecureBlobStorage for SoftwareRootAsSeed {
     }
 }
 
+pub(crate) fn bad(name: &str) -> bool {
+    std::env::var("CIRIS_BAD").is_ok_and(|v| v == name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2134,8 +2138,4 @@ mod tests {
         );
         assert!(matches!(err, KVError::WrongPassphrase), "got {err}");
     }
-}
-
-pub(crate) fn bad(name: &str) -> bool {
-    std::env::var("CIRIS_BAD").is_ok_and(|v| v == name)
 }

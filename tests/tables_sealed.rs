@@ -370,29 +370,32 @@ mod in_the_store {
         let home = tempfile::tempdir().unwrap();
         let engine = on_ceg(home.path().join("store")).await;
         let kv = Arc::new(open(&engine, &home.path().join("rooms.db")).await);
-        for n in 0..40_u32 {
+        // most of them only make the list long, so that puts come while it is read
+        for n in 0..2_000_u32 {
             kv.put("one", &n.to_be_bytes(), &[0; 4]).await.unwrap();
         }
         let puts = kv.clone();
         let puts = tokio::spawn(async move {
-            for round in 1..60_u32 {
-                for n in 0..40_u32 {
+            for round in 1..400_u32 {
+                for n in 0..5_u32 {
                     let value = round.to_be_bytes();
                     puts.put("one", &n.to_be_bytes(), &value).await.unwrap();
                 }
             }
         });
-        let mut lists = 0;
+        let (mut lists, mut others) = (0, std::collections::BTreeSet::new());
         while !puts.is_finished() {
             let mut list = kv.scan("one", b"").await.unwrap();
             list.sort();
-            let rounds: Vec<&Vec<u8>> = list.iter().map(|(_, v)| v).collect();
+            assert_eq!(list.len(), 2_000);
+            let rounds: Vec<&Vec<u8>> = list.iter().take(5).map(|(_, v)| v).collect();
             assert!(rounds.windows(2).all(|w| w[0] >= w[1]), "{rounds:?}");
-            assert_eq!(rounds.len(), 40);
+            others.insert(rounds[0].clone());
             lists += 1;
         }
         puts.await.unwrap();
-        assert!(lists > 5, "{lists}");
+        println!("{lists} lists, at {} different rounds", others.len());
+        assert!(others.len() > 5, "{} of {lists}", others.len());
     }
 
     /// A pair that cannot be read is an error that says so for good, and no other pair is hurt by it.
@@ -1638,6 +1641,15 @@ mod in_the_store {
         panic!("it waits for something")
     }
 
+    /// A copy of the folder whose file of pairs is as a killed process leaves it: every page is in the write-ahead file.
+    fn as_a_kill_leaves_it(from: &Path, to: &Path) {
+        let c = Connection::open(from.join("rooms.db")).unwrap();
+        c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; VACUUM")
+            .unwrap();
+        // the connection is open still: its end would cut the file
+        copy_folder(from, to);
+    }
+
     /// **A write-ahead file is zeros before it is cut**: SQLite only cuts it, and the keys in it would stay on the disk. Here a killed process left all pairs in one.
     #[test]
     fn a_write_ahead_file_is_zeros_before_it_is_cut() {
@@ -1649,15 +1661,7 @@ mod in_the_store {
         let (first, left) = (home.path().join("first"), home.path().join("left"));
         let (_, before) = rt.block_on(with_a_file(&first, 50));
         let sealed = sealed_in(&first.join("rooms.db"));
-        let c = Connection::open(first.join("rooms.db")).unwrap();
-        c.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; \
-             UPDATE encrypted_kv SET value_ct = value_ct, key_ct = key_ct",
-        )
-        .unwrap();
-        // as a kill leaves them: the connection is open still
-        copy_folder(&first, &left);
-        drop(c);
+        as_a_kill_leaves_it(&first, &left);
         let path = left.join("rooms.db");
         let wal = bytes_of(&path, "-wal");
         assert!(sealed.iter().all(|s| has(&wal, s)), "they are not in it");
@@ -1823,11 +1827,29 @@ mod in_the_store {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "it needs a C compiler"]
     async fn a_power_cut_in_all_files() {
+        the_power_goes(false).await;
+    }
+
+    /// The same where a killed process left all pairs in a write-ahead file.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "it needs a C compiler"]
+    async fn a_power_cut_in_all_files_behind_a_kill() {
+        the_power_goes(true).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn the_power_goes(behind_a_kill: bool) {
         let home = tempfile::tempdir().unwrap();
-        let (first, tools) = (home.path().join("first"), home.path().join("tools"));
+        let (mut first, tools) = (home.path().join("first"), home.path().join("tools"));
         std::fs::create_dir(&tools).unwrap();
         let (_, before) = with_a_file(&first, 300).await;
         let sealed = sealed_in(&first.join("rooms.db"));
+        if behind_a_kill {
+            let left = home.path().join("left");
+            as_a_kill_leaves_it(&first, &left);
+            first = left;
+        }
         let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("design/ceg-store/bench/trace.c");
         let (library, trace) = (tools.join("trace.so"), tools.join("trace"));
         let made = Command::new("cc")
@@ -1838,15 +1860,16 @@ mod in_the_store {
         assert!(made.expect("a C compiler").success());
         let mut disk = BTreeMap::new();
         files(&first, &first, &mut disk);
-        // SQLite's files as the system shows them, and how many writes beside the database had a pair in them
+        // SQLite's files as the system shows them
         let mut shown: BTreeMap<String, Vec<u8>> = disk
             .iter()
             .map(|(name, file)| (name.clone(), file.safe.to_vec()))
             .collect();
-        let mut beside = 0;
         let parts: std::collections::HashSet<&[u8]> = sealed.iter().map(Vec::as_slice).collect();
         let has_some = |bytes: &[u8]| bytes.windows(16).any(|w| parts.contains(w));
         assert!(sealed.iter().all(|s| s.len() == 16) && has_some(&shown["/rooms.db"]));
+        let in_it = shown.get("/rooms.db-wal").is_some_and(|wal| has_some(wal));
+        assert_eq!(in_it, behind_a_kill);
         let moved = home.path().join("moved");
         copy_folder(&first, &moved);
         let child = a_child(&moved)
@@ -1876,7 +1899,6 @@ mod in_the_store {
                 if name.starts_with("/rooms.db") {
                     let img = shown.entry(name.clone()).or_default();
                     if op == b'w' {
-                        beside += usize::from(name != "/rooms.db" && has_some(data));
                         apply(img, &Op::Write(off, data.to_vec()), None);
                     } else {
                         let from = if op == b't' { len.min(img.len()) } else { 0 };
@@ -1918,8 +1940,6 @@ mod in_the_store {
                 disks.push(disk.clone());
             }
         }
-        assert!(beside > 0, "no pair came into a file beside the database");
-        println!("{beside} writes beside the database had a sealed pair in them");
         let (mut marked, mut wrote) = (0, 0);
         for (n, disk) in disks.iter().enumerate() {
             wrote += usize::from(disk.contains_key("/rooms.db-wal"));
@@ -2033,7 +2053,7 @@ const MUTANTS: &[(&str, &str)] = &[
     ("none", "in_the_store::a_full_disk_loses_nothing"),
     ("none", "in_the_store::a_kill_at_every_step"),
     ("none", "in_the_store::a_list_is_of_one_moment"),
-    ("none", "in_the_store::a_power_cut_in_all_files"),
+    ("none", "in_the_store::a_power_cut_in_all_files_behind_a_kill"),
     ("none", "in_the_store::a_power_cut_under_the_store"),
     ("none", "in_the_store::a_store_is_found_where_its_folder_has_moved"),
     ("none", "in_the_store::a_store_without_its_record_is_no_new_one"),
@@ -2075,7 +2095,7 @@ const MUTANTS: &[(&str, &str)] = &[
     ("stale", "in_the_store::a_kill_at_every_step"),
     ("touch_first", "in_the_store::a_full_disk_loses_nothing"),
     ("wal", "in_the_store::a_write_ahead_file_is_zeros_before_it_is_cut"),
-    ("wal", "in_the_store::a_power_cut_in_all_files"),
+    ("wal", "in_the_store::a_power_cut_in_all_files_behind_a_kill"),
 ];
 #[cfg(feature = "ceg-under-test")]
 #[test]
