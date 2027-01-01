@@ -1,0 +1,2 @@
+--test halves_on_sqlite --test piece_doors --test same_file_two_rooms
+all()
