@@ -1,0 +1,107 @@
+"""CIRISPersist#1389 — how ``Engine(...)`` opens a store, and what it says when it refuses.
+
+Hosts look for parts of a refusal's sentence (CIRISAgent: ``persist did not create``), so the whole sentence has to reach
+Python, in a ``RuntimeError``; an address this build cannot open is a ``ValueError``.
+"""
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+
+import pytest
+
+import ciris_persist
+
+
+@pytest.fixture(autouse=True)
+def _no_engine_before_or_after():
+    ciris_persist.reset_engine()
+    yield
+    ciris_persist.reset_engine()
+
+
+def _open(dsn: str, key: str = "open-surface") -> "ciris_persist.Engine":
+    return ciris_persist.Engine(dsn=dsn, signing_key_id=key)
+
+
+def _ceg(dsn: str) -> "ciris_persist.Engine":
+    try:
+        return _open(dsn)
+    except ValueError as e:
+        if "`ceg`" in str(e) and "feature" in str(e):
+            pytest.skip("wheel built without the new store")
+        raise
+
+
+def test_no_move_is_under_way() -> None:
+    assert ciris_persist.move_under_way() is None
+
+
+def test_an_unknown_address_is_a_value_error() -> None:
+    with pytest.raises(ValueError, match="unrecognized dsn scheme: \"nonsense://x\""):
+        _open("nonsense://x")
+
+
+def test_a_folder_opens_closes_and_opens_again(tmp_path) -> None:
+    dsn = f"ceg://{tmp_path / 'node.ceg'}"
+    eng = _ceg(dsn)
+    held = len(eng.edition2_statements_since(None, 1000))
+    assert held > 0, "a fresh node has the genesis that is built in"
+    eng.close(force=True)
+    del eng
+    ciris_persist.reset_engine()
+    ciris_persist.engine_teardown_wait()
+    eng = _open(dsn)
+    assert len(eng.edition2_statements_since(None, 1000)) == held
+
+
+def test_what_the_store_says_reaches_python_whole(tmp_path) -> None:
+    """A folder that cannot be made, for a file is in its way."""
+    (tmp_path / "file").write_text("not a folder")
+    with pytest.raises(RuntimeError, match="open: store: backend: ceg: open: .+"):
+        _ceg(f"ceg://{tmp_path / 'file' / 'node.ceg'}")
+    # the refused open holds nothing: another one goes through
+    assert _open("sqlite::memory:").is_closed is False
+
+
+def test_a_file_persist_did_not_create_is_refused(tmp_path) -> None:
+    db = tmp_path / "other.db"
+    with sqlite3.connect(db) as c:
+        c.execute("CREATE TABLE tasks (id TEXT)")
+    c.close()
+    try:
+        eng = _open(f"sqlite:///{db}")
+    except ValueError as e:
+        pytest.skip(str(e))
+    except RuntimeError as e:
+        assert "persist did not create" in str(e)
+    else:
+        # `ceg-under-test`: the address opens a folder beside the file, and the file is not looked at
+        del eng
+        assert (tmp_path / "other.db.ceg").is_dir()
+    with sqlite3.connect(db) as c:
+        assert c.execute("SELECT count(*) FROM sqlite_master").fetchone() == (1,)
+    c.close()
+
+
+def test_two_threads_that_open_at_once_get_one_engine(tmp_path) -> None:
+    """The one that waits must not hold the GIL, for the other needs it to come back."""
+    dsn, got, failed = f"sqlite:///{tmp_path / 'two.db'}", [], []
+    start = threading.Barrier(4)
+
+    def opens() -> None:
+        start.wait()
+        try:
+            got.append(_open(dsn))
+        except Exception as e:  # noqa: BLE001 - said below
+            failed.append(e)
+
+    threads = [threading.Thread(target=opens, daemon=True) for _ in range(4)]
+    for t in threads:
+        t.start()
+    until = time.monotonic() + 60
+    for t in threads:
+        t.join(max(0.0, until - time.monotonic()))
+    assert not any(t.is_alive() for t in threads), "an open never came back"
+    assert not failed and len(got) == 4
