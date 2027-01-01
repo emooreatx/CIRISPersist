@@ -1,0 +1,27 @@
+name: power cuts under real file systems, a try
+permissions: {contents: read}
+concurrency: {group: 'rc-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  try:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - run: ./prepare.sh
+    - name: f2fs mended three times
+      run: |
+        set +e
+        echo "#### plain copies, no block log, f2fs as it is"
+        sudo ./real-cuts plain volume=f2fs work=append steps=1060 seeds=1..4 2>&1 | tail -12
+        sudo ./real-cuts plain volume=ext4 work=append steps=1060 seeds=1..4 2>&1 | tail -12
+        ./mended-f2fs.sh module/f2fs || exit 1
+        sudo rmmod f2fs; sudo insmod module/f2fs/mended.ko
+        sudo ./real-cuts plain volume=f2fs work=append steps=1060 seeds=1..4 2>&1 | tail -12
+        sudo ./real-cuts run volume=f2fs-noinline work=append steps=10000 seeds=1..5 cuts=600 second=0 minutes=4 2>&1 | grep 'of .* syncs\|together'
+        sudo ./real-cuts run volume=f2fs-noinline seeds=1..999 cuts=400 second=0 minutes=16 2>&1 | tail -26
+        sudo ./real-cuts run volume=f2fs seeds=1..999 cuts=400 second=0 minutes=8 2>&1 | tail -26
+        sudo ./real-cuts run volume=ext4 mistake=all seeds=1..30 cuts=100 second=0 minutes=2 2>&1 | tail -26
