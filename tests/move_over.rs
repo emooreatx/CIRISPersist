@@ -1849,7 +1849,7 @@ async fn what_the_new_store_has_lost_comes_back_from_the_old_file() {
 }
 
 /// The row that is the `n`-th of this old store, and the one behind it, which names it as its target.
-fn a_row_and_its_namer(path: &Path, n: u64) -> [RowId; 2] {
+fn a_row_and_its_namer(path: &Path, n: i64) -> [RowId; 2] {
     let c = Connection::open(path).expect("open");
     let sql = "SELECT row_id FROM ceg_statements ORDER BY first_held_us LIMIT 1 OFFSET ?1";
     [n, n + 1].map(|n| {

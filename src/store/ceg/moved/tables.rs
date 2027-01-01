@@ -41,7 +41,7 @@ pub(super) const LEFT_OUT: &[(&str, &str, &str)] = &[];
 /// A line as the record that the new store keeps.
 pub(super) fn of_a_record(records: &Records, line: &Line<'_>) -> Result<Vec<Fact>, NotRead> {
     let mut row = Row::default();
-    let columns = line.as_ref().column_names().into_iter();
+    let columns = line.as_ref().column_names();
     for column in columns.filter(|c| *c != "_line") {
         let value = line.get_ref(column).map_err(|_| NotRead(records.name))?;
         let cell = match value {
