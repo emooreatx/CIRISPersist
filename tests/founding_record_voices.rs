@@ -438,6 +438,7 @@ async fn invite(
         group: &r.group,
         member: &p.pen.iss,
         head: &record,
+        further_heads: &[],
         effective_at_ms: at + 20,
         asserted_at_ms: at + 20,
         voice: a_voice,
@@ -809,8 +810,9 @@ async fn a_founder_signs_from_a_second_device(dsn: &str, shape: Shape) {
     }
 }
 
-/// The record's own family is counted: its door takes no authored withdrawal,
-/// and a counted one by a single voice ends nobody's seat.
+/// A withdrawal under the record's own family is taken, authored (that is how a holder
+/// lays a duty down) or counted. The first states no duty and the second is a single
+/// voice's: neither ends a seat, a founder's own or anybody's.
 async fn a_withdrawal_under_the_records_own_family(dsn: &str, shape: Shape) {
     let w = world(dsn).await;
     let e = &w.store;
@@ -829,10 +831,11 @@ async fn a_withdrawal_under_the_records_own_family(dsn: &str, shape: Shape) {
     let head = newest_head(e, &r.group).await;
     for by in [founders[0], &w.other] {
         let d = claim_withdraw(&by.pen, &r.voices[0], Some(&head), FOUNDED + 1_000).expect("draft");
-        let out = e.put_edition2_statement(&sign(by, &d).await, None).await;
-        assert!(
-            matches!(&out, Err(x) if x.to_string().contains("author_column")),
-            "{shape:?}: an authored withdrawal is refused: {out:?}"
+        land(e, "the authored withdrawal", &sign(by, &d).await).await;
+        assert_eq!(
+            reading(e, &r.group).await,
+            before,
+            "{shape:?}: one that states no duty ends nothing"
         );
         let d = counted_withdraw(
             &by.pen,
@@ -888,6 +891,7 @@ async fn members_withdraw_a_lone_founders_record(dsn: &str, shape: Shape) {
         group: &r.group,
         member: &w.a.pen.iss,
         head: &head,
+        further_heads: &[],
         effective_at_ms: FOUNDED + 6_000,
         asserted_at_ms: FOUNDED + 6_000,
         voice: RoomVoice::Public,
@@ -1168,6 +1172,7 @@ async fn the_room_goes_on(dsn: &str, shape: Shape) {
             group: &r.group,
             member: &d.pen.iss,
             head: &head,
+            further_heads: &[],
             effective_at_ms: FOUNDED + 2_000,
             asserted_at_ms: FOUNDED + 2_000,
             voice: own_head

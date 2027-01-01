@@ -111,6 +111,10 @@ async fn slot(e: &Engine, sha: &[u8; 32], key: &str) -> Option<(String, String)>
     if let Some(b) = e.sqlite_backend() {
         return b.get_at_rest_grant(sha, key).await.expect("slot");
     }
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(b) = e.backend() {
+        return b.get_at_rest_grant(sha, key).await.expect("slot");
+    }
     #[cfg(feature = "postgres")]
     {
         if let Some(b) = e.postgres_backend() {
@@ -124,6 +128,13 @@ async fn slot(e: &Engine, sha: &[u8; 32], key: &str) -> Option<(String, String)>
 async fn occupy(e: &Engine, sha: &[u8; 32], key: &str, wrap: &str) {
     use ciris_persist::federation::BlobStorage;
     if let Some(b) = e.sqlite_backend() {
+        return b
+            .put_at_rest_grant(sha, key, ALG, wrap, "self")
+            .await
+            .expect("occupy");
+    }
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(b) = e.backend() {
         return b
             .put_at_rest_grant(sha, key, ALG, wrap, "self")
             .await
@@ -575,6 +586,7 @@ async fn content_family(dsn: &str) {
                 kind: GroupKind::Family,
                 id: &founded.group,
                 head: &head.0,
+                further_heads: &[],
             },
             ALG,
             wrap,
@@ -707,6 +719,7 @@ async fn content_family(dsn: &str) {
             kind: GroupKind::Family,
             id: &founded.group,
             head: &head.0,
+            further_heads: &[],
         },
         ALG,
         b"B's junk wrap",
@@ -998,6 +1011,12 @@ async fn sealed(e: &Engine, voice: &str, sha: &[u8; 32], key: &str) -> Option<(S
             .await
             .expect("sealed");
     }
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(b) = e.backend() {
+        return sealed_slot(b.as_ref(), voice, sha, key)
+            .await
+            .expect("sealed");
+    }
     #[cfg(feature = "postgres")]
     {
         if let Some(b) = e.postgres_backend() {
@@ -1019,6 +1038,10 @@ async fn slot_row(
     if let Some(b) = e.sqlite_backend() {
         return b.get_at_rest_grant_row(sha, key).await.expect("slot");
     }
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(b) = e.backend() {
+        return b.get_at_rest_grant_row(sha, key).await.expect("slot");
+    }
     #[cfg(feature = "postgres")]
     {
         if let Some(b) = e.postgres_backend() {
@@ -1033,6 +1056,13 @@ async fn slot_row(
 async fn unprovenanced(e: &Engine, sha: &[u8; 32], key: &str, wrap: &str) {
     use ciris_persist::federation::BlobStorage;
     if let Some(b) = e.sqlite_backend() {
+        return b
+            .replace_at_rest_grant(sha, key, ALG, wrap, "self", None)
+            .await
+            .expect("seed");
+    }
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(b) = e.backend() {
         return b
             .replace_at_rest_grant(sha, key, ALG, wrap, "self", None)
             .await
@@ -1058,6 +1088,10 @@ async fn viewer_read(
 ) -> Result<Vec<u8>, ciris_persist::federation::BlobError> {
     use ciris_persist::federation::at_rest_cascade::orchestrate::read_for_viewer;
     if let Some(b) = e.sqlite_backend() {
+        return read_for_viewer(b.as_ref(), sha, key).await;
+    }
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(b) = e.backend() {
         return read_for_viewer(b.as_ref(), sha, key).await;
     }
     #[cfg(feature = "postgres")]
@@ -1205,8 +1239,10 @@ impl Env<'_> {
         entitling: Option<&RowId>,
         tag: &str,
     ) -> RowId {
-        self.row_with(by, voice, key, epoch, entitling, tag, None)
-            .await
+        let st = self
+            .row_with(by, voice, key, epoch, entitling, tag, None)
+            .await;
+        put(self.store, &st).await
     }
 
     /// As [`Env::row`]; with `community`, the draft's `community` member is
@@ -1221,7 +1257,7 @@ impl Env<'_> {
         entitling: Option<&RowId>,
         tag: &str,
         community: Option<&str>,
-    ) -> RowId {
+    ) -> Vec<u8> {
         let dir = self.store.federation_directory();
         let gid = group_id32(&self.group).expect("gid");
         let wt = wrap_set_to(dir.as_ref(), &gid).await.expect("wrap set");
@@ -1236,11 +1272,13 @@ impl Env<'_> {
                 kind: GroupKind::Community,
                 id: &self.group,
                 head: &head.0,
+                further_heads: &[],
             },
             Some(v) => GrantAt::PrivateRoom {
                 kind: GroupKind::Community,
                 id: &self.group,
                 head: &head.0,
+                further_heads: &[],
                 voice: &v.0,
             },
         };
@@ -1323,8 +1361,7 @@ impl Env<'_> {
                 .expect("forged draft")
             }
         };
-        let st = by.engine.sign_draft(&d).await.expect("signs");
-        put(self.store, &st).await
+        by.engine.sign_draft(&d).await.expect("signs")
     }
 
     async fn unreached(&self, epoch: u64) -> BTreeSet<String> {
@@ -1524,7 +1561,8 @@ async fn edges(env: &Env<'_>) {
     let b_key = b.pen.iss.clone();
     // Item 4: `community` is not the room the row is placed at: the mint
     // identity, the reach index and the holder arm read `community`, the room
-    // read comes from the placement. The row concludes nothing.
+    // read comes from the placement. The door refuses the row (CC 2.1;
+    // CIRISVerify 27.4.0; before, it was held and concluded nothing).
     let other_room = ciris_persist::federation::edition2::group_id::derive_group_id(
         "community",
         &["urn:another-founder"],
@@ -1534,8 +1572,11 @@ async fn edges(env: &Env<'_>) {
     let wrong = env
         .row_with(a, a_voice, &b_key, 5, None, "", Some(&other_room))
         .await;
-    env.nothing(&wrong, "a `community` that is not the placement id")
-        .await;
+    let refused = match env.store.put_edition2_statement(&wrong, None).await {
+        Ok(r) => panic!("a `community` that is not the placement id is kept: {r:?}"),
+        Err(e) => e.to_string(),
+    };
+    assert!(refused.contains("community_id"), "{refused}");
     // The forward chain: every hop of cites that reaches the minter's row
     // concludes. v63.4.0: the Kernel follows it with no depth bound (the 9th
     // hop waited before).
@@ -1862,6 +1903,7 @@ async fn epoch_private(dsn: &str) {
             group: &group,
             member: &rb.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: 1_400,
             asserted_at_ms: 1_400,
             voice: RoomVoice::Private(&head_a.0),
@@ -2008,6 +2050,7 @@ async fn epoch_private(dsn: &str) {
                 kind: GroupKind::Community,
                 id: &env.group,
                 head: &room_head.0,
+                further_heads: &[],
                 voice: &head_a.0,
             },
             ALG,
