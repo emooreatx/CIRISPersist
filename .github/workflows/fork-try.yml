@@ -1,0 +1,55 @@
+name: try
+concurrency:
+  group: move-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_NET_RETRY: '10'
+  CARGO_HTTP_MULTIPLEXING: 'false'
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  WITH: sqlite host test-anchor cirisgraph ceg ceg-under-test
+defaults:
+  run:
+    shell: bash
+jobs:
+  shapes:
+    name: a phone's shape, and cuts in all files
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+    - uses: actions/checkout@v5
+    - name: room on the disk
+      if: runner.os == 'Linux'
+      run: 'sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+
+        df -h / | tail -1
+
+        '
+    - name: rust
+      run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+    - name: build
+      run: '# the package''s own programs are built as well, and nothing may close the pipe before cargo is through
+
+        cargo test --features "$WITH" --test move_over --no-run --message-format json > "$RUNNER_TEMP/built.json"
+
+        python3 -c ''import json, sys
+
+        built = [json.loads(l) for l in open(sys.argv[1]) if l[0] == "{"]
+
+        print([x["executable"] for x in built if x.get("executable") and x["target"]["name"] == "move_over"][0])'' "$RUNNER_TEMP/built.json" > "$RUNNER_TEMP/program"
+
+        cat "$RUNNER_TEMP/program"
+
+        '
+    - name: a read-only root and one small volume
+      run: sudo -E bash design/ceg-store/step4/measure/phone.sh "$(cat "$RUNNER_TEMP/program")" 17000 250
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: '3'
+'on':
+  push:
+    branches:
+    - try/**
