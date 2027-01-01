@@ -197,6 +197,7 @@ async fn pair(dsn: &str, dsn_b: &str) -> Pair {
         &prop_row.0,
         None,
         &RoomVoice::Private(&head_b.0),
+        &[],
         1_300,
     )
     .expect("acceptance");
@@ -210,6 +211,7 @@ async fn pair(dsn: &str, dsn_b: &str) -> Pair {
             group: &group,
             member: &rb.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: 1_400,
             asserted_at_ms: 1_400,
             voice: RoomVoice::Private(&head_a.0),
@@ -488,6 +490,7 @@ async fn joiner(w: &Pair, dsn: &str) -> Joiner {
         &prop_row.0,
         None,
         &RoomVoice::Private(&head_c.0),
+        &[],
         1_700,
     )
     .expect("acceptance");
@@ -501,6 +504,7 @@ async fn joiner(w: &Pair, dsn: &str) -> Joiner {
             group: &w.group,
             member: &rc.pen.iss,
             head: &w.founding.0,
+            further_heads: &[],
             effective_at_ms: 1_800,
             asserted_at_ms: 1_800,
             voice: RoomVoice::Private(&w.head_a.0),
@@ -598,6 +602,7 @@ async fn evicted_member_is_not_served(dsn: &str, dsn_b: &str) {
         group: &w.group,
         member: &w.rb.pen.iss,
         head: &j.widening.0,
+        further_heads: &[],
         effective_at_ms: 2_000,
         asserted_at_ms: 2_000,
         voice: RoomVoice::Private(&w.head_a.0),
@@ -684,6 +689,7 @@ async fn a_walk_reads_a_whole_room_once(dsn: &str, dsn_b: &str) {
         group: &w.group,
         member: &w.rb.pen.iss,
         head: &j.widening.0,
+        further_heads: &[],
         effective_at_ms: 2_000,
         asserted_at_ms: 2_000,
         voice: RoomVoice::Private(&w.head_a.0),

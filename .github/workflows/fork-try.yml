@@ -1,0 +1,63 @@
+name: the Edge's suite on this tree
+concurrency:
+  group: edge-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_NET_RETRY: '10'
+  CARGO_HTTP_MULTIPLEXING: 'false'
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  F: transport-reticulum mesh-harness test-anchor
+on:
+  push:
+    branches:
+    - try/**
+defaults:
+  run:
+    shell: bash
+jobs:
+  edge:
+    name: ${{ matrix.store }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [sqlite, ceg]
+    steps:
+    - uses: actions/checkout@v5
+    - name: room on the disk
+      run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+    - name: what it builds with
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev && rustup toolchain install 1.97.0 --profile minimal --component clippy --component rustfmt --no-self-update
+    - name: the Edge, changed for the trial
+      run: |
+        git clone -q --depth 1 --branch v47.11.1 https://github.com/CIRISAI/CIRISEdge "$RUNNER_TEMP/edge"
+        python3 .github/edge_on_store.py "$RUNNER_TEMP/edge" "$GITHUB_WORKSPACE" ${{ matrix.store }}
+        cd "$RUNNER_TEMP/edge" && git diff | head -150
+    - name: the library's tests
+      if: always()
+      run: |
+        cd "$RUNNER_TEMP/edge"
+        cargo test --no-fail-fast --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --features "$F" -- \
+          --skip node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows \
+          --skip node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set \
+          --skip node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh \
+          --skip persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells \
+          --skip node_an_agent_keeps_the_same_in_both_places_it_runs_in \
+          --skip live_receipt_tests
+    - name: the tests with real nodes and a link, alone
+      if: always()
+      run: |
+        cd "$RUNNER_TEMP/edge"
+        cargo test --no-fail-fast --config 'profile.dev.package.ciris-edge.opt-level=1' --lib --features "$F" -- --test-threads 1 \
+          node_two_nodes_on_the_persist_adapter_exchange_what_the_store_allows \
+          node_two_nodes_dialling_each_other_on_the_persist_adapter_exchange_the_accord_set \
+          node_a_stranger_with_no_genesis_is_rooted_by_the_accord_set_over_the_mesh \
+          persist_adapter_shaped_rows_deliver_in_order_and_cross_only_in_cells \
+          node_an_agent_keeps_the_same_in_both_places_it_runs_in \
+          live_receipt_tests

@@ -3933,7 +3933,7 @@ impl SignerForm {
 /// surface, and for the `trace:*` family (already the one recipient-gated
 /// family) it would leak exactly who is reading whose reasoning. Validated
 /// at admission via [`crate::federation::admission::check_cohort_scope`].
-/// A consumer of [`crate::federation::FederationDirectory::lookup_freshness_floor`]
+/// A consumer of `crate::federation::FederationDirectory::lookup_freshness_floor`
 /// MUST apply the same cohort/consent gating persist applies to any other
 /// cohort-scoped read — this type does NOT expose a global read-receipt
 /// trail on its own.
@@ -4016,7 +4016,7 @@ pub const NODE_LOCAL_TOUCH_FORM: &str = "node_local";
 /// CC_FAMILYMAP_ANSWER: a NODE-LOCAL fold, CC 2.4.1 "node-local derived
 /// state") — **a freshness floor as this node holds it**: the fields the
 /// floor's fold reads, whichever write set them (the node-local
-/// [`crate::federation::FederationDirectory::put_touch_claim_local`] or the
+/// `crate::federation::FederationDirectory::put_touch_claim_local` or the
 /// earlier-form signed `put_touch_claim`). Read with
 /// [`crate::federation::FederationDirectory::freshness_floor`].
 ///
@@ -4187,8 +4187,8 @@ pub struct SignedTrustRevocation {
 
 /// A row from the directory — the grant + its `trusted_at`
 /// timestamp. Returned by
-/// [`super::FederationDirectory::lookup_trust`] and
-/// [`super::FederationDirectory::list_trusted_keys`].
+/// `super::FederationDirectory::lookup_trust` and
+/// `super::FederationDirectory::list_trusted_keys`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrustRow {
     /// Subject of the grant.
@@ -4209,7 +4209,7 @@ pub struct TrustRow {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
-/// Filter for [`super::FederationDirectory::list_trusted_keys`].
+/// Filter for `super::FederationDirectory::list_trusted_keys`.
 /// All fields AND-composed; every field optional.
 #[derive(Debug, Clone, Default)]
 pub struct TrustFilter {
@@ -4277,8 +4277,7 @@ impl TrustClass {
     /// Parse the TEXT-column wire form. `None` for any value outside
     /// the closed set — the caller surfaces it as a backend decode
     /// error (the DB CHECK constraint should make this unreachable on
-    /// reads, but writes via [`update_peer_trust`](super::
-    /// FederationDirectory::update_peer_trust) use the typed variant
+    /// reads, but writes via `update_peer_trust` use the typed variant
     /// directly).
     pub fn from_wire_str(s: &str) -> Option<Self> {
         match s {
@@ -4726,7 +4725,7 @@ pub struct KnownWireHash {
     /// When a peer most recently advertised this hash. **Moves**, once per
     /// wrap of edge's re-sweep — which is what makes it a sound ageing
     /// column and, for the same reason, an unsound cursor (see
-    /// [`FederationDirectory::list_known_wire_hashes_since`]).
+    /// `FederationDirectory::list_known_wire_hashes_since`).
     pub last_advertised_at: DateTime<Utc>,
     /// **LOCAL-ONLY.** The peer that advertised this hash to this node.
     ///
@@ -4909,11 +4908,12 @@ pub struct ActiveHalt {
     pub active_halt_id: String,
     /// When the halt became active (the wall instant of receipt: a report).
     pub set_at: DateTime<Utc>,
-    /// v62.0.0 (HALT-235; CIRISVerify 23.5.0) — the node's whole halt latch
-    /// (`ciris_verify_core::accord_halt_latch::HaltLatch`) as JSON: the
-    /// latched halt's counted `elapsed_ms` and the last monotonic checkpoint.
-    /// `None` on a row written before the latch was stored (or by the
-    /// earlier-form `set_active_halt` host verb): the door re-derives it.
+    /// v62.0.0 (HALT-235) — what this node has written down of the accord's
+    /// halts, as JSON (v63.9.0: [`crate::ask::halts::HaltNotes`]; before,
+    /// CIRISVerify's latch, which is read as well): each halt that latched here
+    /// with the time counted since. `None` on a row written before that was
+    /// stored (or by the earlier-form `set_active_halt` host verb): the door
+    /// reads the held rows again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latch_json: Option<String>,
 }
