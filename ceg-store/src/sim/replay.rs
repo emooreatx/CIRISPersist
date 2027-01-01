@@ -33,6 +33,36 @@ pub struct Record {
 }
 
 impl Record {
+    /// Say what was done from this operation on.
+    pub(super) fn tell(&self, from: usize) {
+        let mut names: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+        for (i, name) in self.start.0.keys().enumerate() {
+            names.insert(i, name.to_string());
+        }
+        for (i, op) in self.ops.iter().enumerate() {
+            if let super::Op::Make { name, file } = op {
+                names.insert(*file, name.to_string());
+            }
+            if i < from {
+                continue;
+            }
+            let n = |f: &usize| names.get(f).cloned().unwrap_or_else(|| format!("#{f}"));
+            let told = match op {
+                super::Op::Make { name, .. } => format!("make {name}"),
+                super::Op::Delete { name } => format!("delete {name}"),
+                super::Op::SyncFolder { .. } => "sync the folder".into(),
+                super::Op::Write { file, at, bytes } => {
+                    format!("write {} at {at}, {} bytes, zeros {}", n(file), bytes.len(), bytes.iter().all(|b| *b == 0))
+                }
+                super::Op::Truncate { file, len } => format!("truncate {} to {len}", n(file)),
+                super::Op::Sync { file } => format!("sync {}", n(file)),
+                super::Op::SyncFailed { file } => format!("sync of {} FAILED", n(file)),
+                super::Op::Nothing => "NOTHING (it failed)".into(),
+            };
+            eprintln!("WHERE   {i} {told}");
+        }
+    }
+
     /// How many operations it has.
     pub fn len(&self) -> usize {
         self.ops.len()
