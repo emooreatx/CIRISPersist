@@ -401,11 +401,13 @@ async fn lists_are_put_right_after_a_loss() {
         batch.delete(LISTS, place("b", 1));
         batch.put(ROWS, NOTES.at(&["c"]), b"no record".to_vec());
         batch.put(LISTS, place("d", 9), vec![]);
+        // and the table's own number, which is no place
+        batch.put(LISTS, vec![4], b"a number".to_vec());
         batch.write(store).unwrap();
         assert_eq!(put_right(store, &[&NOTES]).unwrap(), 3);
         let mut left = store.facts(LISTS, &[], 100).unwrap();
         left.sort();
-        let mut wanted = ["b", "c", "d"].map(|id| place(id, 1));
+        let mut wanted = vec![vec![4], place("b", 1), place("c", 1), place("d", 1)];
         wanted.sort();
         assert_eq!(left, wanted);
         assert_eq!(put_right(store, &[&NOTES]).unwrap(), 0);
