@@ -173,8 +173,13 @@ ALL = [
     ("copy: the word of a close is in it", [(K, '["reserve", "closed", MAKING', '["reserve", "reserve", MAKING')], COPY, "can_go"),
     ("copy: what was left out is not told", [(K, "facts, left_out, ..", "facts, left_out: vec![], ..")], COPY, "can_go"),
     ("copy: a store that has stopped is not copied", [(K, "            _ = store.flush_index(&mut w);\n", ""), (K, "        if !store.is_stopped() {\n", "        if store.is_stopped() {\n            return Err(Error::Stopped);\n        }\n        if true {\n")], COPY, "stopped"),
+    ("copy: the index is not in it", [(K, "names.retain(|n| !n.starts_with(\"bytes/\") && ", "names.retain(|n| n != \"index\" && !n.starts_with(\"bytes/\") && ")], COPY, "what_the_store_has"),
+    ("copy: it ends where the store cannot flush", [(K, "            _ = store.flush_index(&mut w);\n", "            store.flush_index(&mut w)?;\n"), (K, "            _ = w.log.note_the_end();\n", "            w.log.note_the_end()?;\n"), (K, "        _ = self.store.flush();\n", "        self.store.flush()?;\n")], COPY, "stores_own_disk"),
+    # where the two logs end
+    ("copy: a log begun anew begins at the beginning", [("src/log/chain.rs", "self.last.max(self.first)", "self.first - 1")], "log_position", "begun_anew"),
     # when it is whole
-    ("copy: one that is not finished is a store", [(K, "            Some(_) => return Err(Error::CopyNotWhole { file: None }),", "            Some(_) => {}")], COPY, "was_cut_is"),
+    ("copy: an error of a sync is passed over", [(K, "        self.to.settle(&self.new)?;\n", "        _ = self.to.settle(&self.new);\n")], COPY, "leaves_no_copy"),
+    ("copy: one that is not finished is a store", [(K, "                Some(_) => return Err(Error::CopyNotWhole { file: None }),", "                Some(_) => {}")], COPY, "was_cut_is"),
     ("copy: its word comes before the rest is safe", [(K, "        self.settle()?;\n        for name in &self.all", "        for name in &self.all")], COPY, "was_cut_is"),
     ("copy: and is not synced", [(K, "        word.sync()?;\n", "")], COPY, "was_cut_is"),
     ("copy: the mark goes before its word is there", [(K, "        let word = make(to, COPIED)?;\n", "        lost::take_away(to, MAKING)?;\n        let word = make(to, COPIED)?;\n")], COPY, "was_cut_is"),
@@ -199,6 +204,7 @@ ALL = [
     ("copy: a damaged word is believed", [(K, "    if crc != format!(\"{:08x}\", h.finalize()) {", "    if crc.is_empty() {")], COPY, "other_files"),
     ("copy: the word has one place", [(K, "text(&said).repeat(2)", "text(&said).repeat(1)")], COPY, "other_files"),
     ("copy: a newer one is damaged", [(K, "        return Err(Error::Newer);\n", "        return Ok(None);\n")], COPY, "newer"),
+    ("copy: what a killed open left of the word stays", [(K, "            if size(files, COPIED)?.is_some() {\n", "            if false {\n")], COPY, "is_back"),
     # the look at it
     ("copy: the look compares no files", [(X, "not_as_listed(&**files, &said)?.into_iter()", "not_as_listed(&**files, &said)?.into_iter().take(0)")], COPY, "other_files"),
     ("copy: nor tells that one place of the word is damaged", [(X, "(!both).then_some(", "(!both && false).then_some(")], COPY, "other_files"),
