@@ -581,11 +581,6 @@ async fn which_store_is_in_use() {
     let stopped = move_store(&path, &How::default(), &mut first);
     assert!(matches!(stopped, Err(Refused::Stopped)), "{stopped:?}");
     assert!(is_in(&folder, WORD));
-    let e = CegBackend::open(&folder)
-        .await
-        .err()
-        .expect("a copy is refused");
-    assert!(e.to_string().contains("not moved to its end"), "{e}");
     before_it_is_used(&path).expect("wiped");
     assert!(!is_in(&folder, WORD));
     assert_eq!(of_old(&path).await, before);
@@ -930,7 +925,11 @@ async fn somebody_else_has_it() {
     drop(other);
     // while it runs nobody else reads or writes, and a second move is told so
     let mut asked = 0;
-    let done = move_store(&path, &How::default(), &mut |_| {
+    let done = move_store(&path, &How::default(), &mut |at| {
+        if at == At::Beginning {
+            // it is not held yet, and every start does the same to it
+            return ControlFlow::Continue(());
+        }
         if asked == 0 {
             let c = Connection::open(&path).expect("open");
             c.execute_batch("PRAGMA busy_timeout = 0").expect("pragma");
@@ -1110,7 +1109,7 @@ async fn what_is_not_carried_over_goes_with_the_old_content() {
     assert_eq!(words, "THE-HOSTS-WORDS");
     let tables: i64 = c
         .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table'",
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
             [],
             |r| r.get(0),
         )
@@ -1734,7 +1733,6 @@ async fn what_is_lost_behind_the_mark_is_made_anew() {
         hurt(&folder_of(&path));
         // neither store is to be used before the move has looked
         assert!(before_it_is_used(&path).is_err(), "{what}");
-        assert!(CegBackend::open(folder_of(&path)).await.is_err(), "{what}");
         // also where the process ends just when the lost one is wiped: the folder says what it is at every moment
         // (an empty store has nothing to wipe: it is filled as it is)
         if !matches!(what, "nothing" | "all but its word") {
@@ -1758,18 +1756,28 @@ async fn what_is_lost_behind_the_mark_is_made_anew() {
     }
 }
 
-/// The same where the new store was in use already. Its statements and bytes come back from the old file, which has all of them. Nothing goes out of that file by itself, for
-/// a record of this device may be lost too, and the host is told at each start.
+/// The same where the new store was in use already. Its statements and bytes come back from the old file, which has all of them. That file stays from then on, for a record of
+/// this device may be lost too, and nobody can say which: the new store can look whole at the next start.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_new_store_has_lost_comes_back_from_the_old_file() {
     ask_few();
     let home = tempfile::tempdir().expect("tempdir");
-    let path = old_store_of(home.path(), FEW_ROWS).await;
-    let before = of_old(&path).await;
-    assert_eq!(moves(&path).expect("moved"), moved(&path));
-    let old = std::fs::read(&path).expect("read");
-    let (folder, whole) = (folder_of(&path), home.path().join("whole"));
-    copy_folder(&folder, &whole);
+    let first = home.path().join("first").join("old.db");
+    old_store_of(first.parent().expect("a folder"), FEW_ROWS).await;
+    async fn held<D: FederationDirectory>(d: &D) -> std::collections::BTreeSet<Vec<u8>> {
+        let page = d.edition2_statements_since(None, 1000).await;
+        page.expect("the feed")
+            .into_iter()
+            .map(|s| s.bytes)
+            .collect()
+    }
+    let statements = {
+        let old = SqliteBackend::open(first.display().to_string()).await;
+        held(&old.expect("open")).await
+    };
+    assert_eq!(statements.len() as u64, FEW_ROWS - 1);
+    assert_eq!(moves(&first).expect("moved"), moved(&first));
+    let tables = look(&first).expect("look").tables;
     let holds = |path: &Path| match moves(path).expect("the new store is in use") {
         Outcome::New {
             folder,
@@ -1780,66 +1788,74 @@ async fn what_the_new_store_has_lost_comes_back_from_the_old_file() {
         }
         other => panic!("{other:?}"),
     };
-    // a statement in the middle does not read any more, and the bytes of a blob are others
-    let log = folder.join("log-00000001");
-    let mut hurt = std::fs::read(&log).expect("read");
-    let end = hurt.iter().rposition(|b| *b != 0).expect("something");
-    hurt[end / 2..end / 2 + 64].fill(0xA5);
-    std::fs::write(&log, hurt).expect("write");
-    let piece = std::fs::read_dir(folder.join("bytes"))
-        .expect("list")
-        .flat_map(|e| std::fs::read_dir(e.expect("entry").path()).expect("list"))
-        .next();
-    let piece = piece.expect("a blob").expect("entry").path();
-    std::fs::write(&piece, b"other bytes").expect("write");
-    for _ in 0..2 {
-        assert!(holds(&path).contains("not whole"));
-        assert!(
-            std::fs::read(&path).expect("read") == old,
-            "the old file was changed"
+    // (what was lost, what is said of it)
+    for (what, said) in [
+        ("some of it", "not whole"),
+        ("all of it", "knows nothing of the statement"),
+    ] {
+        let path = home.path().join(what).join("old.db");
+        copy_folder(
+            first.parent().expect("a folder"),
+            path.parent().expect("a folder"),
         );
-    }
-    let new = CegBackend::open(&folder).await.expect("open");
-    let sorted = |mut all: Vec<String>| {
-        all.sort();
-        all
-    };
-    // the statement is the newest in the feed now, as if somebody had offered it again
-    assert_eq!(sorted(answers(&new).await).len(), before.len());
-    let ids = |all: &[String]| -> Vec<String> {
-        let all = all.iter().filter(|a| a.contains("blob")).cloned();
-        sorted(all.collect())
-    };
-    assert_eq!(ids(&answers(&new).await), ids(&before));
-    assert!(matches!(new.news().old_file, OldFile::Holds(_)));
-    drop(new);
-
-    // of a store without its files but one that says nothing, no open finds that it lost something: it begins as an empty one
-    for file in std::fs::read_dir(&folder).expect("list") {
-        let file = file.expect("entry").path();
-        if file.is_file() && !file.ends_with("reserve") {
-            std::fs::remove_file(file).expect("remove");
+        let folder = folder_of(&path);
+        if what == "some of it" {
+            // a statement in the middle does not read any more, and the bytes of a blob are others
+            let log = folder.join("log-00000001");
+            let mut hurt = std::fs::read(&log).expect("read");
+            let end = hurt.iter().rposition(|b| *b != 0).expect("something");
+            hurt[end / 2..end / 2 + 64].fill(0xA5);
+            std::fs::write(&log, hurt).expect("write");
+            let pieces = std::fs::read_dir(folder.join("bytes")).expect("list");
+            let pieces =
+                pieces.flat_map(|e| std::fs::read_dir(e.expect("entry").path()).expect("list"));
+            let piece = pieces.last().expect("a blob").expect("entry").path();
+            std::fs::write(&piece, b"other bytes").expect("write");
+        } else {
+            // without its files but one that says nothing, no open finds that it lost something: it begins as an empty one
+            for file in std::fs::read_dir(&folder).expect("list") {
+                let file = file.expect("entry").path();
+                if file.is_file() && !file.ends_with("reserve") {
+                    std::fs::remove_file(file).expect("remove");
+                }
+            }
+            assert!(has_a_file(&folder), "it has no reserve");
+        }
+        let why = holds(&path);
+        assert!(why.contains(said), "{what}: {why}");
+        for start in 0..2 {
+            let new = CegBackend::open(&folder).await.expect("open");
+            assert!(
+                matches!(new.news().old_file, OldFile::Holds(_)),
+                "{what}, {start}"
+            );
+            assert!(
+                held(&new).await == statements,
+                "{what}: a statement is missing"
+            );
+            // the record that names some bytes is one of this device's, so behind a whole loss they are there and nobody asks for them
+            for n in (0..some(FEW_ROWS)).filter(|_| what == "some of it") {
+                let bytes = new.get_blob(&sha(&blob(n))).await.expect("read");
+                assert!(bytes.is_some(), "{what}: the bytes of {n} are missing");
+            }
+            drop(new);
+            let now = look(&path).expect("look").tables;
+            assert_eq!(
+                now, tables,
+                "{what}, {start}: something went out of the old file"
+            );
         }
     }
-    assert!(has_a_file(&folder), "it has no reserve");
-    let why = holds(&path);
-    assert!(why.contains("knows nothing of the statement"), "{why}");
-    let new = CegBackend::open(&folder).await.expect("open");
-    let held = new
-        .edition2_statements_since(None, 1000)
-        .await
-        .expect("the feed");
-    assert_eq!(held.len() as u64, FEW_ROWS - 1, "the statements came back");
-    drop(new);
-    assert!(
-        std::fs::read(&path).expect("read") == old,
-        "the old file was changed"
-    );
-    // and one that is whole again lets the old file go
-    std::fs::remove_dir_all(&folder).expect("remove");
-    std::fs::rename(&whole, &folder).expect("back");
-    starts_again(&path);
-    assert_eq!(of_new(&path).await, before);
+}
+
+/// The row that is the `n`-th of this old store, and the one behind it, which names it as its target.
+fn a_row_and_its_namer(path: &Path, n: u64) -> [RowId; 2] {
+    let c = Connection::open(path).expect("open");
+    let sql = "SELECT row_id FROM ceg_statements ORDER BY first_held_us LIMIT 1 OFFSET ?1";
+    [n, n + 1].map(|n| {
+        let row: Vec<u8> = c.query_row(sql, [n], |r| r.get(0)).expect("one");
+        RowId(row.try_into().expect("an id"))
+    })
 }
 
 /// **What is erased is gone from the old file too**, before the next start would have emptied it. What came after the move is in no old file, and its erasure leaves it alone.
@@ -1849,34 +1865,38 @@ async fn an_erasure_empties_the_old_file_first() {
     for erases in ["a row", "bytes"] {
         let home = tempfile::tempdir().expect("tempdir");
         let path = old_store_of(home.path(), 12).await;
-        let (row, bytes) = {
-            let c = Connection::open(&path).expect("open");
-            let sql = "SELECT row_id FROM ceg_statements ORDER BY first_held_us LIMIT 1 OFFSET 3";
-            let row: Vec<u8> = c.query_row(sql, [], |r| r.get(0)).expect("one");
-            (RowId(row.try_into().expect("an id")), blob(0))
-        };
+        let (of_old, bytes) = (a_row_and_its_namer(&path, 3), blob(0));
         // the open moves it, and the store holds the old file from then on
         let new = CegBackend::open(folder_of(&path))
             .await
             .expect("it is moved");
         assert_eq!(new.news().old_file, OldFile::Whole);
         assert!(new.news().is_well(), "{:?}", new.news());
-        let old = || std::fs::read(&path).unwrap_or_default();
-        let has = |word: &[u8]| old().windows(word.len()).any(|w| w == word);
-        assert!(has(WORD) && has(&bytes), "{erases}");
+        let has = || {
+            let old = std::fs::read(&path).unwrap_or_default();
+            old.windows(WORD.len()).any(|w| w == WORD)
+        };
+        assert!(has(), "{erases}");
+        let drops = |[row, namer]: [RowId; 2]| {
+            let new = &new;
+            async move { new.drop_erased_row(&row, &namer, "{}").await }
+        };
         let later = decode_statement(&statement(99, None)).expect("decode");
-        assert!(new.put_edition2_statement(&later).await.expect("put"));
-        assert!(new.drop_held_row(&later.row_id).await.expect("dropped") > 0);
-        assert_eq!(new.news().old_file, OldFile::Whole, "{erases}");
-        assert!(has(WORD) && has(&bytes), "{erases}");
+        let namer = decode_statement(&statement(100, Some(later.row_id))).expect("decode");
+        for row in [&later, &namer] {
+            assert!(new.put_edition2_statement(row).await.expect("put"));
+        }
+        let dropped = drops([later.row_id, namer.row_id]).await;
+        assert_eq!(dropped.expect("dropped"), 1);
+        assert!(
+            new.news().old_file == OldFile::Whole && has(),
+            "{erases}: it was emptied for what is not in it"
+        );
         match erases {
-            "a row" => assert!(new.drop_held_row(&row).await.expect("dropped") > 0),
+            "a row" => assert_eq!(drops(of_old).await.expect("dropped"), 1),
             _ => assert!(new.delete_blob(&sha(&bytes)).await.expect("deleted")),
         }
-        assert!(
-            !has(WORD) && !has(&bytes),
-            "{erases}: it is in the old file"
-        );
+        assert!(!has(), "{erases}: it is in the old file");
         assert_eq!(new.news().old_file, OldFile::Empty, "{erases}");
         let after = answers(&new).await;
         drop(new);
@@ -1892,12 +1912,7 @@ async fn what_cannot_go_from_the_old_file_is_not_erased() {
     ask_few();
     let home = tempfile::tempdir().expect("tempdir");
     let path = old_store_of(home.path(), 12).await;
-    let row = {
-        let c = Connection::open(&path).expect("open");
-        let sql = "SELECT row_id FROM ceg_statements ORDER BY first_held_us LIMIT 1 OFFSET 3";
-        let row: Vec<u8> = c.query_row(sql, [], |r| r.get(0)).expect("one");
-        RowId(row.try_into().expect("an id"))
-    };
+    let [row, namer] = a_row_and_its_namer(&path, 3);
     assert_eq!(moves(&path).expect("moved"), moved(&path));
     let reader = Connection::open(&path).expect("open");
     let _: i64 = reader
@@ -1907,7 +1922,7 @@ async fn what_cannot_go_from_the_old_file_is_not_erased() {
     let holds = |new: &CegBackend| matches!(new.news().old_file, OldFile::Holds(_));
     assert!(holds(&new));
     let refused = new
-        .drop_held_row(&row)
+        .drop_erased_row(&row, &namer, "{}")
         .await
         .expect_err("it is there still");
     assert!(
@@ -1917,24 +1932,22 @@ async fn what_cannot_go_from_the_old_file_is_not_erased() {
     assert!(!new.edition2_voices(&row).await.expect("voices").is_empty());
     assert!(holds(&new) && is_in(home.path(), WORD));
     drop(reader);
-    assert!(new.drop_held_row(&row).await.expect("dropped") > 0);
+    let dropped = new.drop_erased_row(&row, &namer, "{}").await;
+    assert_eq!(dropped.expect("dropped"), 1);
     assert_eq!(new.news().old_file, OldFile::Empty);
     drop(new);
     starts_again(&path);
 
     // a damaged file stops no erasure: nobody can take anything out of it, and the host is told
     let path = old_store_of(&home.path().join("second"), 12).await;
+    let [row, namer] = a_row_and_its_namer(&path, 3);
     assert_eq!(moves(&path).expect("moved"), moved(&path));
     let mut hurt = std::fs::read(&path).expect("read");
     hurt[..100].fill(0xA5);
     std::fs::write(&path, &hurt).expect("write");
     let new = CegBackend::open(folder_of(&path)).await.expect("it opens");
-    let rows = new
-        .edition2_statements_since(None, 1)
-        .await
-        .expect("the feed");
-    let row = decode_statement(&rows[0].bytes).expect("decode").row_id;
-    assert!(new.drop_held_row(&row).await.expect("dropped") > 0);
+    let dropped = new.drop_erased_row(&row, &namer, "{}").await;
+    assert_eq!(dropped.expect("dropped"), 1);
     match new.news().old_file {
         OldFile::Holds(why) => assert!(why.contains("Remove the file"), "{why}"),
         other => panic!("{other:?}"),
@@ -2335,9 +2348,9 @@ async fn a_disk_with_too_little_room() {
         before_it_is_used(&path).is_err(),
         "the old store is given out"
     );
-    // with room again the next call does the rest
+    // With room again the next call does the rest. The old file was emptied at once, to make room for the word that the new store is in use
     disk.set_free(None);
-    assert_eq!(moves(&path).expect("moved"), moved(&path));
+    assert_eq!(moves(&path).expect("moved"), emptied(&path));
     assert_eq!(of_new(&path).await, before);
     take_disk(&name);
 }

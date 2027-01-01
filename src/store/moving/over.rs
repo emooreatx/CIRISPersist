@@ -157,7 +157,8 @@ pub enum OldFile {
     /// **All that was moved, for it was moved at this start.** The next start reads all of the new store and empties the file then. Something that is in it and is erased
     /// before that empties it first.
     Whole,
-    /// **It could not be emptied, or the new store is not whole, and then the old file may have what is lost there.** Why. Each start tries again.
+    /// **It could not be emptied, and each start tries again. Or the new store was found not whole at a start: then it stays as it is, for it may have what is lost there**, and
+    /// what the new store had lost of statements and bytes was taken from it. Why. Something that is in it and is erased still empties it.
     Holds(String),
 }
 
@@ -611,6 +612,10 @@ fn moved_before(
     if held.is_emptied()? {
         return finish(held, new, tell, Next::Empty);
     }
+    if there == Folder::Store && held.is_kept()? {
+        let why = "something of it was lost when an earlier start looked";
+        return finish(held, new, tell, Next::Holds(why.into()));
+    }
     // it stopped between the mark and the word for it in the new store, which nobody has used then
     let never_used = there == Folder::Copy;
     // Once something has gone out of the old file, all of the new store had been read before. From then on an open says enough, and a host that is stopped at each start
@@ -652,6 +657,9 @@ fn moved_before(
         return finish(held, new, tell, Next::Keep);
     }
     if is_whole {
+        if let Err(e) = held.keep() {
+            tracing::warn!(error = %e, "it could not be written down that the old file is to stay");
+        }
         match taken_back(&held, &new) {
             Ok(0) => {}
             Ok(n) => tracing::warn!(n, "statements and bytes that the new store had lost were taken from the old one again"),

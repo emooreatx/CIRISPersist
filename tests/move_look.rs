@@ -210,7 +210,10 @@ async fn a_row_in_any_table_is_told_and_its_words_are_not() {
             };
             assert_eq!(b - a, more, "{name}, after rows in {table}");
         }
+        // the records of a host whose place in the new store is still being written
+        let to_come = ["cirislens_", "merkle_", "trace_", "accord_public"];
         let expected = match class {
+            Class::Facts if to_come.iter().any(|t| table.starts_with(t)) => stops(&l),
             // the parts of the graph are only in a build with it
             Class::Facts
                 if table.starts_with("cirisgraph_") && cfg!(not(feature = "cirisgraph")) =>

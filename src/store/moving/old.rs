@@ -26,6 +26,8 @@ const HISTORY: &str = "refinery_schema_history";
 const EMPTIED: i32 = MARK + 1;
 /// The line behind the mark that says that something may have gone out of it: from then on it is no whole store any more.
 const EMPTYING: i32 = MARK + 2;
+/// The line behind the mark that says that the new store was found not whole at a start. From then on no start empties this file.
+const KEPT: i32 = MARK + 3;
 
 /// So many lines are deleted at once at the most while the file is emptied, and about so many bytes: each page that goes is written into the write-ahead file as
 /// zeros, and that has to stay small. A single line can be longer, as the bytes of a blob are.
@@ -157,6 +159,17 @@ impl Old {
     /// whole.
     pub(super) fn is_whole(&self) -> Sql<bool> {
         Ok(!self.has_line(EMPTYING)?)
+    }
+
+    /// Whether the new store was found not whole at an earlier start.
+    pub(super) fn is_kept(&self) -> Sql<bool> {
+        self.has_line(KEPT)
+    }
+
+    /// **No start empties this file any more.** What the new store has lost of this device's records nobody can name, so it may look whole later, and this file has them still.
+    pub(super) fn keep(&self) -> Result<(), Refused> {
+        self.line(KEPT, "the_new_store_was_not_whole", 0)?;
+        self.cut_wal()
     }
 
     /// What SQLite says of its own file: "ok", or the first thing that is wrong.
