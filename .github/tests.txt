@@ -1,0 +1,2 @@
+--lib --test tables_tasks --test tables_thoughts --test tables_tickets --test rev_probes --no-capture --test-threads 1
+binary(rev_probes) | binary(/^tables_/) | (kind(lib) & test(/store::ceg::tables::/))
