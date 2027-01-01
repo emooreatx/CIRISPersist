@@ -1,2 +1,2 @@
 --lib
-test(ceg::tables::tests)
+test(ceg::tables::tests) | test(ceg::noted)

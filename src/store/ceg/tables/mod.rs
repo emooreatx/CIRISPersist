@@ -630,7 +630,8 @@ impl Serving {
 }
 
 /// **Put the lists of these tables right**, for a store that lost facts, before anybody else has it. A place without its record goes, or its parent could never be deleted
-/// and the record written anew would stand in the list twice; a record that is missing in a list comes back into it. The places of a record that cannot be read stay.
+/// and the record written anew would stand in the list twice; a record that is missing in a list comes back into it. The places of a record that cannot be read stay,
+/// and so does a fact of the table as a whole that is kept among its lists: its key is no longer than a record's.
 /// How many facts were written for it.
 pub(super) fn put_right(store: &CegStore, tables: &[&Table]) -> Kept<usize> {
     let mut all = 0;
@@ -648,7 +649,14 @@ pub(super) fn put_right(store: &CegStore, tables: &[&Table]) -> Kept<usize> {
         })?;
         let mut gone = vec![];
         walk(store, table.lists, &[], &[], &mut |place| {
-            let at = place.len().saturating_sub(table.key_len());
+            // a place has the byte of its list before the record's key. What is shorter is a fact of the table as a whole
+            let Some(at) = place
+                .len()
+                .checked_sub(table.key_len())
+                .filter(|at| *at > 0)
+            else {
+                return Ok(true);
+            };
             if !wanted.remove(place) {
                 gone.push(place.to_vec());
             }
