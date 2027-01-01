@@ -5,8 +5,8 @@
 set -euo pipefail
 mkdir -p "$1"; cd "$1"
 release=$(uname -r)
-headers=$(dpkg -S "/lib/modules/$release/build" | head -1 | cut -d: -f1)
-source=$(dpkg-query -W -f '${source:Package} ${source:Version}' "$headers")
+# the signed package has another source's name; the headers have the kernel's own
+source=$(dpkg-query -W -f '${source:Package} ${source:Version}' "linux-headers-$release")
 read -r name version <<< "$source"
 echo "the source: $name $version"
 sudo sed -i '/^Types: deb$/s/$/ deb-src/' /etc/apt/sources.list.d/*.sources
