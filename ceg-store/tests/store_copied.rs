@@ -669,6 +669,15 @@ fn a_copy_with_other_files_is_refused() {
         disk.0.insert(name.into(), Arc::new(vec![1; 2000]));
         refused(disk, name);
     }
+    // the same where that older store was a copy itself: its word about that is not about this one
+    let older = SimFiles::new();
+    copy(run.store(), &run.files, &older, 5).unwrap();
+    drop(open_as(&older, 1, at(6)).unwrap());
+    let mut disk = whole.clone();
+    disk.0.insert("from-a-copy".into(), older.disk().0["from-a-copy"].clone());
+    assert_eq!(open_disk(disk.clone(), 9).unwrap().1.from_a_copy, Some(FromACopy { made: 7, put_back: 9 }));
+    disk.0.insert("log-00000099".into(), Arc::new(vec![1; 2000]));
+    refused(disk, "log-00000099");
     // the word itself: one place is enough
     let len = whole.0["copied"].len();
     for at in 0..len {
@@ -793,11 +802,12 @@ fn where_a_copy_can_go() {
     assert!(two.disk().0.is_empty());
     assert!(run.store().begin_copy(&b).unwrap().finish().is_err(), "without the logs");
     copy(run.store(), &run.files, &two, 2).unwrap();
-    // what is none of the store's is left out, and told of
+    // what is none of the store's is left out, and told of; the word of a close, which is back after a power cut, is the store's and is not told of
     run.files.open("notes-of-mine", true).unwrap();
+    run.files.open("closed", true).unwrap().unwrap().write_at(&[1; 28], 0).unwrap();
     let to = SimFiles::new();
     assert_eq!(copy(run.store(), &run.files, &to, 2).unwrap().left_out, ["notes-of-mine"]);
-    assert!(!to.disk().0.contains_key("notes-of-mine"));
+    assert!(!to.disk().0.contains_key("notes-of-mine") && !to.disk().0.contains_key("closed"));
 }
 
 /// Where there is not room for all of it with something to spare nothing is begun, for the volume may be the store's own.
@@ -878,10 +888,13 @@ mod on_this_system {
             assert_eq!(fs::metadata(&b).unwrap().permissions().mode() & 0o777, 0o700);
         }
         assert!(ToFolder::new(&a, &b).is_err(), "over a copy");
-        for inside in [a.clone(), a.join("bytes"), a.join("new/one")] {
+        // an empty folder, so that only its place speaks against it
+        fs::create_dir(a.join("mine")).unwrap();
+        for inside in [a.clone(), a.join("bytes"), a.join("new/one"), a.join("mine")] {
             assert!(ToFolder::new(&a, &inside).is_err(), "{inside:?}");
             assert!(!a.join("new").exists() && !a.join("copying").exists());
         }
+        fs::remove_dir(a.join("mine")).unwrap();
         let (mut before, mut after) = (BTreeMap::new(), BTreeMap::new());
         all(&b, &mut before);
         let found = check_copy_in(&b, ByBytes(1), settings()).unwrap();

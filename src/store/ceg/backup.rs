@@ -21,7 +21,7 @@ fn time(ms: u64) -> DateTime<Utc> {
 }
 
 /// **This store was put back from a copy** ([`super::News::from_a_copy`]). It has an older state of everything: statements that were erased since the copy was made are there
-/// again, and so are keys that this device had deleted, tasks that were done, and the states of encrypted rooms from before. What was written since is not there.
+/// again, and so are keys that this device had deleted and tasks that were done. What was written since is not there.
 ///
 /// Both times are 1970 if the file that has them is damaged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
