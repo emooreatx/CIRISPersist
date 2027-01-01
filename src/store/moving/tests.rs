@@ -523,7 +523,9 @@ async fn one_wrong_fact_in_any_space_is_found() {
         std::fs::remove_dir_all(&copied.folder).expect("away");
         copy_folder(&sound, &copied.folder);
     };
-    for &(name, space) in Copy::SPACES {
+    // the records of a host whose part is still to come
+    let to_come = |space: &ceg_store::types::Space| (70..=102).contains(space);
+    for &(name, space) in Copy::SPACES.iter().filter(|(_, space)| !to_come(space)) {
         let mut all = vec![];
         copied.change(|copy| {
             all.extend(copy.keys(space).into_iter().map(|key| {

@@ -218,7 +218,7 @@ const SAYS_NOTHING: &[(&str, &[&str])] = &[
         "tree_cache_note", "tree_cache_touch", "upsert_edge", "upsert_edition2_key_projection", "upsert_node", "write_back",
     ]),
     ("it is the way to the store, or a help for tests", &[
-        "content_master_kind_if_there", "keyed", "open", "open_in_memory", "pause_after_tombstone_precheck", "seed_content_master",
+        "content_master_kind_if_there", "keyed", "open", "open_in_memory", "open_whatever_is_beside", "open_with", "pause_after_tombstone_precheck", "seed_content_master",
         "statements", "store",
     ]),
 ];

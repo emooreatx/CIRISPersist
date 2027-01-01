@@ -60,7 +60,7 @@ mod tests {
     fn a_row_keeps_every_value_as_it_is() {
         let c = rusqlite::Connection::open_in_memory().unwrap();
         c.execute_batch(
-            "CREATE TABLE notes (id TEXT, at TEXT, n INTEGER, x REAL, b BLOB, nothing TEXT); \
+            "CREATE TABLE notes (id TEXT, at TEXT, n INTEGER, x REAL, b BLOB, empty TEXT); \
              INSERT INTO notes VALUES ('a', '2027-01-01T00:00:00.000001Z', -5, 1.5, x'00ff', NULL), \
                                       ('b', 'no time', 0, 2.0, x'', NULL), ('c', CAST(x'ff' AS TEXT), 0, 0, x'', NULL)",
         )

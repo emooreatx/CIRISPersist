@@ -1511,6 +1511,20 @@ async fn a_file_that_is_no_store() {
         std::fs::read(&path).expect("read") == theirs,
         "it was changed"
     );
+    // one of an agent from before 2.9 is told as that, for the agent to put it aside
+    std::fs::remove_file(&path).expect("remove");
+    let c = Connection::open(&path).expect("open");
+    c.execute_batch(
+        "CREATE TABLE tasks (a); CREATE TABLE thoughts (a); CREATE TABLE graph_nodes (a)",
+    )
+    .expect("an old agent's");
+    drop(c);
+    let said = moves(&path).expect_err("refused").to_string();
+    assert!(
+        said.contains("persist did not create")
+            && said.contains("an agent from before 2.9 made it"),
+        "{said}"
+    );
     std::fs::write(&path, b"no database, whoever wrote it").expect("write");
     assert!(CegBackend::open(folder_of(&path)).await.is_err());
 }
@@ -1919,7 +1933,7 @@ async fn what_cannot_go_from_the_old_file_is_not_erased() {
         .edition2_statements_since(None, 1)
         .await
         .expect("the feed");
-    let row = rows[0].row_id;
+    let row = decode_statement(&rows[0].bytes).expect("decode").row_id;
     assert!(new.drop_held_row(&row).await.expect("dropped") > 0);
     match new.news().old_file {
         OldFile::Holds(why) => assert!(why.contains("Remove the file"), "{why}"),
