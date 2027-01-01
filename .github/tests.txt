@@ -1,0 +1,2 @@
+--lib --test tables_secrets
+test(bad_) | test(first_keys_at_one) | test(two_claims_of)
