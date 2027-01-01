@@ -28,7 +28,9 @@
 use super::k5::cut::CutSpec;
 use super::k5::key_end::KeyView;
 use super::k5::root::RootView;
-use super::k5::seat::{Conf, Obj, SeatCut, SeatKind};
+use super::k5::seat::{
+    self as kseat, Conf, ElectionId, Fact, LoneWindow, MachineKind, Obj, SeatCut, SeatKind,
+};
 use super::{Id, Key, PRow, Word};
 use crate::federation::edition2::emit::is_of_target_family;
 use crate::federation::edition2::names::{Name, RowId};
@@ -36,7 +38,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ciris_verify_core::cde::Value;
 use ciris_verify_core::namespace_match::family_id;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 // ---------------------------------------------------------------------------
 // Wire spellings used here. Each is a family prefix of the registry, a leaf, a
@@ -54,7 +56,8 @@ const P_OCCURRENCE_REVOCATION: &str = "identity:occurrence_revocation";
 const P_ACK: &str = "act:ack";
 const P_BALLOT: &str = "ballot:moderator";
 const P_BALLOT_ACCEPTANCE: &str = "ballot:moderator_acceptance";
-const P_BALLOT_OPENING: &str = "ballot:moderator_opening";
+const P_BALLOT_DECLINE: &str = "ballot:moderator_decline";
+const P_DUTY_END: &str = "duty_seat:end";
 const P_WINDOW: &str = "window:{state}";
 const P_QUARANTINE: &str = "quarantine:{state}";
 const P_SLASHING: &str = "slashing:{outcome}";
@@ -63,6 +66,7 @@ const P_RECONSIDERATION: &str = "reconsideration:{grounds}";
 const P_CONTENT_CLASS: &str = "content_class:{class}";
 const P_MODERATION_BALLOT: &str = "ballot:moderation_action";
 const P_OBJECTION: &str = "objection:{state}";
+const P_CONFIG: &str = "config:{scope}";
 /// The cohort a self-roster vote states.
 const COHORT_SELF: &str = "self";
 
@@ -84,14 +88,34 @@ const SCOPE_REGISTERED: &str = "registered";
 const SCOPE_SELF: &str = "self";
 const SCOPE_KEY: &str = "key";
 const SCOPE_MODERATE: &str = "moderate";
+/// Whether `word` can name a duty of a room: no scope the seat lane reads as something else,
+/// and no capability (CC 4.5.13: "an `infra:*` name in it declares no duty").
+pub(crate) fn is_a_duty(word: &str) -> bool {
+    !word.is_empty() && !NO_DUTY.contains(&word) && !word.starts_with("infra:")
+}
+
+/// The scopes the seat lane reads that are no duty of a room.
+const NO_DUTY: [&str; 12] = [
+    SCOPE_MEMBER,
+    SCOPE_AGENT,
+    SCOPE_FOUNDER,
+    SCOPE_RECORD,
+    SCOPE_OWNER,
+    SCOPE_REGISTERED,
+    SCOPE_SELF,
+    SCOPE_KEY,
+    "act",
+    "duty",
+    "license",
+    "node",
+];
 const SUB_DELEGATION: &str = "sub_delegation";
 const POLICY_MODERATOR_ELECTION: &str = "moderator_election";
 const POLICY_COSIGNED_ACT: &str = "cosigned_act";
-const POLICY_ELECTION_OPEN: &str = "election_open";
 const OUTCOME_LANDED: &str = "landed";
 const OUTCOME_REFUSED: &str = "refused";
 const GROUP_PREFIX: &str = "group-";
-const SUBKIND_INFRASTRUCTURE: &str = "infrastructure";
+pub(crate) const SUBKIND_INFRASTRUCTURE: &str = "infrastructure";
 
 /// A counted `withdraws` read as an `Unseat` takes the TARGET row's cells
 /// (`WIRE_MAP.md` G10): the target is another row, so the caller supplies them.
@@ -207,26 +231,31 @@ pub struct SeatCtx<'a> {
     /// genesis key (by the resolved `refs.target`) is `KeyLaneOnly`; every
     /// other record is `Registered`.
     pub key_record_role: Option<KeyRecordRole>,
-    /// The subject key's `key:record` `identity_type` contains `agent`, in the
-    /// record covering the admission's instant [G17]. Producer: the key lane's
-    /// record cover (`key_end` records over the held `key:record` rows); the
-    /// crate has no single function, so it is read off the covering record.
+    /// Whether the place that a membership row gives its subject, or the seat
+    /// that a removal ends, is an agent's [G17]: read at the row that gives it,
+    /// over that row's own past (`seat::kinds_at_in`), never from a record of
+    /// the subject that is merely held. Producer: the ask layer.
     pub subject_is_agent: bool,
+    /// What the first records held of a key say of it, `(node, agent)`, all of
+    /// them together (Kernel 0.19, `SeatRow::held_kinds`). A key that is not
+    /// here has none. Producer: the ask layer, from the records gathered.
+    pub held_kinds: Option<&'a BTreeMap<Key, (bool, bool)>>,
     /// The row an acceptance answers is a grant (`self:delegates_to`,
     /// `trust:confers`) [G7]. Producer: the answered row's family, read from
     /// the held row it names under `refs.answers` (a lookup, no rule).
     pub answered_is_grant: bool,
-    /// The row a `membership:decline` answers (`refs.answers`) is an election
-    /// opening (`SeatKind::ElectionOpen`) rather than an ordinary offer.
-    /// Producer: the answered row's kind, a lookup of the held row.
-    pub answered_is_election_opening: bool,
-    /// A resignation's ONE target [G9, section 31 item 4]: the member's own
-    /// acceptance of the stay standing at the head `refs.head` names (for a
-    /// founding voice, the founding record). One row ends the stay on every
-    /// tip: the crate reads a member's own end at the level of the person.
-    /// Producer: the seat walk (`Seats::recs()` over the rows concluded at
-    /// that head, the `.offer` / acceptance of the member's seated key).
-    pub resignation_target: Option<Id>,
+    /// v63.9.0 (Kernel 0.13; CC 4.5.13) — the election a ballot, a decline, an
+    /// acceptance or a window row over one belongs to: the room and its latest seating
+    /// rows, which the row's election id is the digest of. Producer: the ask layer, which
+    /// finds the seating rows whose digest the row states
+    /// ([`crate::ask::elections`]). `None` where none does: the row is no election's.
+    pub election: Option<ElectionId<Id, Key>>,
+    /// v63.9.0 — an acceptance's set: the rows it was counted over, which it names one by
+    /// one under `also.ack`. Producer: as [`Self::election`].
+    pub election_set: Vec<Id>,
+    /// v63.9.0 — a `window:held` over an election that holds a candidate's grace: the
+    /// candidate. Producer: as [`Self::election`].
+    pub window_cand: Option<Key>,
     /// The scope a single-statement `withdraws` carries (a founder laying
     /// down one duty, [N2]); the payload member's name is not yet in the text.
     /// Producer: none until the text names the member.
@@ -248,6 +277,10 @@ pub struct SeatCtx<'a> {
     /// A takedown notice's `of()`: the attestation `content_sha256` binds
     /// [G22]. Producer: a lookup of held rows by content hash.
     pub takedown_of: Option<Id>,
+    /// v63.7.0 — a content flag's item where the flag cites other rows too (the
+    /// withholds' ends it comes after, the answers its signer's voice cites).
+    /// Producer: a lookup of the cited rows.
+    pub flag_item: Option<Id>,
     /// v62.0.3 — a content row a takedown notice takes down: the room it is
     /// placed in (its `community_id` / `family_id` resolved by
     /// `seat::group_of`), read by the crate as `SeatRow::room` (the lone-act
@@ -255,11 +288,11 @@ pub struct SeatCtx<'a> {
     /// Set only on a row that is `Other`; the room's own rows are untouched.
     /// Producer: the ask layer, for the `refs.target` of a gathered notice.
     pub content_room: Option<Obj<Id, Key>>,
-    /// An authored `delegates_to` over a room, with no `refs.also.under` on
-    /// the wire: the `Live.offer` of the signer's ONE live seat over the room
-    /// that may confer the scope. Producer: `seat::Seats::recs()` (KERNEL
-    /// ANSWERS section 8). With none or several such seats leave it `None`.
-    pub under_offer: Option<Id>,
+    /// v63.7.0 — the duties a delegation's room declares beside the four every
+    /// community has: the `policy.duties` of its record's first version alone
+    /// (CC 4.5.13). Read by a delegation that names the seat it stands under: a
+    /// deputy's edge. Producer: the presented founding row, a lookup.
+    pub room_duties: Vec<Word>,
     /// An authored `delegates_to` over a room whose signer is the room's
     /// founding key (the founding row's signer): `Conf::Own`. Producer: the
     /// room's founding row (`seat::group_of`) signer equals this row's.
@@ -290,6 +323,9 @@ pub struct SeatCtx<'a> {
 /// What the seat view reads off a row, derived once by [`derive`].
 #[derive(Clone, Debug)]
 pub struct SeatFacts {
+    /// v63.7.0 — what the Kernel's refusal reading asks beside the seat's.
+    /// Boxed: a presented row is moved through many stack frames.
+    pub refused: Box<super::refused::RefusedFacts>,
     /// `seat_kind`.
     pub kind: SeatKind,
     /// `to`.
@@ -335,10 +371,14 @@ pub struct SeatFacts {
     pub outcome: Option<Word>,
     /// `agent_registration`.
     pub agent_registration: bool,
-    /// `author`: on an owner binding, the payload's `author` (the `iss` of
-    /// the one who authors the row); `None` on any other row, and on a
-    /// binding whose payload states none (kernel 0.6.27).
+    /// Who the row says it is by (Kernel 0.19, "Who a key is in a room"): the
+    /// payload's `author`, and the `member` of a resignation. `None` on a
+    /// counted row.
     pub author: Option<Key>,
+    /// On a row that seats keys in a room (Kernel 0.19, `SeatRow::held_kinds`):
+    /// what the first records of each that are held say of it, all together
+    /// ([`SeatCtx::held_kinds`]).
+    pub held_kinds: BTreeMap<Key, (bool, bool)>,
     /// Kernel 0.6 `answers`: the proposal an acceptance or decline answers.
     pub answers: Option<Id>,
     /// Kernel 0.6.12 `says`: a self-roster vote's state (`assent` | `raised`).
@@ -359,6 +399,31 @@ pub struct SeatFacts {
     pub target_key: Option<Key>,
     /// `protocol_entrenched`.
     pub protocol_entrenched: Option<bool>,
+    /// v63.9.0 (Kernel 0.13; CC 2.7.8) — what the tips of a roster are compared by,
+    /// where they stand under different versions of the group's record: the flag, the
+    /// policy (the digest of its encoding, equal where the maps are) and whether the room
+    /// is private. `Unread` on every row that is no version of a record.
+    pub regime_entrenched: Fact<bool>,
+    /// See [`Self::regime_entrenched`].
+    pub regime_policy: Fact<Word>,
+    /// See [`Self::regime_entrenched`].
+    pub regime_membership: Fact<bool>,
+    /// v63.9.0 (Kernel 0.13; CC 3.3.4) — a family's record: how long the window of a lone
+    /// admission of a member who lost every key runs (`policy.lone_admit_window_secs`).
+    pub lone_admit_window: LoneWindow,
+    /// v63.9.0 (Kernel 0.15) — an owner binding's `{target_kind}`: whose machine its key
+    /// says it is.
+    pub target_kind: Option<MachineKind>,
+    /// v63.9.0 (Kernel 0.13; CC 4.5.13) — [`SeatCtx::election`].
+    pub election_id: Option<ElectionId<Id, Key>>,
+    /// [`SeatCtx::election_set`].
+    pub election_set: Vec<Id>,
+    /// [`SeatCtx::window_cand`].
+    pub window_cand: Option<Key>,
+    /// A `window:landed` over an election: the held row it names (`refs.prev`).
+    pub window_held: Option<Id>,
+    /// A founding record's `policy.election_grace_secs`.
+    pub election_grace_secs: Option<u64>,
     /// `admission_quorum_basis`.
     pub admission_quorum_basis: Option<Word>,
     /// `dissolves`.
@@ -393,6 +458,8 @@ pub struct SeatFacts {
     pub need: Option<usize>,
     /// `of`.
     pub of_row: Option<Id>,
+    /// v63.7.0 — a content flag's item ([`PRow::flagged_item`]).
+    pub flag_item: Option<Id>,
     /// `target`.
     pub target: Option<Id>,
     /// `cites`.
@@ -432,6 +499,7 @@ pub struct SeatFacts {
 impl Default for SeatFacts {
     fn default() -> Self {
         SeatFacts {
+            refused: Box::default(),
             kind: SeatKind::Other,
             to: Vec::new(),
             scope: None,
@@ -453,6 +521,7 @@ impl Default for SeatFacts {
             outcome: None,
             agent_registration: false,
             author: None,
+            held_kinds: BTreeMap::new(),
             answers: None,
             says: None,
             expires: None,
@@ -462,6 +531,16 @@ impl Default for SeatFacts {
             resigns: false,
             target_key: None,
             protocol_entrenched: None,
+            regime_entrenched: Fact::Unread,
+            regime_policy: Fact::Unread,
+            regime_membership: Fact::Unread,
+            lone_admit_window: LoneWindow::Unread,
+            target_kind: None,
+            election_id: None,
+            election_set: Vec::new(),
+            window_cand: None,
+            window_held: None,
+            election_grace_secs: None,
             admission_quorum_basis: None,
             dissolves: false,
             bundle: None,
@@ -477,6 +556,7 @@ impl Default for SeatFacts {
             over: None,
             need: None,
             of_row: None,
+            flag_item: None,
             target: None,
             cites: Vec::new(),
             duties: Vec::new(),
@@ -514,6 +594,11 @@ fn bool_of(p: &Value, name: &str) -> Option<bool> {
         Value::Bool(b) => Some(*b),
         _ => None,
     }
+}
+
+/// A member of a group's record as the Kernel compares it: stated, or not stated.
+fn fact<T>(stated: Option<T>) -> Fact<T> {
+    stated.map_or(Fact::Unstated, Fact::Stated)
 }
 
 fn texts_of(v: Option<&Value>) -> Vec<String> {
@@ -614,7 +699,14 @@ fn counted(row: &PRow) -> bool {
 /// row with no founding row id or no `occurrence_key_id`; an owner binding
 /// without exactly one owner statement). `row.seat` is left as it was.
 pub fn derive(row: &mut PRow, ctx: &SeatCtx<'_>) -> Result<(), SeatPresentError> {
-    let facts = facts_of(row, ctx)?;
+    let mut facts = facts_of(row, ctx)?;
+    // Kernel 0.12 (`refused_peer`): the node a configuration row is about is
+    // its `sub`; the row states no `subject_key_ids`.
+    if is_family(row, P_CONFIG) && facts.subjects.is_empty() {
+        facts.subjects = vec![row.sub.clone()];
+    }
+    let founding = |g: &Id| ctx.resolve_group.and_then(|f| f(g));
+    facts.refused = Box::new(super::refused::facts(row, &facts, &founding));
     row.seat = facts;
     Ok(())
 }
@@ -625,6 +717,8 @@ fn facts_of(row: &PRow, ctx: &SeatCtx<'_>) -> Result<SeatFacts, SeatPresentError
     let p = row.payload.as_ref().unwrap_or(&empty);
     // Kernel 0.6: every row's stated instant.
     f.asserted = member(p, "asserted_at").and_then(Value::as_i64);
+    // Kernel 0.19: who the row says it is by, as its bytes name them.
+    f.author = row.author.clone();
 
     // Common cells: voices, refs, the table cells the caller supplies.
     let mut cos: Vec<Key> = row
@@ -673,6 +767,9 @@ fn facts_of(row: &PRow, ctx: &SeatCtx<'_>) -> Result<SeatFacts, SeatPresentError
         "recants" => {}
         _ => by_family(row, ctx, p, &mut f)?,
     }
+    if let Some(held) = ctx.held_kinds {
+        f.held_kinds = held_kinds(row, &f, held);
+    }
 
     // A reader's acknowledgement (G11) is read off any row the reader signs
     // over a room: the caller names the room; the row is otherwise Other.
@@ -689,6 +786,25 @@ fn facts_of(row: &PRow, ctx: &SeatCtx<'_>) -> Result<SeatFacts, SeatPresentError
         }
     }
     Ok(f)
+}
+
+/// What is held of the keys that `row` gives a place in a room: of each that it
+/// seats or names for a duty, and of each that signs it. An acceptance states the
+/// scope of the seat it accepts, so it is told too. Empty for any other row.
+fn held_kinds(
+    row: &PRow,
+    f: &SeatFacts,
+    held: &BTreeMap<Key, (bool, bool)>,
+) -> BTreeMap<Key, (bool, bool)> {
+    let seats = matches!(f.kind, SeatKind::Offer | SeatKind::Accept);
+    if !(seats && (is_family(row, P_ROSTER) || is_family(row, P_MEMBERSHIP))) {
+        return BTreeMap::new();
+    }
+    let duties = f.duty_holders.iter().flat_map(|(_, ks)| ks);
+    let signers = row.voices.iter().map(|v| &v.key);
+    let keys = f.to.iter().chain(duties).chain(signers);
+    keys.filter_map(|k| Some((k.clone(), *held.get(k)?)))
+        .collect()
 }
 
 fn withdraws(row: &PRow, ctx: &SeatCtx<'_>, f: &mut SeatFacts) {
@@ -718,8 +834,21 @@ fn withdraws(row: &PRow, ctx: &SeatCtx<'_>, f: &mut SeatFacts) {
             f.obj = t.obj.clone();
         }
     } else {
+        // v63.9.0 (CC 4.5.13; Kernel WIRE_MAP N2): a holder lays down the one duty the row
+        // states, and keeps every other seat its target gave them. A room's record seats
+        // its founders in the room and in their duties at once, so a row about it that
+        // states no duty ends nothing (who leaves the room resigns); a conferral or an
+        // election's acceptance seats one duty, and a row that states another ends nothing.
+        let duty = row.payload.as_ref().and_then(|p| text_of(p, "duty"));
+        let seated_in = ctx.target_seat.as_ref().and_then(|t| t.scope.as_ref());
+        if is_family(row, P_ROSTER) && duty.is_none() {
+            return;
+        }
+        if !is_family(row, P_ROSTER) && duty.is_some() && duty.as_ref() != seated_in {
+            return;
+        }
         f.kind = SeatKind::Withdraw;
-        f.scope = ctx.withdraw_scope.clone();
+        f.scope = ctx.withdraw_scope.clone().or(duty);
     }
 }
 
@@ -739,8 +868,6 @@ fn by_family(
     } else if is_family(row, P_OWNERSHIP) {
         f.kind = SeatKind::Offer;
         f.scope = Some(SCOPE_OWNER.into());
-        // kernel 0.6.27 (`SeatRow::author`): the payload's author, as stated.
-        f.author = row.author.clone();
         // Kernel, 2026-11-29 (answers, section 5): the node's statement
         // signs (`iss` == `sub`), the owner's statement is a cosigner, and
         // `to` is the KEY of the owner's statement (the voice whose `iss` is
@@ -750,6 +877,13 @@ fn by_family(
         f.to = vec![owner_statement_key(row)?];
         f.obj = Some(Obj::Key(row.sub.clone()));
         f.conf = Some(Conf::Own);
+        // Kernel 0.15 (WIRE_MAP 7.2): what the binding says its key is, from the family
+        // name's dimension; a guardian's (`person`) types nobody.
+        f.target_kind = match dimension_segment(p, 2).as_deref() {
+            Some("node") => Some(MachineKind::Node),
+            Some("agent") => Some(MachineKind::Agent),
+            _ => None,
+        };
     } else if is_family(row, P_KEY_RECORD) {
         let mut role = ctx
             .key_record_role
@@ -848,6 +982,21 @@ fn by_family(
         // The window the row is a step of: its opener (`refs.target`), the
         // window lane's `of()` (a receipt's, a landing's).
         f.of_row = one_of(&row.refs, ROLE_TARGET);
+        // Kernel 0.13 (CC 4.5.13): a step of an election's ballot window or of a
+        // candidate's grace. A row of no election stays a row of no seat act.
+        if let Some(e) = &ctx.election {
+            f.kind = match dimension_segment(p, 1).as_deref() {
+                Some("held") => SeatKind::WindowHeld,
+                Some("landed") => SeatKind::WindowLanded,
+                _ => f.kind,
+            };
+            f.obj = Some(e.room.clone());
+            f.election_id = Some(e.clone());
+            f.window_cand.clone_from(&ctx.window_cand);
+            if f.kind == SeatKind::WindowLanded {
+                f.window_held = one_of(&row.refs, "prev");
+            }
+        }
     } else if is_family(row, P_ACK) {
         f.kind = SeatKind::Ack;
         let acts = ids_of(&row.refs, ROLE_ACK);
@@ -879,35 +1028,42 @@ fn by_family(
                     .unwrap_or_default();
             }
         }
-    } else if is_family(row, P_BALLOT_OPENING) {
-        // A counted row over the room; the election's id is its row id.
-        f.kind = SeatKind::ElectionOpen;
-        f.conf = Some(Conf::Group);
-        if f.policy.is_none() {
-            f.policy = Some(POLICY_ELECTION_OPEN.into());
-        }
-        // PROVISIONAL (asked Kernel 2026-11-29): the room is the row's `sub`.
-        f.obj = group_obj(row, ctx, &row.sub);
-        // It names the ONE seat end it is of under `refs.also.cites`; zero or
-        // several: `cites()` stays empty, so the opening concludes nothing.
-        if f.cites.len() != 1 {
-            f.cites.clear();
-        }
-    } else if is_family(row, P_BALLOT) {
-        f.kind = SeatKind::Ballot;
-        f.ranking = texts_of(member(p, "ranks"));
-        f.of_row = one_of(&row.refs, ROLE_ANSWERS);
+    } else if is_family(row, P_BALLOT) || is_family(row, P_BALLOT_DECLINE) {
+        // CC 3.1.4, CC 4.5.13: a member's ballot, best first, or a candidate's decline,
+        // over the room, under the election its id names.
+        f.kind = if is_family(row, P_BALLOT) {
+            f.ranking = texts_of(member(p, "ranks"));
+            SeatKind::Ballot
+        } else {
+            SeatKind::Decline
+        };
+        f.obj = text_of(p, "community_id").and_then(|g| group_obj(row, ctx, &g));
+        f.election_id.clone_from(&ctx.election);
     } else if is_family(row, P_BALLOT_ACCEPTANCE) {
+        // CC 3.1.4: the winner's acceptance. It names the roster in `refs.head`, under
+        // `also.cites` the landing it rests on, and under `also.ack` the rows it was
+        // counted over ([`SeatCtx::election_set`]).
         f.kind = SeatKind::Offer;
         f.scope = Some(SCOPE_MODERATE.into());
         f.conf = Some(Conf::Group);
         f.to = vec![row.signer.clone()];
-        if f.policy.is_none() {
-            f.policy = Some(POLICY_MODERATOR_ELECTION.into());
+        f.obj = text_of(p, "community_id").and_then(|g| group_obj(row, ctx, &g));
+        f.policy = Some(POLICY_MODERATOR_ELECTION.into());
+        f.election_id.clone_from(&ctx.election);
+        f.election_set.clone_from(&ctx.election_set);
+    } else if is_family(row, P_DUTY_END) {
+        // Kernel 0.13 (CC 3.1.3, CC 4.5.13 "Recall"): the counted row that ends one
+        // holder's seat for one duty, however they were seated. It names no row that seated
+        // them; whether the members' count or the duty holders' is met is the Kernel's.
+        // One that states a word of the seat lane that is no duty (a place on the roster, the
+        // record) is no seat act: it says it ends a duty, and concludes nothing.
+        if let Some(duty) = text_of(p, "duty").filter(|d| is_a_duty(d)) {
+            f.kind = SeatKind::Unseat;
+            f.conf = Some(Conf::Group);
+            f.obj = text_of(p, "community_id").and_then(|g| group_obj(row, ctx, &g));
+            f.to = text_of(p, "holder").into_iter().collect();
+            f.scope = Some(duty);
         }
-        // `of()` the opening; `cites()` (already read) each ballot,
-        // withdrawal and decline it counts.
-        f.of_row = one_of(&row.refs, ROLE_ANSWERS);
     } else if is_family(row, P_QUARANTINE) {
         f.kind = SeatKind::Quarantine;
         param_row(row, p, f, 1);
@@ -938,6 +1094,7 @@ fn by_family(
         // v62.0.3 (CC 4.5.13, the members' action): a flag raised in a room is
         // the window's opener; it is no seat act (`Other`), and the room is
         // its object, as every row placed in a room.
+        f.flag_item = ctx.flag_item;
         f.obj = text_of(p, "community_id")
             .or_else(|| text_of(p, "family_id"))
             .and_then(|g| group_obj(row, ctx, &g));
@@ -945,6 +1102,11 @@ fn by_family(
         // A member's answer: it names the proposal answered, or the act
         // objected to, under `refs.answers` (`of()`; no seat act).
         f.of_row = one_of(&row.refs, ROLE_ANSWERS);
+        // CC 4.5.13: a moderator's approve-to-keep is judged by the seat its signer held in
+        // the room, so it states the room as every row placed in one.
+        if row.is_moderators_keep() {
+            f.obj = text_of(p, "community_id").and_then(|g| group_obj(row, ctx, &g));
+        }
         // Kernel 0.6.12 (CC 3.3.6.4; WIRE_MAP `objection:{state}`): an
         // `objection:{state}` vote whose cohort is `self` is a vote in a
         // person's self roster, a `SeatKind::Answer`: the voter signs it,
@@ -1066,6 +1228,20 @@ fn roster(row: &PRow, ctx: &SeatCtx<'_>, p: &Value, f: &mut SeatFacts) {
         Value::Bool(b) => Some(*b),
         _ => None,
     });
+    // Kernel 0.13 (CC 2.7.8): what two versions of the record are compared by.
+    f.regime_entrenched = fact(bool_of(p, "consensus_protocol_entrenched"));
+    f.regime_policy = fact(member(p, "policy").map(|v| {
+        use sha2::Digest as _;
+        hex::encode(sha2::Sha256::digest(ciris_verify_core::cde::encode(v)))
+    }));
+    f.regime_membership = fact(text_of(p, "membership").map(|m| m == "private"));
+    let policy_secs = |m: &str| {
+        let v = member(p, "policy").and_then(|pol| pol.get_text(m));
+        v.and_then(Value::as_u64)
+    };
+    f.lone_admit_window =
+        policy_secs("lone_admit_window_secs").map_or(LoneWindow::Unstated, LoneWindow::Secs);
+    f.election_grace_secs = policy_secs("election_grace_secs");
     f.dissolves = member(p, "dissolved_at").is_some();
     f.admission_quorum_basis = member(p, "cohort_subkind_payload")
         .and_then(|v| v.get_text("infrastructure_constraint"))
@@ -1223,13 +1399,7 @@ fn membership(row: &PRow, ctx: &SeatCtx<'_>, p: &Value, f: &mut SeatFacts) {
         Some("decline") => {
             f.kind = SeatKind::Decline;
             f.answers = one_of(&row.refs, ROLE_ANSWERS);
-            if ctx.answered_is_election_opening {
-                f.of_row = one_of(&row.refs, ROLE_ANSWERS);
-                // No head, no target (N1).
-                f.head.clear();
-            } else {
-                f.obj = group_obj_;
-            }
+            f.obj = group_obj_;
         }
         Some("resignation") => {
             // Kernel 0.6: the crate derives what a resignation ends.
@@ -1238,6 +1408,8 @@ fn membership(row: &PRow, ctx: &SeatCtx<'_>, p: &Value, f: &mut SeatFacts) {
             f.target = None;
             f.scope = None;
             f.obj = group_obj_;
+            // CC 2.6.1.4: "The leaving member, equal to the CWT sub".
+            f.author = text_of(p, "member").or_else(|| row.author.clone());
         }
         Some("proposal") => {
             // Kernel 0.6: the invitation (CC 3.1.3.2 Admission).
@@ -1289,10 +1461,18 @@ fn delegates(
         return Ok(());
     };
     f.obj = group_obj(row, ctx, &room);
-    if f.under.is_none() {
-        f.under = ctx.under_offer;
-    }
-    let conf = if f.obj.is_none() {
+    // CC 4.5.5: a duty delegated under a seat the row itself names is a
+    // deputy's edge and seats nobody; a conferral of the seat names none.
+    // `under` is what the wire states and nothing else: the Kernel reads it so.
+    let deputy = f.under.is_some()
+        && f.scope.as_deref().is_some_and(|s| {
+            // The crate's own reading of a duty: the scope's first segment.
+            let duty = s.split(':').next().unwrap_or(s);
+            duty == "duty"
+                || crate::ask::in_force::DUTY_SCOPES.contains(&duty)
+                || ctx.room_duties.iter().any(|d| d == duty)
+        });
+    let conf = if f.obj.is_none() || deputy {
         None
     } else if ctx.signer_founds_room {
         Some(Conf::Own)
@@ -1347,25 +1527,11 @@ pub struct PersistCut<'a> {
     /// a row's own past. Always the links of a reading concluded WITHOUT links
     /// (`seat::Links::of`), never of one that had them.
     pub links: Option<&'a super::k5::seat::Links<'a, PRow>>,
-    /// Kernel 0.7.16 `held_records`: the key records the reader holds
-    /// beside a row's own past ([`is_key_record`] over every presented row).
-    /// A key's identity type is read from every record held, never from a
-    /// founding's own past alone.
-    pub held_records: &'a [&'a PRow],
     /// v63.6.0 (Kernel 0.12.1 `roster_memo`) — what this reading has read of
     /// the persons behind keys. It is keyed by row ids alone, so it belongs to
-    /// ONE cut: the key view, the links and the records above are fixed for as
+    /// ONE cut: the key view and the links are fixed for as
     /// long as it lives, and every step of a reading makes a new one.
     pub rosters: super::k5::seat::RosterMemo<Id, Key>,
-}
-
-/// A row presented as a key record: an offer of scope `registered` over a
-/// key (the shape the crate's `held_records` reads).
-#[must_use]
-pub fn is_key_record(r: &PRow) -> bool {
-    r.seat.kind == SeatKind::Offer
-        && r.seat.scope.as_deref() == Some(SCOPE_REGISTERED)
-        && matches!(r.seat.obj, Some(Obj::Key(_)))
 }
 
 impl CutSpec<PRow> for PersistCut<'_> {
@@ -1373,9 +1539,6 @@ impl CutSpec<PRow> for PersistCut<'_> {
     type Say = <SeatCut as CutSpec<PRow>>::Say;
     fn key_slot(&self, k: &Key) -> Self::Slot {
         <SeatCut as CutSpec<PRow>>::key_slot(&SeatCut, k)
-    }
-    fn held_records(&self) -> &[&PRow] {
-        self.held_records
     }
     fn on_slots(&self, r: &PRow) -> BTreeSet<Self::Slot> {
         SeatCut.on_slots(r)
@@ -1417,6 +1580,50 @@ impl CutSpec<PRow> for PersistCut<'_> {
         cut_counts: &dyn Fn(usize) -> bool,
     ) -> bool {
         super::k5::window::self_roster_stands(c, law, self, l, cut_counts)
+    }
+    /// v63.9.0 (Kernel 0.13; CC 4.5.13) — is a community without a duty holder locked
+    /// there? The trait's own answer is always yes, so this has to be asked.
+    fn room_locked(
+        &self,
+        c: &super::k5::layers::Concluded<'_, PRow>,
+        law: &kseat::SeatLaw,
+        room: &Obj<Id, Key>,
+        untaken: &BTreeSet<Id>,
+    ) -> bool {
+        kseat::room_locked_in(c, law, self, room, untaken)
+    }
+    /// v63.9.0 (Kernel 0.13) — which acceptances of the election seat somebody.
+    fn election_stands(
+        &self,
+        c: &super::k5::layers::Concluded<'_, PRow>,
+        law: &kseat::SeatLaw,
+        void: &BTreeSet<usize>,
+        untaken: &BTreeSet<Id>,
+    ) -> Option<BTreeSet<usize>> {
+        Some(kseat::election_stands(c, law, self, void, untaken))
+    }
+    /// v63.9.0 (Kernel 0.13) — does an acceptance conclude over its own past?
+    fn election_counts(
+        &self,
+        c: &super::k5::layers::Concluded<'_, PRow>,
+        law: &kseat::SeatLaw,
+        acceptance: usize,
+        past: &[usize],
+        untaken: &BTreeSet<Id>,
+    ) -> bool {
+        kseat::election_counts(c, law, self, acceptance, past, untaken)
+    }
+    /// v63.9.0 (Kernel 0.13; CC 3.3.4) — the landing of a family's lone admission of a
+    /// member who lost every key.
+    fn family_lone_stands(
+        &self,
+        c: &super::k5::layers::Concluded<'_, PRow>,
+        law: &kseat::SeatLaw,
+        l: usize,
+        memo: &kseat::LoneMemo<Id>,
+        cut_counts: &dyn Fn(usize) -> bool,
+    ) -> bool {
+        super::k5::window::family_lone_stands(c, law, self, l, memo, cut_counts)
     }
 }
 
@@ -1485,6 +1692,9 @@ impl super::k5::seat::SeatRow for PRow {
     }
     fn author(&self) -> Option<&Key> {
         self.seat.author.as_ref()
+    }
+    fn held_kinds(&self, key: &Key) -> Option<(bool, bool)> {
+        self.seat.held_kinds.get(key).copied()
     }
     fn to(&self) -> &[Key] {
         &self.seat.to
@@ -1663,5 +1873,39 @@ impl super::k5::seat::SeatRow for PRow {
     }
     fn adds(&self) -> Option<&[Key]> {
         self.seat.adds.as_deref()
+    }
+    fn regime_entrenched(&self) -> Fact<bool> {
+        self.seat.regime_entrenched
+    }
+    fn regime_policy(&self) -> Fact<&Word> {
+        match &self.seat.regime_policy {
+            Fact::Unread => Fact::Unread,
+            Fact::Unstated => Fact::Unstated,
+            Fact::Stated(w) => Fact::Stated(w),
+        }
+    }
+    fn regime_membership(&self) -> Fact<bool> {
+        self.seat.regime_membership
+    }
+    fn lone_admit_window(&self) -> LoneWindow {
+        self.seat.lone_admit_window
+    }
+    fn target_kind(&self) -> Option<MachineKind> {
+        self.seat.target_kind
+    }
+    fn election_id(&self) -> Option<ElectionId<Id, Key>> {
+        self.seat.election_id.clone()
+    }
+    fn set(&self) -> &[Id] {
+        &self.seat.election_set
+    }
+    fn window_cand(&self) -> Option<&Key> {
+        self.seat.window_cand.as_ref()
+    }
+    fn window_held(&self) -> Option<&Id> {
+        self.seat.window_held.as_ref()
+    }
+    fn election_grace_secs(&self) -> Option<u64> {
+        self.seat.election_grace_secs
     }
 }

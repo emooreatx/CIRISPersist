@@ -1,0 +1,46 @@
+name: room sizes
+on:
+  push:
+    branches: ['try/tables-measure**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_DEV_OPT_LEVEL: "2"
+  CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+jobs:
+  sizes:
+    name: ${{ matrix.on }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: "SQLite", without: " ceg ceg-under-test" }
+          - { on: "the new store", without: " none" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - name: both builds, one after the other, three times
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/${{ matrix.without }}/}"
+          cp .github/zz_room_sizes.rs tests/zz_room_sizes.rs
+          build() { cargo test --no-run --features "$F" --test zz_room_sizes --message-format=json 2>/dev/null | python3 -c "import sys,json
+          for l in sys.stdin:
+              try: m=json.loads(l)
+              except ValueError: continue
+              if m.get('executable') and m['target']['name']=='zz_room_sizes': print(m['executable'])"; }
+          cp "$(build)" /tmp/after
+          git apply -R .github/base.patch
+          cp "$(build)" /tmp/before
+          cmp /tmp/after /tmp/before && exit 1
+          for i in 1 2 3; do for w in before after; do echo "== $w"; /tmp/$w --nocapture | grep SIZE; done; done
