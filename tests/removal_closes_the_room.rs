@@ -1877,7 +1877,7 @@ async fn a_phone_mints_beside_the_first_device(dsn: &str, list: List) {
     let left: Vec<_> = left.expect("read").into_iter().map(|w| w.key).collect();
     assert_eq!(
         left,
-        [second.pen.iss.clone()],
+        std::slice::from_ref(&second.pen.iss),
         "{list:?}: what the tablet passed on counts"
     );
 }

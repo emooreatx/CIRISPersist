@@ -1127,7 +1127,8 @@ async fn what_is_not_carried_over_goes_with_the_old_content() {
     starts_again(&path);
     #[cfg(feature = "cirisgraph")]
     {
-        use ciris_persist::graph::{types::GraphScope, GraphService as _};
+        use ciris_persist::graph::types::{EdgeDirection, GraphScope};
+        use ciris_persist::graph::GraphService as _;
         let new = CegBackend::open(folder_of(&path)).await.expect("open");
         for (id, scope, _, is_there) in NODES {
             let scope = match scope {
@@ -1137,7 +1138,10 @@ async fn what_is_not_carried_over_goes_with_the_old_content() {
             };
             let node = new.get_node(id, scope).await.expect("read");
             assert_eq!(node.is_some(), is_there, "{id}");
-            let edges = new.get_edges_for_node(id, scope).await.expect("read");
+            let edges = new
+                .get_edges_for_node(id, scope, EdgeDirection::Both, None)
+                .await
+                .expect("read");
             assert_eq!(edges.len(), usize::from(is_there), "{id}");
         }
     }
