@@ -1,0 +1,2 @@
+--test rev_traces --success-output immediate --failure-output immediate
+test(rv_audience) | test(rv_many)
