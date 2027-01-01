@@ -306,6 +306,68 @@ async fn rev_places_lost_record_left() {
     );
 }
 
+/// The places of a secret are lost, and its record, which was written again when it was read, is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rev2_places_lost_seed_there() {
+    let _one = ONE.lock().await;
+    let _platform = Platform::new();
+    let folder = tempfile::tempdir().unwrap();
+    let ceg = CegBackend::open(folder.path()).await.unwrap();
+    {
+        use crate::federation::BlobStorage as _;
+        // the store has its seed already
+        ceg.load_or_init_content_master_row().await.unwrap();
+    }
+    ceg.rotate_master_key(None, me()).await.unwrap();
+    ceg.store_secret("a".into(), "one".into(), me())
+        .await
+        .unwrap();
+    let uuid = uuids(&ceg).await.remove(0);
+    ceg.store_secret("b".into(), "two".into(), me())
+        .await
+        .unwrap();
+    println!("read: {:?}", ceg.retrieve_secret("a", me()).await);
+    println!("before: {}", facts_of(&ceg, &uuid).await);
+    drop(ceg);
+    let key = SECRETS.at(&[&uuid]);
+    hurt(folder.path(), |puts| {
+        let places = puts
+            .iter()
+            .filter(|(s, k, _)| *s == SECRETS.lists && k.ends_with(&key));
+        places.map(|p| p.2).collect()
+    });
+    let ceg = CegBackend::open_anew(folder.path()).await.unwrap();
+    println!(
+        "sure {}, {}",
+        ceg.absence().sure(),
+        facts_of(&ceg, &uuid).await
+    );
+    println!("list {:?}", uuids(&ceg).await);
+    println!(
+        "recall: {:?}",
+        ceg.recall_secret(&uuid, "why".into(), me(), true).await
+    );
+    let new = ceg.rotate_master_key(None, me()).await.unwrap();
+    println!("change: {:?}", ceg.reencrypt_all(new, me()).await);
+    println!(
+        "to hardware: {:?}",
+        ceg.migrate_to_hardware_key(me()).await.map(|_| ())
+    );
+    println!("active {:?}", active_keys(&ceg).await);
+    for row in held(&ceg, &SECRETS).await {
+        println!(
+            "{} under {}",
+            text_of(&row, "description"),
+            text_of(&row, "encryption_key_ref")
+        );
+    }
+    forgotten_by_the_process(&held(&ceg, &KEYS).await);
+    println!(
+        "behind a restart: {:?}",
+        ceg.recall_secret(&uuid, "why".into(), me(), true).await
+    );
+}
+
 async fn two_waiting(s: &impl SecretsService, which: &str) {
     s.rotate_master_key(None, me()).await.unwrap();
     s.store_secret("a".into(), "one".into(), me())
@@ -457,4 +519,46 @@ async fn rev_sealed_to_sealed() {
         "other ref {}, the same master {same}",
         key_ref_of(&a) != key_ref_of(&b)
     );
+}
+
+/// The record is lost and its places are left: what mends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rev2_what_mends_the_places() {
+    let ceg = CegBackend::open_in_memory().await.unwrap();
+    ceg.rotate_master_key(None, me()).await.unwrap();
+    ceg.store_secret("a".into(), "one".into(), me())
+        .await
+        .unwrap();
+    let uuid = uuids(&ceg).await.remove(0);
+    let key = SECRETS.at(&[&uuid]);
+    let gone: Result<(), SecretsError> = ceg
+        .store("a_loss", move |store| {
+            let mut batch = Batch::default();
+            batch.delete(SECRETS.rows, key);
+            Ok(batch.write(store)?)
+        })
+        .await;
+    gone.unwrap();
+    println!(
+        "forget: {:?}, {}",
+        ceg.forget_secret(&uuid, me()).await,
+        facts_of(&ceg, &uuid).await
+    );
+    println!("change: {:?}", change(&ceg).await);
+    println!("places behind it: {}", facts_of(&ceg, &uuid).await);
+    ceg.store_secret("a".into(), "two".into(), me())
+        .await
+        .unwrap();
+    println!("a newer one: {:?}", ceg.retrieve_secret("a", me()).await);
+    for uuid in uuids(&ceg).await {
+        println!("forget: {:?}", ceg.forget_secret(&uuid, me()).await);
+    }
+    let read = ceg.retrieve_secret("a", me());
+    if tokio::time::timeout(std::time::Duration::from_secs(20), read)
+        .await
+        .is_err()
+    {
+        println!("RETRIEVE HAS NOT ANSWERED IN 20 s");
+        std::process::exit(7);
+    }
 }
