@@ -48,6 +48,8 @@ async fn seed_row(engine: &Engine, kind: &str, b64: Option<String>) {
                 )
                 .unwrap();
         }
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(b) => b.seed_content_master(kind, b64, descriptor).await,
     }
 }
 
@@ -56,6 +58,8 @@ async fn content_master(engine: &Engine) -> [u8; 32] {
         #[cfg(feature = "postgres")]
         BackendDispatch::Postgres(b) => b.load_or_init_content_master().await.unwrap(),
         BackendDispatch::Sqlite(b) => b.load_or_init_content_master().await.unwrap(),
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(b) => b.load_or_init_content_master().await.unwrap(),
     }
 }
 
@@ -87,6 +91,8 @@ async fn row_kind_if_present(engine: &Engine) -> Option<String> {
                 .optional()
                 .unwrap()
         }
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(b) => b.content_master_kind_if_there().await,
     }
 }
 
@@ -137,6 +143,12 @@ async fn software_row_opens_as_software(engine: &Engine) {
         SOFTWARE_MASTER,
         "the opener must not have replaced the content master row"
     );
+    // The CEG store keeps the pairs itself, and there is no file (CIRISPersist#1389).
+    #[cfg(feature = "ceg")]
+    if let BackendDispatch::Ceg(_) = engine.backend() {
+        assert!(!path.exists());
+        return;
+    }
     let err = XChaChaKvStore::open(&path, &SOFTWARE_MASTER)
         .err()
         .expect("the content master itself must not open the MLS store");
@@ -258,6 +270,80 @@ async fn hardware_row_without_a_seed_refuses(engine: &Engine) {
     );
 }
 
+/// I187 over a file that an earlier release left, in each of its three forms (CIRISPersist#1389): keyed from the software master, from the hardware's seed, and
+/// from that seed under a software row. It opens twice as what it is. On the CEG store the first open takes the file over; the second finds the pairs there, and
+/// with the seed out of reach neither gives an empty store.
+#[cfg(feature = "secrets")]
+#[tokio::test]
+async fn i187_a_file_of_each_form_opens_as_what_it_is() {
+    use crate::secrets::hardware::{derive_with_storage, test_doubles::FakeHardwareStorage};
+    use std::sync::Arc;
+    const LEGACY: &str = "legacy-v49-hardware-keyed-under-software-row";
+    let context = crate::encrypted_kv::MLS_STATE_CONTEXT;
+    let over = |storage: &Arc<FakeHardwareStorage>| {
+        let storage = Arc::clone(storage);
+        move |c: bool| {
+            crate::secrets::hardware::derive_with_storage_typed(storage.as_ref(), context, c)
+                .map(|(k, d)| (zeroize::Zeroizing::new(k), d))
+                .map_err(crate::encrypted_kv::HardwareRootError::from)
+        }
+    };
+    for (row, from_the_seed) in [("software", false), ("hardware", true), ("software", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let address = format!("sqlite:///{}", dir.path().join("engine.db").display());
+        let engine = Engine::with_signer(signer(), &address).await.unwrap();
+        let b64 = (row == "software").then(|| B64.encode(SOFTWARE_MASTER));
+        seed_row(&engine, row, b64).await;
+        let path = dir.path().join("mls.db");
+        let seed = Arc::new(FakeHardwareStorage::empty());
+        let (key, _) = derive_with_storage(seed.as_ref(), context, true).unwrap();
+        // what an earlier release made: with the software's key by its own opener
+        let file = if from_the_seed {
+            XChaChaKvStore::open(&path, &key).unwrap()
+        } else {
+            let b64 = B64.encode(SOFTWARE_MASTER);
+            let made =
+                XChaChaKvStore::open_mls_state_from_row(&path, row, Some(&b64), "", over(&seed));
+            made.unwrap().0
+        };
+        file.put("mls", b"group", b"epoch").await.unwrap();
+        drop(file);
+        let legacy = row == "software" && from_the_seed;
+        let what = format!("{row}, from the seed: {from_the_seed}");
+        let no_seed = Arc::new(FakeHardwareStorage::empty());
+        for time in 0..3 {
+            if from_the_seed {
+                let refused = engine.open_mls_state_with(&path, over(&no_seed)).await;
+                let why = refused.err().expect("the seed is out of reach");
+                assert!(
+                    matches!(why, KVError::HardwareCustodyUnavailable(_)),
+                    "{what}, {time}: {why}"
+                );
+            }
+            let opened = engine.open_mls_state_with(&path, over(&seed)).await;
+            let (kv, custody) = opened.unwrap_or_else(|e| panic!("{what}, {time}: {e}"));
+            assert_eq!(
+                custody.kind == MlsStateCustodyKind::Hardware,
+                from_the_seed,
+                "{what}"
+            );
+            assert_eq!(custody.descriptor.contains(LEGACY), legacy, "{what}");
+            let group = kv.get("mls", b"group").await.unwrap();
+            assert_eq!(group.as_deref(), Some(&b"epoch"[..]), "{what}, {time}");
+        }
+        #[cfg(feature = "ceg")]
+        if let BackendDispatch::Ceg(_) = engine.backend() {
+            let why = XChaChaKvStore::open(&path, &key)
+                .err()
+                .expect("it was moved");
+            assert!(
+                why.to_string().contains("were moved into the store"),
+                "{why}"
+            );
+        }
+    }
+}
+
 async fn sqlite_engine() -> Engine {
     Engine::with_signer(signer(), "sqlite::memory:")
         .await
@@ -352,6 +438,34 @@ mod i1858 {
         .await
         .expect("file-backed sqlite engine");
 
+        // On the CEG store the Engine's own is a folder, and every file in it is refused, one that is there and one
+        // that is not.
+        #[cfg(feature = "ceg")]
+        if let BackendDispatch::Ceg(b) = engine.backend() {
+            let folder = dir.path().join("engine.db.ceg");
+            for (file, in_it) in [
+                ("index", true),
+                ("new.db", true),
+                ("../engine.db.ceg/a/new.db", true),
+                ("", true),
+                ("../kv.db", false),
+                ("../engine.db.ceg.kv", false),
+            ] {
+                assert_eq!(b.has_in_its_folder(&folder.join(file)), in_it, "{file}");
+            }
+            let err = engine
+                .open_encrypted_kv(folder.join("new.db"), root(7))
+                .await
+                .err()
+                .expect("I1858: it is in the Engine's own store");
+            assert!(
+                err.to_string()
+                    .contains("encrypted_kv_shares_the_engine_database"),
+                "I1858: {err}"
+            );
+            return its_own_file_opens(&engine, dir.path()).await;
+        }
+
         // The Engine's own file is refused, before anything opens.
         let Err(err) = engine.open_encrypted_kv(&engine_db, root(7)).await else {
             panic!("I1858: the Engine's own database is refused");
@@ -364,9 +478,12 @@ mod i1858 {
         // ... including a spelling that resolves to it.
         let same = dir.path().join(".").join("engine.db");
         assert!(engine.open_encrypted_kv(&same, root(7)).await.is_err());
+        its_own_file_opens(&engine, dir.path()).await;
+    }
 
-        // Its own file opens under the caller's root and round-trips.
-        let kv_db = dir.path().join("kv.db");
+    /// Its own file opens under the caller's root and round-trips.
+    async fn its_own_file_opens(engine: &Engine, dir: &std::path::Path) {
+        let kv_db = dir.join("kv.db");
         let kv = engine
             .open_encrypted_kv(&kv_db, root(7))
             .await
