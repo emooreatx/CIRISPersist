@@ -29,4 +29,11 @@ if store == "ceg":
         assert text.count(line) == 1, line
         text = text.replace(line, line + f"            BackendDispatch::Ceg(b) => b.{call}.await,\n")
     open(path, "w", encoding="utf-8").write(text)
+if store == "ceg":
+    path = f"{server}/src/store_maintenance.rs"
+    text = open(path, encoding="utf-8").read()
+    line = "EngineMaintenance::Postgres(m) => m.maintain().await,\n"
+    assert text.count(line) == 1, line
+    text = text.replace(line, line + "        EngineMaintenance::Ceg(m) => ciris_persist::maintenance::MaintenanceService::maintain(m.as_ref()).await,\n")
+    open(path, "w", encoding="utf-8").write(text)
 print("changed for", store)
