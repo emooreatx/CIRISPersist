@@ -1,0 +1,1132 @@
+[package]
+name = "ciris-persist"
+version = "63.10.1"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "Unified Rust persistence for the CIRIS federation — signed events, time-series, runtime state."
+repository = "https://github.com/CIRISAI/CIRISPersist"
+authors = ["CIRIS AI <hello@ciris.ai>"]
+rust-version = "1.92"
+publish = false
+
+# Status: Phase 1 in flight (TDD + MDD; see MISSION.md).
+# Dep tree is added per-phase as features land. Mission framing per
+# component lives in MISSION.md §2; trait shapes sealed Phase 1 per
+# PLATFORM_ARCHITECTURE.md §5.
+
+[features]
+default = []
+
+# v62.0.0 (slice D, FSD WASM_NODE §4.1, readiness P2) — the NODE / HOST split.
+#
+# `default` and the backend features (`sqlite` alone) are the NODE: they pull
+# no tokio `rt-multi-thread` / `signal`, no mio / socket2, no reqwest, no
+# hickory, no fs4 and no wasm-bindgen / JS backend, so the same
+# feature set builds for `wasm32-unknown-unknown` (scripts/wasm_node_gate.sh).
+# Everything that needs an OS lives behind `host`:
+#
+# - tokio `rt-multi-thread` + `signal` (the native signal adapter
+#   `ffi::native_host`, the PyO3 runtime);
+# - fs4 (`StatvfsFreeBytes`, the disk-pressure `FreeBytesSource` a native
+#   host installs; a node host supplies its own source);
+# - Verify's `host` tier (`device_attestation`: the Android generation-custody
+#   chain walk) and the keyring's file-backed / platform signers (`fs`,
+#   `keyring-storage`, `tpm-plugin`).
+#
+# `postgres` and the PyO3 shapes imply
+# `host`. A native consumer that builds on `sqlite` alone and wants v61's
+# native surface adds `host` (CHANGELOG 62.0.0, adoption notes).
+host = [
+    "dep:fs4",
+    "tokio/rt-multi-thread",
+    "tokio/signal",
+    "ciris-verify-core/host",
+    "ciris-keyring/default",
+]
+# v62.0.0 (P4/P12) — the `ciris:node` host ABI. A NODE build (the top-level
+# module crate) turns this on to give persist the ABI-backed seams
+# (`host::abi::{AbiClock, AbiFreeBytes}`). It does NOT enable
+# `ciris-host-abi/getrandom-backend`: the getrandom custom backend is defined
+# once, by the top-level node crate, never by persist. See
+# docs/WASM_NODE_BUILD.md for the rustflags.
+host-abi = ["dep:ciris-host-abi"]
+
+# v17.1.0 (CIRISPersist#449, CIRISVerify#202) — compile-time-fenced TEST-ONLY
+# genesis relaxation for the local mesh harness (CIRISServer#258). Forwards to
+# verify-core's fence so persist and verify share ONE definition of "test
+# mode" (`ciris_verify_core::test_anchor::test_anchor_active()`), while
+# persist enforces the gate independently at its own genesis-seed chokepoints
+# (defense in depth). A prod build (feature off) compiles the relaxation out
+# entirely — the genesis path is byte-identical to pre-#449. NEVER enable in
+# a published wheel/release lane.
+test-anchor = ["ciris-verify-core/test-anchor"]
+
+# Phase 1 features.
+postgres = ["host", "dep:tokio-postgres", "dep:deadpool-postgres", "dep:postgres-types", "dep:siphasher"]
+# pyo3 implies postgres — the lens FastAPI integration shape (FSD §3.5)
+# needs the Postgres backend to be available. This is the published-wheel
+# shape (both backends) — UNCHANGED by #328.
+pyo3     = ["_pyffi", "postgres"]
+# v11.8.0 (CIRISPersist#328) — postgres-free PyEngine FFI. Same PyO3
+# surface as `pyo3` but WITHOUT the Postgres backend, so it does not pull
+# `postgres → openssl`. Sqlite-only. Postgres-requiring PyEngine methods
+# error cleanly at runtime (a `postgresql://` dsn is rejected; postgres-only
+# methods raise a `PyRuntimeError`). Downstream (CIRISEdge) points its
+# Windows/mobile wheels here to drop the vcpkg + vendored-openssl builds.
+# v54.0.0 (CIRISPersist#1030) — `pyo3-sqlite` IMPLIES `sqlite`: the
+# sqlite-only Python surface has no backend without it (184 x E0004 on an
+# uninhabited `BackendDispatch` when built alone). It stays postgres-free;
+# implying `pyo3` instead would pull postgres → openssl, the one thing this
+# shape exists to drop.
+pyo3-sqlite = ["_pyffi", "sqlite"]
+# Internal shared feature: the ~13 FFI module-compilation gates fire for
+# BOTH public pyo3 shapes via `feature = "_pyffi"`. Not meant to be enabled
+# directly (it would give a PyEngine with no backend). Enabling `dep:pyo3`
+# lives here so both `pyo3` and `pyo3-sqlite` inherit it.
+_pyffi   = ["dep:pyo3", "host", "dep:libc"]
+# v1.13.0 (CIRISPersist#92) — `extension-module` is its OWN feature,
+# enabled by maturin (see `pyproject.toml [tool.maturin] features`),
+# NOT folded into `pyo3`.
+#
+# Why: `pyo3/extension-module` tells PyO3 not to link libpython — correct
+# for the `cdylib` wheel (the host interpreter provides the symbols at
+# import time), but it also strips libpython from the `cargo test --lib`
+# binary, which is a plain executable that has no host interpreter. With
+# `extension-module` unconditionally on, any `#[test]` that reaches
+# PyO3-C-API drop glue (e.g. constructing an `EngineCell`, which
+# transitively owns a `Py<PyAny>` via the change-feed `Subscription`)
+# fails to link with `undefined symbol: _Py_DecRef`. Splitting it out
+# lets `cargo test --features pyo3` link libpython the normal PyO3 way
+# (no RUSTFLAGS), while the wheel build still gets `extension-module`.
+extension-module = ["pyo3?/extension-module"]
+
+# v0.1.21 — SQLite backend Phase 1 parity (sovereign-mode + Pi-class
+# deployments per FSD §7 #7). Opens `dep:rusqlite`; persist's own
+# migration runner applies the embedded migrations (v62.0.0, P6).
+sqlite         = ["dep:rusqlite", "dep:siphasher"]
+
+# CIRISPersist#1389, step 2 — the backend on the CEG store (`ceg-store/`,
+# `src/store/ceg/`): the addresses `ceg://<folder>` and `ceg::memory:`. Off by
+# default. It implies `sqlite` because the shared doors are compiled only with
+# a database feature; that goes when SQLite does. It brings redb and fs4, which
+# need an operating system: it is NOT for the node build (see the note at the
+# top of [features]), and nothing the node build enables may imply it. It is
+# not built together with the Python surface (`compile_error!` in src/lib.rs).
+#
+# A HOST THAT BUILDS WITH `ceg` IN A DEBUG OR TEST PROFILE has to repeat two
+# entries in its own top Cargo.toml, because Cargo reads profiles only there:
+#     [profile.dev.package.ceg-store]
+#     opt-level = 2
+#     [profile.dev.package.redb]
+#     opt-level = 2
+#     debug-assertions = false
+# Without them redb reads its whole file at each open, and panics where a
+# release says "corrupted". A release build needs nothing.
+ceg            = ["dep:ceg-store", "sqlite"]
+# TESTS ONLY, never part of a release: an address that names SQLite opens the
+# CEG store instead (`src/store/ceg/under_test.rs`), so the tests that take an
+# address run on it unchanged.
+ceg-under-test = ["ceg"]
+
+# Phase 2 features (declared now; impls land later — MISSION.md §2 / FSD §4).
+
+# v0.5.4 (CIRISPersist#29) — test-only PyO3 hook that injects a Rust
+# panic at a controlled call site. Used by the Python regression test
+# (`tests/python/test_catch_panic.py`) to assert that the FFI
+# catch_panic layer converts panics into `LensQueryError` (Exception,
+# caught by uvicorn) rather than `PanicException` (BaseException,
+# slips past `except Exception`). NOT exposed in release wheels —
+# CI's pytest job is the only consumer.
+test-panic = []
+
+# v31.0.0 (CIRISPersist#648) — `test-genesis-seam` is REMOVED, SUBSUMED by the
+# supported `Engine::with_signer_pre_genesis`.
+#
+# It existed (v13.3.1, #387) to expose `with_signer_no_genesis_seed` to
+# downstream integration tests only, on the reasoning that "a node with no
+# baked trust root is broken". 31.0.0 is the release that disproves that: it is
+# the binary that runs the genesis ceremony which produces the root a later cut
+# bakes, so booting without one is a supported production state, not a test
+# seam. Keeping the fence would have meant two names for one boot mode, with
+# the release builds carrying the one that cannot reach it.
+#
+# Callers that enabled `test-genesis-seam` in `[dev-dependencies]` drop the
+# feature and call `Engine::with_signer_pre_genesis` on a default build. The
+# state is not a relaxation: every gate in
+# `federation::genesis::ROOT_REQUIRING_GATES` refuses with
+# `federation_no_constitutional_root_yet` until a ceremony completes.
+
+# v0.6.0 (CIRISPersist#19) — post-ingest filter pipeline features.
+# Match FSD §2.4 shape. Light (regex-only) modules first; NER gated behind
+# heavy ML deps for production deployments that need them.
+#
+# - classify:   ContentClass / DetectionMethod / Sensitivity / Action
+#               taxonomy + light typed matchers (regex / length /
+#               count / freq). No external deps beyond `regex`.
+# - scrub:      regex-based scrubber + JSON walker + depth-limited
+#               recursion + year-residue check. Depends on classify.
+# - scrub-ner:  multilingual NER pipeline (Candle / Tokenizers / HF
+#               Hub). +500MB build. Only for production lens / edge
+#               deployments at full_traces level.
+classify       = []
+scrub          = ["classify"]
+
+# v0.6.0-α4 — NER backends. `scrub-ner` activates the Candle XLM-R +
+# DistilBERT backends; runtime picks via `CIRISLENS_NER_BACKBONE` env.
+# The transitive `number_prefix` + `paste` unmaintained advisories
+# are ignored in deny.toml (both unmaintained-track only, not
+# exploitable).
+scrub-ner      = ["scrub", "dep:anyhow", "dep:log", "dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "dep:hf-hub"]
+
+
+# v0.6.1 (CIRISPersist#19) — federated SecretsService features per
+# FSD POST_INGEST_FILTER_PIPELINE.md §2.4 + §7.
+# - secrets:         18-method SecretsService trait + postgres impl +
+#                    crypto facade routing through ciris-crypto. Adds
+#                    deps on ciris-crypto's aes-gcm + kdf + hmac +
+#                    random features so AES-256-GCM + PBKDF2 + HMAC
+#                    SHA-256 + OS-RNG are available behind the facade.
+#                    Persist takes ZERO direct primitive deps; the
+#                    crypto-through-ciris-crypto invariant
+#                    (FSD §7.5a) is enforced by `src/secrets/crypto.rs`
+#                    being the sole import site of `ciris_crypto::*`.
+#
+# The hardware-key migration path (FSD §3.1 #18 —
+# `migrate_to_hardware_key`) is ACTIVE as of v1.10.0 (CIRISPersist#87).
+# It derives the secrets master key via
+# `ciris_verify_core::derive_symmetric_key` (CIRISVerify v2.5.0+) over
+# a hardware-sealed seed; no separate Cargo feature — the per-platform
+# `ciris-keyring` hardware backends are enabled via the `[target.*]`
+# tables below (`tpm` on Linux, `ios`/`android` on mobile).
+secrets        = [ "classify", "ciris-crypto/aes-gcm", "ciris-crypto/kdf", "ciris-crypto/hmac", "ciris-crypto/random"]
+
+# v9.2.0 (CIRISPersist#243 part 3) — `EncryptedKVStore`: an app-layer
+# XChaCha20-Poly1305 AEAD key/value store over the bundled rusqlite, for
+# the openmls `StorageProvider` cold-state CIRISEdge layers on top
+# (CEWP `FSD/SCOPE_PRIVACY.md` §7.8 phone-class degraded posture).
+#
+# Operator-chosen NOT to use SQLCipher: SQLCipher would change the
+# shared `libsqlite3-sys` across all 7 wheel platforms (a cross-platform
+# C-build risk). Instead the values + keys are sealed at the application
+# layer with the CIRISVerify v6.3.0 scope-privacy crypto (pure-Rust
+# `chacha20poly1305` / `hmac` / `hkdf` — NO new C dependency, NO wheel
+# risk). It is a sovereign/edge LOCAL-STORE surface (sqlite-backed,
+# standalone like a local secret box) — NOT a FederationDirectory
+# backend, so there is no pg/sqlite parity obligation.
+encrypted-kv = ["sqlite", "ciris-crypto/kdf", "ciris-crypto/hmac", "ciris-crypto/xchacha", "ciris-crypto/random"]
+
+# v0.8.0 (CIRISPersist#34) — graph services absorption track. Powers
+# the agent's MemoryService + ConfigService migration off
+# `ciris_engine/logic/persistence/` SQLite/Postgres + hand-rolled
+# SQL. Backend-agnostic at the trait surface; pair `cirisgraph` with
+# either `postgres` (recursive CTEs + GIN on JSONB) or `sqlite`
+# (v0.8.4 — recursive CTEs + expression-indexed json_extract) per
+# deployment shape. NO embedded graph DB engine — verified via
+# deepwiki against CIRISAgent's live query patterns: point lookup
+# + time-window scan + bounded k-hop doesn't justify CozoDB / kuzu /
+# indradb dep weight.
+cirisgraph     = []
+
+# v0.8.1 (CIRISPersist#35) — hash-chained audit log. Absorbs the
+# agent's GraphAuditService write path. Per-tenant monotonic
+# sequence_number + sha256 prev_hash chain; signature verify uses a
+# self-signed model (actor_id IS the Ed25519 pubkey, base64-encoded).
+# Threat model AV-49 / AV-50 / AV-51.
+cirisaudit     = []
+
+# v0.8.2 (CIRISPersist#36) — telemetry + TSDB consolidation. Absorbs
+# the agent's TelemetryService + TSDBConsolidationService surfaces.
+# Raw metrics in cirisgraph.telemetry_metrics (24h-lived); summaries
+# in cirisgraph.nodes with node_type='tsdb_summary' linked by
+# TEMPORAL_NEXT / TEMPORAL_PREV edges. Per-period consolidation lock
+# in cirisgraph.consolidation_locks. Depends on cirisgraph for the
+# summary-node write path. Threat model AV-52 / AV-53 / AV-54.
+telemetry      = ["cirisgraph"]  # no `postgres` or `sqlite` requirement — pairs with either via cirisgraph
+
+# v0.8.3 (CIRISPersist#37) — incident records. Absorbs the agent's
+# IncidentManagementService: correlation-keyed deduplication on
+# record + open→investigating→resolved→closed state machine.
+# Threat model AV-55 / AV-56.
+cirisincident  = []
+
+# v1.5.9 (CIRISPersist#59 #1) — agent tasks substrate. First of 11
+# substrate absorptions ending CIRISAgent's direct libsqlite access
+# to `ciris_engine.db`. Absorbs the `tasks` table — task_id PK
+# upsert, status-machine update, multi-occurrence atomic claim via
+# ClaimResult, FK-cascade-aware delete. Pairs with either backend
+# (PG: JSONB columns + DEFERRABLE self-FK; SQLite: TEXT JSON + plain
+# self-FK). Threat model AV-15 (stable kind() tokens).
+cirislens_tasks = []
+
+# v1.5.10 (CIRISPersist#59 #2) — agent thoughts substrate. Second of
+# 11 substrate absorptions. Absorbs the `thoughts` table —
+# thought_id PK upsert, status-machine update, FK to
+# cirislens.tasks(task_id), self-FK on parent_thought_id with
+# recursive-CTE `get_descendants` for tree walks. PG: JSONB
+# columns + DEFERRABLE FKs to handle parent + child in one tx;
+# SQLite: TEXT JSON + plain FKs. Threat model AV-15.
+cirislens_thoughts = []
+
+# v1.5.11 (CIRISPersist#59 #3) — agent service_correlations substrate.
+# Third of 11 substrate absorptions. Dual-purpose schema (service-
+# interaction + TSDB metric + distributed-trace span + log)
+# discriminated by `correlation_type` — record_correlation with
+# ON CONFLICT DO NOTHING for idempotent re-record, focused
+# update_correlation_status for state advancement, query_correlations
+# for hot-path reads (service / trace / metric / time-window). 18
+# columns. No FKs (parent_span_id crosses substrate boundaries). PG:
+# JSONB request/response/tags + TIMESTAMPTZ; SQLite: TEXT JSON.
+# Threat model AV-15.
+cirislens_correlations = []
+
+# v1.5.13 (CIRISPersist#59 #5) — agent tickets substrate. Fifth of
+# 11 substrate absorptions. Absorbs the agent's `tickets` table —
+# work items routed by SOP, status, and assignee. UPSERT on
+# ticket_id (preserves created_at + submitted_at on conflict),
+# atomic `assign_ticket` (sets user_identifier + advances status to
+# assigned/in_progress), focused `update_ticket_status` (terminal-
+# state transitions carry caller-supplied completed_at), cursor-
+# paged `list_tickets` with filters for sop/type/status/email/
+# automated/deadline_before. 17 columns. Status vocabulary is
+# LOWERCASE 8-value (`pending/assigned/in_progress/blocked/
+# deferred/completed/cancelled/failed`) — distinct from
+# scheduled_tasks UPPERCASE 4-value and partially overlapping with
+# `tasks` 6-value. Priority 1-10 (default 5). No FKs.
+# agent_occurrence_id default `'__shared__'` (cross-occurrence
+# work). PG: JSONB metadata + TIMESTAMPTZ + BOOLEAN automated;
+# SQLite: TEXT JSON + INTEGER booleans. Threat model AV-15.
+cirislens_tickets = []
+
+# v1.5.14 (CIRISPersist#59 #6) — agent deferral_reports substrate.
+# Sixth of 11 substrate absorptions. Absorbs the agent's
+# `deferral_reports` table — WA (Wise-Authority) deferrals routed by
+# message_id and pointing back into the agent's (task, thought)
+# reasoning chain via NOT NULL FKs. UPSERT semantics use
+# INSERT...ON CONFLICT(message_id) DO NOTHING → readback (ClaimResult:
+# race winner gets Stored, loser gets AlreadyClaimed with existing
+# row). `list_active_deferrals` hot path filters `resolved_at IS NULL`
+# newest-first; `resolve_deferral` flips the persist-only nullable
+# `resolved_at` + `resolution_notes` pair. 7 columns (5 agent +
+# 2 persist-only). FKs to cirislens.tasks(task_id) +
+# cirislens.thoughts(thought_id) (PG: both DEFERRABLE; SQLite:
+# immediate). PG: JSONB package + TIMESTAMPTZ; SQLite: TEXT JSON.
+# Threat model AV-15.
+cirislens_deferral_reports = []
+
+# v1.5.15 (CIRISPersist#59 #7) — agent maintenance_locks substrate
+# (generalized from the agent's consolidation_locks table). Seventh
+# of 11 substrate absorptions. Generic lock_key-keyed multi-
+# occurrence coordination primitive: TSDB-consolidation workers
+# (today) and other future serialized-pass workers (tomorrow) use
+# this to ensure one writer at a time per lock_key. Race-safe acquire
+# is a single-statement UPSERT with WHERE filtering on
+# (not-held OR same-holder OR expired) so the steal-the-stale-lock
+# semantics (auto-recover from crashed holders past timeout) happens
+# server-side in the same statement that does the acquire — keeps
+# the PG NOW() and SQLite julianday('now') clocks symmetric. 5
+# columns (4 agent + 1 persist-only metadata JSONB). No FKs.
+# Distinct from the existing V015 cirisgraph.consolidation_locks
+# (per-period telemetry lock); the two coexist. Threat model AV-15.
+cirislens_maintenance_locks = []
+
+# v1.5.16 (CIRISPersist#59 #8) — agent creation_ceremonies substrate.
+# Eighth of 11 substrate absorptions. Absorbs the agent's
+# `creation_ceremonies` table — identity-creation history (when
+# did agent X create agent Y, who was the human witness, which WA
+# signed off, what's the ethical justification, etc.). Write-once-
+# mostly shape: record_ceremony uses INSERT...ON CONFLICT
+# (ceremony_id) DO NOTHING → readback (ClaimResult: race winner
+# gets Stored, loser gets AlreadyClaimed with existing row).
+# Focused `update_ceremony_status` for the lifecycle transition
+# path (pending → in_progress → completed/failed/revoked). 14
+# columns matching agent verbatim. No FKs (agent_id references are
+# free-form federation-wide pointers). `expected_capabilities`
+# stays TEXT (not JSONB) — agent stores it as a JSON-array-shaped
+# TEXT and we preserve the wire shape literally. ceremony_status
+# CHECK over 5-value vocabulary. Threat model AV-15.
+cirislens_creation_ceremonies = []
+
+# v1.5.19 (CIRISPersist#59 #11, FINAL) — agent wa_cert substrate.
+# ELEVENTH and FINAL substrate absorption ending CIRISAgent's direct
+# libsqlite access to `ciris_engine.db`. With this feature on, all 11
+# substrates are absorbed and CIRISPersist#59 closes. Absorbs the
+# agent's `wa_cert` table — the Wise-Authority cert directory keyed
+# on wa_id, with a self-FK on parent_wa_id. 24 columns matching the
+# agent verbatim (`_json`-suffixed TEXT columns drop the suffix on
+# the persist side; PG promotes them to JSONB; SQLite keeps them as
+# TEXT JSON).
+#
+# Per the "persist is the only library that opens the file"
+# guarantee these WA certs live in the engine DB (NOT a separate
+# auth.db).
+#
+# Trait: upsert_wa_cert (idempotent UPSERT on wa_id; preserves
+# `created`), get_wa_cert (point lookup), get_by_kid (JWT verify
+# hot path via unique jwt_kid), get_by_oauth (OAuth login path via
+# partial provider+external_id index), list_by_role (filtered by
+# active=TRUE; for list_observers / list_authorities),
+# set_active (activity toggle), update_last_login (last-login
+# bookkeeping). 7 methods. Self-FK on parent_wa_id is DEFERRABLE
+# INITIALLY DEFERRED on PG (one-tx parent+child ceremonies); on
+# SQLite the FK is immediate. role CHECK (root/authority/observer)
+# + token_type CHECK (standard/session/api_key/oauth/service).
+# Threat model AV-15.
+cirislens_wa_cert = []
+
+# v1.5.23 (CIRISPersist#64) — service-token revocation substrate.
+# Absorbs CIRISAgent's standalone `revoked_service_tokens.db`
+# aiosqlite file — the last direct `aiosqlite` consumer in the
+# agent. With this feature on, CIRISAgent 2.9.0 Phase 2b can drop
+# `aiosqlite` from `requirements.txt`. 4-column table keyed on a
+# SHA-based `token_hash` digest (NOT a wa_id; service tokens don't
+# map to WA certs — see issue #64 for the two-table distinction).
+# All four columns NOT NULL: revocations always carry context
+# (when, by whom, why). Trait: record_revocation (idempotent UPSERT
+# on token_hash via `ON CONFLICT DO NOTHING` — first record wins),
+# list_revocations (full table dump for the agent's boot-time
+# cache load; empty Vec on cold tables), check_revocation
+# (point-lookup, returns Option). No FKs, no JSONB. Threat model
+# AV-15.
+cirislens_service_token_revocation = []
+
+# v1.6.4 (CIRISPersist#70) — A0a legacy-graph migration absorption.
+# LAST raw-SQL gap in CIRISAgent 2.9.0. Absorbs the agent-side
+# `tools/ops/migrate_to_persist.py` reader so the agent can drop
+# `psycopg2` (PG path) and `sqlite3` (SQLite path) from production
+# requirements. The migration reads legacy 2.8.x `graph_nodes` +
+# `graph_edges` tables (no audit envelope, lowercase scopes) and
+# re-upserts via the existing cirisgraph_upsert_node /
+# cirisgraph_upsert_edge surface — `bulk_import=true` skips the
+# default AV-45 cap so we can re-check it ourselves against an
+# operator-overridable bound. Idempotent (existing rows skipped via
+# expected_version / PK semantics). Requires `cirisgraph` for the
+# downstream upsert path. Threat model AV-15.
+cirislens_legacy_migration = ["cirisgraph"]
+
+# Always-on (no_std-cleanness for schema/verify is enforced separately
+# by `cargo build --no-default-features --features no_std` per
+# PLATFORM_ARCHITECTURE.md §3.4 — Phase 3 stretch).
+
+[dependencies]
+# v30.5.0 (CIRISPersist#620) — OS CSPRNG for minting the ML-DSA-65 half of a node
+# identity. Direct dep rather than routing through `ciris-crypto/random`, which
+# is only enabled under the `secrets` / `encrypted-kv` features and so is absent
+# on exactly the sqlite-only PyO3 shape that provisions mobile nodes. Pinned to
+# 0.2 to match the copy already in the graph. Nothing crosses a type boundary —
+# it fills a `[u8; 32]` — so this cannot split a dependency the way a shared
+# `rand_core` RNG type would.
+# v62.0.0 (GID-prod.fix1) — no longer optional: a group founding's 32-byte
+# nonce is drawn here (`edition2::group_id::fresh_nonce`) on every build that
+# states a founding. The lock already carries this copy (ring's); on wasm32
+# the node crate's `ciris-host-abi/getrandom-backend` serves it.
+getrandom = { version = "0.2" }
+# v0.1.9 — bumped from v1.6.4 to v1.8.0. v1.7 brought
+# `HardwareSigner::storage_descriptor()` (closes the prediction
+# shim in src/ffi/pyo3.rs); v1.8 brought the generic BuildManifest
+# validator + ExtrasValidator trait + ciris-build-sign CLI (replaces
+# tools/ciris_manifest.py and adds hybrid Ed25519 + ML-DSA-65 manifest
+# signing).
+# v0.2.3 — bumped to v1.8.5: FIPS 204 final ML-DSA-65 signature size
+# fix (3293 → 3309 bytes; CIRISVerify#4 / CIRISPersist#8).
+# v0.4.5 (CIRISPersist#20) — bumped v1.9.0 → v1.13.2 (jumping past
+# the issue's v1.10.1 target — verify shipped 4 minor versions in
+# the interim and v1.10.0..v1.13.2 is all CLI / RegistryClient /
+# `verify_tree` work, none of which touches the API surface persist
+# consumes today). Pure dep-only bump:
+#   - v1.10.0+: ciris-build-sign register subcommand (CLI; not used by persist)
+#   - v1.11.0+: RegistryClient per-call project (CLI/library helper; not used)
+#   - v1.13.0+: ciris_verify_core::tree_verify::{verify_tree,
+#     TreeVerifyRequest, TreeVerifyResult, FailedFile, FailedFileKind}
+#     for runtime tree verification. Surface is available to consumers
+#     via the workspace-coherent dep, but persist itself doesn't call it
+#     (that's a CIRISAgent attestation concern — see
+#     `ciris_engine/logic/services/.../attestation/tree_verify.py`).
+#
+# Readiness for v2.0 (CIRISVerify#7): when verify ships v2.0 with the
+# `aes-gcm` / `kdf` / `hmac` / `random` features added to
+# `ciris-crypto`, persist's Cargo.toml flips this single tag from
+# `v1.13.2` → `v2.0.0` (or whatever) and the `secrets-*` cargo
+# features documented in FSD §2.4 light up. The crypto-through-
+# ciris-crypto invariant (FSD §7.5a) means persist takes ZERO direct
+# deps on AES-GCM/PBKDF2/HKDF/HMAC primitive crates ever — the
+# `src/secrets/crypto.rs` facade lands as a single import-site change.
+# v62.0.0 (slice D, P1; slice C3 re-pin) — CIRISVerify v23.3.0 (tag ffd7af1), all
+# four crates on one tag. 23.3.0 adds `KeyDirectory::key_of` (the key-of-issuer
+# check, `kid_not_of_iss`), the edition-2 accord halt reader (`HaltReading`)
+# and the rc20 v1.0 (d4bd2a6) vendored family model with the derived `act`.
+# v62.0.0 (R1) — CIRISVerify v23.3.1 (tag b0933ba; read at CIRISVerify#350 head fad948e), all four
+# crates still on one tag. A patch: CC v1.0-rc21-wire (e6fd7c6) re-vendored
+# (location_proof authored by its subject, `AUTHOR_IS_SUBJECT`; the family
+# model's affiliation and officer-appointment arms), step 8's four ways
+# (`KeyDirectory::key_of_at`, `KeyRecordDirectory::{insert_occurrence,
+# insert_occurrence_revocation, hold_bundle_in_force, await_bundle_in_force}`,
+# `MissingKey::{Voice, Bundle}`), step 4's strict end rule
+# (`Invalid::ValidUntilNotAfterAssertedAt`), the seat binding as the seat's
+# own `identity:occurrence` (`edition2::check_identity_occurrence`), and CDE
+# tag-4 decimals (`cde::from_json`).
+# v62.0.0 (R1-v2332) — CIRISVerify v23.3.2, all four crates on one tag. A
+# small patch for persist's v62.0 window: `ceg-value` admits a normalised
+# tag-4 body decimal (`body_number_unrepresentable` otherwise, CC rc21 cddl
+# 87–91); a key record needs its own key's statement, with no fallback to a
+# record another key signed (CC 2.4.1.1); an occurrence's possession voice is
+# signed as the occurrence key (CC rc21 90d537b); and
+# `CompositePublicKey::{ed25519_half, mldsa65_half}`.
+# v62.0.0 (VA-repin) — CIRISVerify 23.3.3 as a REV pin on `feat/23.3.3`
+# (97de4c9a, pushed and tested; the same URL as every earlier pin, all four
+# crates on one rev, and Server's direct Verify deps on the same URL and rev,
+# so one copy in the graph). It becomes the `v23.3.3` tag when Verify tags.
+# It adds `edition2::strict_majority` / `is_strict_majority` (persist's two
+# seams call them), signed `dial_hints` on a seat binding, the custody
+# judge's `custody_serial_malformed`, and vendors CC v1.0-rc21 (b016df4).
+# The three pair-surface removals (66069c7) are already in this rev and
+# persist names none of them; any later groupb removals change APIs only.
+# v62.0.0 (VB-repin) — CIRISVerify 23.4.0 as a REV pin on `release/23.4.0`
+# (7943a2af, PR #353; the same URL, all four crates on one rev). It becomes
+# the `v23.4.0` tag when Verify tags; there is no `v23.3.3` tag. 23.4.0 is ONE
+# release: feat/23.3.3 (e56c8313: a tcp/udp hint host is a DNS name or a bare
+# IP literal), the receipts work (`edition2::receipt`, `edition2::stream_head`,
+# the genesis-bundle statement's CWT `sub` = `family_key_id`,
+# `statement_sub_not_family`; StreamKeyBinding profile 1's `head_interval_s`)
+# and the groupb pair-surface removals. The audit (VB-repin.md): persist's
+# tree names no removed or renamed item.
+# v62.0.0 (VB-repin2) — the TESTED rev on `release/23.4.0`, 320d41f3 (CI
+# fully green: 29 checks, three OSes, MSRV, no_std, docs, clippy). It
+# becomes the `v23.4.0` tag after one Constitution re-vendor commit (the node
+# contribution family; CC files and family-select vectors only). Beyond
+# 7943a2af it carries hint types 6 i2p / 7 kiss / 8 ble and up to 8 hints
+# (CC rc22 3004759), the `refs.also` role `under` (persist's own registry
+# still refuses it until the deputy work admits it, by design), and CI fixes.
+# v62.0.0 (VB-tag) — CIRISVerify v23.4.0, the TAG (tag object 0affdc6,
+# commit 03f19b77; Verify squash-merges, so the commit differs from the
+# release-branch rev 320d41f3 above), all four crates on one tag. Beyond
+# 320d41f3 the tag carries the CC rc22 re-vendor at 8c436b8 (registry,
+# family model, family-select and match vectors; persist vendors the same
+# registry bytes) and the stream head's `dimension` member
+# (`STREAM_HEAD_DIMENSION`); the audit (VB-tag.md): persist's tree names no
+# removed or renamed item.
+# v62.0.0 (PIN-fix2, PIN-fix3) — CIRISVerify 23.4.1, the TAG `v23.4.1`
+# (PIN-fix2 pinned PR #354's head a6eba8ae; PIN-fix3 moves the eight lines to
+# the tag, nothing else). 23.4.1 vendors CC
+# v1.0-rc22-pre2 (bab36531, the registry bytes persist vendors), removes
+# chrono (an instant crossing into or out of Verify goes through
+# `verify::utc`), renames the genesis charter's witness members
+# to the SCITT names (`PlacedTransparencyService`), and reads a `withdraws` /
+# `recants` by its `refs.target` (they carry no dimension; a `supersedes`, a
+# replacement statement, keeps its own). PIN-fix2.md.
+# v62.0.0 (HALT-235) — CIRISVerify v23.5.0, the TAG `v23.5.0` (129eb68), every
+# CIRISVerify line on one tag (Eric, 11-22: v62.0 pins 23.5.0). A SECURITY
+# release for the accord halt latch: the fuse counts MONOTONIC elapsed time
+# (`HaltLatch::advance`, `elapsed_ms` + a checkpoint), never a wall-clock
+# deadline; persist adopts it in `edition2::halt` and stores the whole
+# `HaltLatch` JSON. 23.5.0 vendors CC v1.0-rc22-pre3, as persist does
+# (PIN-pre3). HALT-235.md.
+# v62 (Eric, 11-27): every CIRISVerify line moves to one TAG, now `v23.9.0` (tag object
+# 97ea2166, commit 5deb3b44; Eric, 11-30): carries 23.8.1/23.8.2, plus a key's own
+# `key:revocation` read at read time (`StatementAfterRevocation`), an unproven key waits
+# as `MissingKey::Proof`, and the genesis charter's optional `suites` member.
+# The NODE profile: verify-core `std` + `pqc` (the pure verifiers, plus the
+# std-tier accord custody verifiers persist's admission calls), keyring slim
+# (no `fs`: in-memory software signers from caller seeds). `host` (above)
+# turns on verify-core `host` and the keyring's file-backed defaults.
+# v62.8.0 (#1325, CIRISVerify#384) — every CIRISVerify line on one TAG, `v23.16.0` (tag object
+# 628985b1, commit 00b686b9): the file-tree manifest's blob codec, row reader and standing,
+# the approval's, the cited-rows fold; vendored at CC `v1.0-rc24-pre1`.
+ciris-keyring     = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", version = "27", default-features = false, features = ["software", "pqc-ml-dsa"] }
+ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", version = "27", default-features = false, features = ["std", "pqc"] }
+# The `ciris:node` host ABI (`host-abi` feature). No `getrandom-backend` here.
+ciris-host-abi    = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", version = "27", optional = true }
+# v62.0.0 (slice C, the kernel adapter) — persist's decisions answer through
+# `ciris-kernel`: no_std, zero dependencies, its rules the Constitution's
+# (CC 2.7). `src/kernel/` is the adapter (persist's verified rows as the
+# kernel's `Row` / `SeatRow` views).
+# v62.0.0 (the kernel swap) — `ciris-kernel` 0.5.0 beside 0.2.2 until the
+# doors ask it and `src/kernel/` goes. Pinned to Kernel 0.6.0, commit
+# the kernel-v0.6.9 tag (v62.0.3 lane-producers: consent announcements by owner, `ConsentRow::announces`): 0.5.2's named-party retraction, route in force, kind of a concluded
+# roster change and epoch answers; 0.5.3's placement of a key record and of a
+# bundle's cited rows; 0.5.4's placement of an identity occurrence by its owner
+# bindings and the strict two-thirds count; 0.5.5: an agent's voice is out of
+# every count in a private room. `src/present/` and `src/ask/` are
+# its only consumers.
+ciris-kernel5 = { package = "ciris-kernel", git = "https://github.com/CIRISAI/CIRISKernel", tag = "kernel-v0.17.0", version = "0.17.0" }
+# v0.3.6 (CIRISPersist#14) — direct ciris-crypto dep for HybridVerifier
+# in `Engine.verify_hybrid`. Same git source / tag as ciris-keyring +
+# ciris-verify-core so versions are workspace-coherent. Features
+# `ed25519` + `pqc-ml-dsa` light up the concrete Ed25519Verifier +
+# MlDsa65Verifier impls used by HybridVerifier::verify.
+ciris-crypto      = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", version = "27", features = ["ed25519", "pqc-ml-dsa", "hybrid-kex", "key-grant", "kdf"] }
+# CIRISPersist#1389 — a crate and a workspace of its own, in this repository.
+ceg-store     = { path = "ceg-store", version = "0.0.0", optional = true }
+async-trait   = "0.1"
+# v0.1.14 — filesystem advisory locks for the cohabitation
+# bootstrap (docs/COHABITATION.md). POSIX flock cross-process,
+# auto-releases on FD close (including panic). Used to serialize
+# `get_platform_signer()` calls when multiple workers/processes
+# coexist on one host. fs4 is the maintained fork of fs2; pinned
+# to 0.x because the API is stable but pre-1.0.
+fs4           = { version = "0.13", optional = true }
+libc          = { version = "0.2", optional = true }
+serde         = { version = "1", features = ["derive"] }
+# v0.1.20 — `arbitrary_precision` preserves the agent's wire number
+# tokens verbatim through deserialize → serialize. Closes
+# CIRISPersist#7 by NOT re-formatting floats: the agent emitted
+# `0.0031992000000000006` (CPython `Py_dg_dtoa`'s pick); v0.1.19
+# tried to reproduce that by routing f64 through lexical-core and
+# missed because lexical-core (and ryu, and most "shortest round-
+# trip" libraries) emit `0.003199200000000001` for that double — the
+# original token is not recoverable from a Rust f64. arbitrary_
+# precision stores Number as the original parsed string, so re-
+# emission is byte-equal to the wire input. Trade-off: feature
+# unifies across the dep tree (any crate touching serde_json sees
+# string-backed Number internally). Externally observable behavior
+# is unchanged for code using stable APIs (Number::as_f64 etc.).
+serde_json    = { version = "1", features = ["arbitrary_precision", "raw_value"] }
+# v52.0.0 (CIRISPersist#958) — the signing form is serialized from a BORROWED
+# view of the envelope (no deep clone), and the production
+# `JcsCanonicalizer` calls it directly (v63.0.0: CIRISVerify's
+# `jcs::canonicalize` is deleted). `canonical::tests::i295_*` refuses a
+# Cargo.lock holding two serde_jcs versions.
+serde_jcs     = "=0.2.0"
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+sha2          = "0.10"
+# v1.10.1 (CIRISPersist#87 review H2) — scrub master-key material on
+# drop. The process-global software-key cache and the hardware seed
+# are wrapped in `Zeroizing` so freed key bytes don't linger in the
+# heap (swap / core-dump exposure).
+zeroize       = "1"
+# v62.0.0 (slice D, P4) — no `default`: chrono's default carries `wasmbind`
+# (js-sys `Date` on wasm32-unknown-unknown). Persist reads time through the
+# host clock seam; `clock` keeps `Utc::now()` for the native SystemClock.
+chrono        = { version = "0.4", default-features = false, features = ["serde", "std", "clock"] }
+thiserror     = "2"
+tracing       = "0.1"
+base64        = "0.22"
+hex           = "0.4"
+# v4.10.0 (CIRISPersist#154, CEG 0.8 §0.8) — pure-Rust H3 geospatial
+# index for location_proof cell canonicalization + containment. h3o is
+# pure Rust (no libh3 C bindings), so it cross-compiles to the iOS /
+# Android / wasm wheel targets the same as the rest of the tree. NOT a
+# crypto dep — the §1.4 "never rolls its own crypto" invariant is
+# unaffected (H3 is geospatial indexing, not key material).
+h3o           = "0.7"
+# v0.4.3 (CIRISPersist#18) — UUID type for cirislens_derived
+# .detection_events.detection_id. v4 generation lives at the
+# caller (lens-core); persist just stores. tokio-postgres's
+# with-uuid-1 feature gives us ToSql/FromSql for UUID columns.
+# v62.0.0 (slice D, P4) — `rng-getrandom`: on wasm32-unknown-unknown uuid's
+# v4 draws through getrandom (no `js`), which the node crate's custom backend
+# answers from `ciris:node/random.fill`. On native targets it is the OS RNG,
+# as before (uuid's default there is getrandom too).
+uuid          = { version = "1", features = ["serde", "v4", "v5", "rng-getrandom"] }
+# v2.5.0 (CIRISPersist#102 Ask 4) — JSON Schema validator for the
+# envelope-schema admission hook. Per-axis schemas (FSD-002 §4.9.1)
+# are JSON Schema documents; persist validates `scores` attestation
+# envelopes against the resolved axis schema at admission time.
+# Unconditional dep (not feature-gated): the admission hook is shared
+# by every backend, and the resolver trait surface is public — making
+# the validator feature-conditional would push `#[cfg]` into every
+# call site (and break the default-features build of the federation
+# module). `jsonschema` is small (~50 KiB compiled, pure Rust) and
+# the trade-off favors a uniform code path. Default features OFF —
+# the file-fetch / network-fetch surfaces aren't needed; persist
+# hands the validator a pre-loaded `serde_json::Value`.
+#
+# v63.4.1 (CIRISPersist#1363) -- `arbitrary-precision` goes with serde_json's
+# `arbitrary_precision` above. Without it the library takes every number to
+# fit u64, i64 or f64 and panics on an integer that does not, and the trace
+# format gate asks it of a batch before any signature is checked.
+jsonschema    = { version = "0.46", default-features = false, features = ["arbitrary-precision"] }
+
+# Phase 1 — postgres feature
+# v5.5.5 — security floors. Three newly-published rust-postgres
+# advisories (all malicious-SERVER DoS: RUSTSEC-2026-0178 short DataRow
+# panic, -0179 unbounded SCRAM iterations, -0180 malformed hstore panic)
+# are fixed in tokio-postgres 0.7.18 / postgres-types 0.2.14 (which pull
+# postgres-protocol >= 0.6.12). Pin the floors so the fix is enforced,
+# not merely "latest-resolved". Low relevance to persist (the DB is
+# trusted infra), but free to patch — no reason to ship the vulnerable
+# decoder paths.
+tokio-postgres    = { version = "0.7.18", features = ["with-chrono-0_4", "with-serde_json-1", "with-uuid-1"], optional = true }
+deadpool-postgres = { version = "0.14", optional = true }
+postgres-types    = { version = "0.2.14", optional = true }
+# v62.0.0 (WASM_UEFI_READINESS P6) — refinery's checksum (SipHash-1-3),
+# for persist's own migration runner (`store::migration_runner`). refinery
+# itself is a dev-dependency now: its runner stamped `applied_on` with
+# `OffsetDateTime::now_utc()`, which panics on wasm32-unknown-unknown. Already
+# in the graph at 1.0.3 (refinery-core's own).
+siphasher         = { version = "1", optional = true }
+
+# v12.3.0 (CIRISPersist#355) — the vendored `openssl` dep was removed. It
+# was a DEAD LEAF: gated behind `postgres` but with ZERO code references
+# (`cargo tree -i openssl` → only ciris-persist; the pool uses `NoTls`,
+# TLS is the separate rustls path). Dropping it (base + the android/ios
+# target entries below) kills the OpenSSL-from-C build-dep — the slowest,
+# flakiest step in the wheel matrix.
+
+# Phase 1 — pyo3 feature
+# v1.13.0 (CIRISPersist#92): `extension-module` is NOT enabled here —
+# it is a separate top-level crate feature (`extension-module`) that
+# maturin turns on for the wheel build. See the `[features]` section.
+# This keeps `cargo test --features pyo3` linking libpython normally.
+pyo3 = { version = "0.29", features = ["abi3-py310"], optional = true }
+
+# v0.6.0 (CIRISPersist#19) — post-ingest filter pipeline deps.
+# Light deps (regex) gate `scrub`; heavy ML deps below
+# gate `scrub-ner`. The ML deps' transitive
+# `number_prefix` + `paste` unmaintained-track advisories are
+# ignored in deny.toml per α4. Pinned versions match CIRISLens
+# cirislens-core (source-of-truth for the lifted scrub/NER code).
+# v50.0.0 (CIRISPersist#924) — no longer optional: the CC 3.1.7 R3 dimension
+# grammar is manifest DATA carried as regular expressions
+# (`_meta.case_rule.*_pattern`, `segments[].pattern`), and the one matcher
+# compiles them. `regex` was already in every build through `jsonschema`, so
+# this adds no crate to any feature set.
+regex                = "1.10"
+# v0.6.0-α4 — ML loader / inference deps. `anyhow` + `log` are used
+# only inside the NER backends (CIRISLensCore convention) so they're
+# gated behind `scrub-ner` too.
+anyhow               = { version = "1", optional = true }
+log                  = { version = "0.4", optional = true }
+# parking_lot is used by the NER cache, which compiles unconditionally
+# (the cache is dormant when scrub-ner is off — is_configured() guard
+# short-circuits before the cache is touched). Small dep, well-maintained.
+parking_lot          = "0.12"
+candle-core          = { version = "0.10", optional = true }
+candle-nn            = { version = "0.10", optional = true }
+candle-transformers  = { version = "0.10", optional = true }
+tokenizers           = { version = "0.20", default-features = false, features = ["onig"], optional = true }
+hf-hub               = { version = "0.4", optional = true }
+
+# v0.1.21 — sqlite backend (Phase 1 parity).
+# v0.1.9 — pinned to match ciris-verify-core's transitive
+# rusqlite. Both crates declare `links = "sqlite3"`, so cargo's
+# resolver requires a single libsqlite3-sys version across the
+# workspace. `chrono` adds DateTime<Utc> ToSql/FromSql impls (TEXT
+# round-trip via RFC 3339); `serde_json` adds Value ToSql for the
+# payload JSONB-as-TEXT column.
+#
+# v0.8.4 — `bundled` feature is target-conditional. On non-iOS
+# (Linux / macOS desktop / Windows / Android) the `bundled` feature
+# builds libsqlite3 from source so manylinux wheels don't need a
+# system libsqlite3-dev. On iOS, bundled rusqlite duplicates sqlite3
+# symbols with iOS's system libsqlite3 — Apple's `libRPAC.dylib`
+# (SQLiteDatabaseTracking) sees two sqlite3 dylibs and asserts
+# (CIRISVerify v1.6.4 hit + fixed this same trap). On iOS we link
+# against the system one instead. Both Cargo target tables below
+# resolve to the same dep entry; cargo unifies on the version pin.
+#
+# v60.0.0 (CIRISPersist#1002) — `backup` (the safe wrapper over
+# `sqlite3_backup_*`, present in every SQLite build) clones the migrated
+# template behind `store::test_backend::test_backend()`.
+#
+# v61.2.0 (CIRISPersist#1241, RUSTSEC-2026-0459) — 0.31 → 0.41 in lockstep
+# with CIRISVerify v22.2.0 / v23.1.3 (still one `links = "sqlite3"` per graph).
+# v62.0.0 (slice D, P4) — no `chrono` feature: persist binds no chrono type
+# through rusqlite (instants cross as RFC 3339 text it formats itself), and on
+# wasm32-unknown-unknown rusqlite's `chrono` feature turns on chrono's
+# `wasmbind` (wasm-bindgen + js-sys), which a node module may not import.
+rusqlite = { version = "0.41", features = ["backup", "serde_json", "functions"], optional = true }
+
+# Async runtime — phase 1+
+tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
+
+# v53.2.0 (CIRISPersist#1027, CIRISServer#746 §5 "metrics facade in
+# libraries") — `observe::emit_metrics` writes the read-telemetry counters
+# through the facade at the host's scrape. No default features (no exporter,
+# no recorder): without a recorder installed every call is a no-op. The host
+# that installs a recorder must resolve the same 0.24 major, or it sees nothing.
+metrics = { version = "0.24", default-features = false }
+
+# v2.13.0 (CIRISPersist#113) — change-feed substrate for
+# `Engine::subscribe_detection_events`. `futures-core` is the canonical
+# `Stream` trait surface (the workspace already pulls it transitively
+# via tokio-postgres; we declare it directly so the public signature
+# `impl Stream<Item = ...> + Send` doesn't depend on a transitive). The
+# tokio-stream `ReceiverStream` adapter wraps `mpsc::Receiver<Item>`
+# into a `Stream<Item>` — the v0.1 polling-subscription channel is an
+# mpsc, so this is the right adapter. Both are tiny pure-Rust crates;
+# no extra link-time / wheel-size cost worth gating.
+futures-core = "0.3"
+tokio-stream = "0.1"
+
+# v3.5.2 (CIRISPersist#132) — `bundled` is Android-only.
+#
+# # The trap (CIRISEdge#50 RCA — cross-cdylib SIGSEGV)
+#
+# When persist.so (Linux PyPI wheel) and edge.so are both loaded into
+# the same Python process as separate cdylibs, EACH gets its own
+# statically-linked libsqlite3 (because both build with
+# `rusqlite/bundled`). Result: two `sqlite3GlobalConfig` static
+# globals, two heap allocators, two mutex tables.
+#
+# Edge has no direct rusqlite use, but the blanket impl
+# `<SqliteBackend as OutboundQueue>` is monomorphized in edge's
+# compilation — so edge.so's libsqlite3 ends up operating on a
+# `sqlite3*` connection allocated by persist.so's libsqlite3.
+# Edge's libsqlite3 was never `sqlite3_initialize`d (it sat
+# dormant); the first `mallocWithAlarm` indirects through a NULL
+# `xMalloc` slot → SIGSEGV in production. See CIRISPersist#132 for
+# the gdb stack + the four other traits (VerifyDirectory,
+# RootingDirectory, EdgeDetectionAdmission, BlackholeRules) that
+# have the same structural defect.
+#
+# # The fix — one libsqlite3 instance shared via dlopen
+#
+# Drop `bundled` on every desktop target (Linux / macOS / Windows)
+# AND on iOS. The base `[dependencies]` table has
+# `rusqlite = { features = ["chrono", "serde_json", "functions"] }` with no
+# `bundled` → rusqlite/libsqlite3-sys link against the platform's
+# libsqlite3 dynamically. Both persist.so and edge.so resolve
+# `libsqlite3.so.0` through the same `dlopen` call → ONE library
+# instance, ONE initialization, ONE allocator. Manylinux2_28 wheels
+# guarantee libsqlite3.so.0 is present. macOS ships
+# /usr/lib/libsqlite3.dylib in every release. Windows: same story.
+# iOS already used this pattern (avoiding the libRPAC.dylib double-
+# dylib trap CIRISVerify v1.6.4 documented); #132 extends it.
+#
+# Android keeps `bundled` because the NDK's libsqlite3 isn't
+# guaranteed across vendor builds and Android's app-sandbox model
+# makes statically-linked libsqlite3 the conventional posture.
+#
+# # Bug history (closed v0.9.0): v0.8.4 placed this target table
+# BEFORE `redb`/`tokio` in Cargo.toml — which silently swept those
+# deps into the iOS-excluded scope. iOS device builds compiled
+# fine on every other target, but tag CI's iOS job failed with
+# "cannot find module or crate `tokio`" — blocking PyPI publish.
+# Position now pinned at the END of `[dependencies]`, after every
+# platform-independent dep.
+# Android rusqlite + keyring + openssl all live in the
+# single `[target.'cfg(target_os = "android")'.dependencies]` table
+# further down (line ~709). Keeping them coalesced avoids the
+# duplicate-key cargo error that bit v3.5.2 mid-prep.
+
+# v1.10.0 (CIRISPersist#87) — per-platform hardware-backed secure
+# storage for `secrets::migrate_to_hardware_key`. ciris-keyring's
+# hardware storage backends are feature-gated; cargo UNIONS the
+# features from `[dependencies]` (`pqc-ml-dsa`) with any matching
+# `[target.*]` table, so each build target picks up the right backend
+# automatically with no per-target maturin config:
+#   - Linux   → base set  (TPM 2.0 via the runtime `dlopen` plugin, which
+#                          is a DEFAULT ciris-keyring feature as of verify
+#                          v8.0.0 — CIRISVerify #141 deleted the link-time
+#                          `tss-esapi` backend. The keyring link-binds NO
+#                          libtss2 on any target, so there is no longer a
+#                          BUILD dep; hardware TPM needs only the runtime
+#                          `libciris_tpm_plugin.so`, dlopen'd if present.)
+#   - iOS     → `ios`     (Secure Enclave / Keychain — pulls no extra
+#                          crates; `ios` is a cfg-only keyring feature)
+#   - Android → `android` (Keystore / StrongBox)
+# macOS desktop / Windows keep the base set (software + OS keyring) —
+# ciris-keyring exposes no hardware backend for them.
+#
+# `create_platform_storage` runtime-detects the hardware and falls
+# back to software storage where there is none, so the binary still
+# runs on a no-TPM host (`migrate_to_hardware_key` then returns
+# `HardwareKeyUnavailable` and the caller keeps the software master
+# key). Placed AFTER every platform-independent dep — see the v0.9.0
+# bug note on the rusqlite target table above.
+#
+# v62.0.0 (slice D) — the Linux table is gone: it named the base set, which
+# the `host` feature now turns on (`ciris-keyring/default`), and a target
+# table that matched would force the keyring's file-backed defaults on a
+# build that asked for none. The iOS / Android tables stay: they are host
+# targets only (no node module is built for them), and they never match
+# `wasm32-unknown-unknown` (I1852 vets them by name).
+[target.'cfg(target_os = "ios")'.dependencies]
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", version = "27", default-features = false, features = ["software", "pqc-ml-dsa", "ios"] }
+# v12.3.0 (CIRISPersist#355) — vendored openssl removed here too (dead leaf;
+# see the base-deps note). No iOS openssl in any configuration now.
+
+[target.'cfg(target_os = "android")'.dependencies]
+# v3.5.2 (#132) — rusqlite `bundled` for Android. See comment block
+# before the iOS entry (~line 628) for the rationale.
+rusqlite = { version = "0.41", features = ["backup", "bundled", "serde_json", "functions"], optional = true }
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", version = "27", default-features = false, features = ["software", "pqc-ml-dsa", "android"] }
+# v12.3.0 (CIRISPersist#355) — vendored openssl removed here too (dead leaf;
+# see the base-deps note). No Android openssl in any configuration now,
+# retiring the flakiest part of the mobile wheel matrix.
+
+[dev-dependencies]
+# v21.4.0 (CIRISPersist#513 / CIRISVerify#219) — the custody-attestation
+# MOCK fabrication surface (`MockYubicoCa`), test builds only: mint
+# FIPS-shaped mock members whose chains verify ONLY against the mock CA's
+# own root (structurally inert against the pinned real Yubico root). Same
+# git tag as the [workspace] pins — one graph version, feature-unified in
+# test builds, absent from `--edges normal`.
+ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.4.1", version = "27", default-features = false, features = [
+    "test-support",
+] }
+# v62.0.0 (slice D) — the lib's tokio is the node's (`rt, sync, macros, time`);
+# the test modules' `flavor = "multi_thread"` runtimes are a test build's.
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+# Mission category §4: canonicalization parity. Used to validate our
+# Python-compatible canonicalizer against the JCS reference. NOT a
+# runtime dep (see CRATE_RECOMMENDATIONS §6).
+serde_json_canonicalizer = "0.3"
+hex-literal = "0.4"
+proptest = "1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tempfile = "3"
+# v49.0.0 (CIRISPersist#915) — mint MOCK Android Key Attestation chains for
+# the generation-custody witnesses (inert against the baked Google anchors).
+# The version verify-core's test-support already resolves; no new crate.
+rcgen = "0.13"
+# v53.2.0 (CIRISPersist#1027) — the `live-check` equivalent: a debugging
+# recorder captures what `observe::emit_metrics` writes and I553 compares the
+# names, label keys and label values with the catalogue.
+metrics-util = { version = "0.19", default-features = false, features = ["debugging"] }
+# In-process locks for tests that share process-global state. Every key and
+# its reason is listed in rules/serial-keys.yml (CIRISPersist#1003), which
+# refuses a bare `#[serial]` or an unlisted key. Under nextest (a process per
+# test) the locks are inert; they hold under `cargo test`.
+serial_test = "3"
+# v62.0.0 (P6) — the oracle persist's migration runner is held to (I1818–
+# I1822): refinery's embedded list, checksums, history rows and refusals,
+# and `time`'s RFC 3339 form of `applied_on`. Test builds only.
+refinery = { version = "0.10", default-features = false, features = ["rusqlite", "tokio-postgres"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
+# v0.1.7 — bench harness. criterion writes JSON to target/criterion/
+# which github-action-benchmark consumes for the gh-pages trend
+# chart. Pinning to 0.5.x; 0.6 changes the JSON shape and would
+# break the action.
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[lib]
+name = "ciris_persist"
+path = "src/lib.rs"
+# v0.1.10 — explicit crate-type so maturin builds the PyO3 extension
+# module (cdylib) as the wheel's Python module, not as a "binary
+# project wheel" containing src/bin/* artifacts.
+#
+# Background: v0.1.9 added `src/bin/emit_persist_extras.rs` as a CI
+# helper. With the existing `python-source = "python"` mixed-mode
+# layout in pyproject.toml plus the new `[[bin]]` targets, maturin
+# 1.13's auto-detection picked the binary target instead of the lib,
+# producing cp312-cp312 wheels (no abi3) instead of cp311-abi3
+# wheels. Explicit `crate-type = ["cdylib", "rlib"]` makes the
+# lib unambiguous: cdylib is the Python module; rlib keeps the
+# library importable from src/bin/* and integration tests.
+crate-type = ["cdylib", "rlib"]
+
+# v0.1.7 — bench declarations. Each `[[bench]]` entry runs as a
+# separate harness binary so failures in one don't mask the rest.
+# `harness = false` opts out of the default test harness in favor of
+# criterion's. SECURITY_AUDIT_v0.1.4.md §5 cited "p99 ingest latency"
+# as a v0.2.x track item; these benches are the regression baseline
+# for that work.
+
+# v2.12.0 (CIRISPersist#116) — calibration anchor for runner-noise
+# normalization. Pure-compute, no deps beyond criterion. The bench
+# workflow extracts this bench's `ns/iter` first and uses it to
+# divide every other bench's value, producing runner-independent
+# "calibration units" the trend chart + alert threshold can compare
+# meaningfully across shared-runner-load variation. See
+# `benches/calibration.rs` and `.github/workflows/bench.yml`.
+[[bench]]
+name = "calibration"
+harness = false
+
+[[bench]]
+name = "canonicalize"
+harness = false
+
+[[bench]]
+name = "sign"
+harness = false
+
+[[bench]]
+name = "dedup_key"
+harness = false
+
+# v1.10.x bench-coverage cut — benches for the v1.7.x–v1.10.1 surface
+# that shipped with zero coverage. SQLite in-memory backed where a DB
+# is needed, so they need no service in `bench.yml`.
+
+# Full V001–V0xx migration-chain cold-start cost on `:memory:`.
+[[bench]]
+name = "engine_cold_start"
+harness = false
+required-features = ["sqlite"]
+
+# ReadEngine analytical-query scaling over a seeded trace corpus.
+[[bench]]
+name = "read_engine_analytics"
+harness = false
+required-features = ["sqlite"]
+
+# v62.0.0 (WASM_NODE FSD §6.4, P10) — the 1000-row attestation page at
+# 1k / 16k / 100k rows: the door (V216 seek; the two-phase read) against
+# the v61.4.1 statement shape (sort every match, then LIMIT).
+[[bench]]
+name = "ingest_pipeline"
+harness = false
+required-features = ["sqlite"]
+
+[[bench]]
+name = "audience_read"
+harness = false
+required-features = ["sqlite"]
+
+[[bench]]
+name = "owner_of"
+harness = false
+required-features = ["sqlite"]
+
+[[bench]]
+name = "attestation_read"
+harness = false
+required-features = ["sqlite"]
+
+# Secrets crypto facade (AES-256-GCM) single-call latency. No DB.
+[[bench]]
+name = "secrets_crypto"
+harness = false
+required-features = ["secrets"]
+
+# v9.2.0 (CIRISPersist#243 part 3) — EncryptedKVStore cold-boot open +
+# per-op overhead vs a plaintext rusqlite baseline.
+[[bench]]
+name = "encrypted_kv"
+harness = false
+required-features = ["encrypted-kv"]
+
+# v35.0.0 (CIRISPersist#713) — `projection_for` publish-path baseline,
+# captured BEFORE the per-plane replication projection change. Pure
+# compute, no deps beyond criterion; `federation::namespace` is
+# feature-free, so no required-features.
+[[bench]]
+name = "projection"
+harness = false
+
+# Pre-kernel baseline (CIRISKernel PR #1, ADOPTING.md; ported from branch
+# bench-pre-kernel at ba4af20e for v62 slice C) — the persist paths the kernel
+# crate replaces, re-run after the move with `--baseline pre-kernel`.
+# `consensus_eval` is pure compute (no features); `kernel_paths` drives the
+# sqlite store through the `test-anchor` fixture surface (synthetic keys).
+# v1.10.0 — keep `target/` from ballooning. The full debuginfo
+# (`debug = 2`, the default) is the dominant cost in dev/test builds,
+# and this crate's dep graph is large (pyo3 + the CIRISVerify stack +
+# rusqlite + timescale). Each distinct `--features` combination cargo
+# is asked to build keeps its own artifacts, so debuginfo bloat
+# compounds fast across a multi-feature dev/CI session — a full
+# `target/debug` had reached 122 GiB once. `line-tables-only` keeps
+# panic backtraces with file/line intact (the only debuginfo a
+# release-engineering workflow actually needs) while cutting the
+# per-build footprint several-fold. The `test` profile inherits this.
+[profile.dev]
+debug = "line-tables-only"
+# v30.2.0 — incremental compilation OFF. `target/debug/incremental` reached
+# **114 GB** on this tree and took the host to 97% disk mid-test-run, against
+# 54 GB for `deps/` — the cache was more than twice the size of the artifacts
+# it accelerates. It buys rebuild speed for an edit-compile-edit loop; this
+# repo's actual loop is "run the full nine-leg suite", where the cache is
+# re-invalidated wholesale and pays for almost nothing. `debug =
+# "line-tables-only"` above is the same trade already made for debuginfo.
+incremental = false
+
+# v62.0.3 — the crypto a test VERIFIES is compiled optimised in the dev/test
+# profile. `door_admit_replays_the_minted_cases` checks hundreds of
+# ML-DSA-65 + Ed25519 composite signatures; unoptimised that took 412 s here
+# and more than its 720 s bound on CI runners (timed out in v62.0.2's and
+# v62.0.3's PR runs). These are dependencies: compiled once per profile, no
+# incremental cost. The shipped (release) profile is unchanged.
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.x25519-dalek]
+opt-level = 3
+[profile.dev.package.x-wing]
+opt-level = 3
+[profile.dev.package.subtle]
+opt-level = 3
+[profile.dev.package.ciris-crypto]
+opt-level = 3
+
+# CIRISPersist#1389 — as `ceg-store/Cargo.toml` has them, which counts only when
+# that crate is built by itself. With its debug assertions redb reads its whole
+# file at each open, and panics where a release says "corrupted".
+[profile.dev.package.ceg-store]
+opt-level = 2
+[profile.dev.package.redb]
+opt-level = 2
+debug-assertions = false
+
+# v3.12.x (CIRISPersist#156) — full-DWARF profile for the cohabitation
+# diagnostic harness (mirrors CIRISEdge's `panic-debug`). Inherits
+# release optimization (so the wheel matches what consumers see in
+# production) but keeps full debug info so the raw-IP backtrace
+# captured by `src/debug/mod.rs` resolves cleanly via
+# `addr2line --exe <wheel>/ciris_persist.abi3.so <offset>`. NEVER
+# publish a panic-debug wheel: the binary is 4-5× larger than
+# release-stripped and ships symbols that release wheels deliberately
+# drop. Build invocation in tools/README.md.
+#
+[profile.panic-debug]
+inherits = "release"
+debug = "full"
+strip = "none"
+incremental = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+# v0.5.3 (CIRISPersist#25) — switched panic = "abort" → "unwind".
+#
+# The original v0.1.x audit argument (SECURITY_AUDIT_v0.1.2.md §4.2)
+# was: "panic = 'abort' so a bug in a transitive dep or a future
+# unwrap() we missed crashes the process fast (supervisor restarts,
+# journal-replay path runs). Unwind into a half-shut state with no
+# restart trigger is the failure mode this prevents."
+#
+# That was correct for the v0.1.x standalone-bin era — a panic
+# crashing the persist process triggers a supervisor restart and
+# the journal-replay path picks up where it left off.
+#
+# v0.5.x runs as a PyO3 cdylib loaded into long-lived uvicorn
+# workers. In that shape, `panic = "abort"` short-circuits PyO3's
+# panic-catching trampoline (pyo3#797) — the panic runtime calls
+# abort() before catch_unwind runs. Result: a single bad row /
+# bad query SIGABRT'd every uvicorn worker in parallel, taking
+# down /health itself (prod wedge 2026-05-11 / CIRISPersist#24).
+#
+# `panic = "unwind"` lets PyO3 catch the Rust panic and convert it
+# to PanicException (Python BaseException subclass). The lens still
+# crashes the offending request, but the worker pool survives.
+# v0.5.3 (CIRISPersist#27) adds an additional catch_unwind +
+# typed LensQueryError(Exception) layer on top so panics become
+# normal-Exception 500s, not BaseException worker-poisoners.
+#
+# Trade-off: ~3-5% larger release binary (unwind tables), no
+# realized ROP-via-landing-pads attack surface at the cdylib layer
+# (the original concern was for a standalone-bin attack surface).
+# See THREAT_MODEL.md §4.2 for the reframed posture.
+panic = "unwind"
+# SECURITY_AUDIT_v0.1.2.md §4.3 — overflow-checks=true on release
+# turns AV-17-class integer-truncation bugs into runtime panics
+# instead of silent corruption. Single-digit-percent perf cost;
+# defense-in-depth on top of the typed try_into AV-17 fix.
+overflow-checks = true
+
+# v62.0.0 (WASM_NODE FSD §6.2, P7) — the authorizer hook, so I1815 watches
+# the writer from its first PREPARE. `hooks` links `sqlite3_set_clientdata`
+# (SQLite 3.44+), which macOS's system SQLite lacks; the macOS job exercises
+# that system SQLite, so the hook and its witnesses are off there.
+[target.'cfg(not(target_os = "macos"))'.dev-dependencies]
+rusqlite = { version = "0.41", features = ["hooks"] }

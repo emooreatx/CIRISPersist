@@ -1,0 +1,419 @@
+# CIRISPersist FFI surface — the pinned classification.
+#
+# v43.0.0 — the four encrypted-blob symbols are DEONTIC, not empirical, even
+# though two of them are reads. The class follows the wrong that varying them
+# causes: `put_blob_encrypted_*` decides WHICH member occurrences receive a DEK
+# grant, and `get_blob_for_viewer` / `read_blob_for_community_viewer` ENFORCE
+# that grant on read. A wrong entry in any of the four means someone reads
+# content they hold no grant on — a security finding, which is the deontic
+# test. Contrast `put_blob_json` / `get_blob_json`, classified empirical: they
+# move plaintext bytes and permit nothing.
+#
+# `read_blob_as` is deontic for the same reason and one more: it is the
+# cohort-agnostic door, so it is the single place where a wrong entry would
+# permit a read across EVERY cohort at once rather than one. A convenience
+# surface that skips authorization is a bypass, not a shortcut.
+#
+# v43.0.0 §11 — `put_blob_scoped` is deontic (it decides who receives a DEK
+# grant, like the encrypt bindings). `community_dek_set_key_state` is deontic:
+# `destroyed` revokes readability for everyone, which is a change in what the
+# mesh permits. The two sweeps are PROCEDURAL — they decide WHEN housekeeping
+# runs and report what it did; they permit nothing the state machine did not
+# already, and a wrong stub there is a scheduling wrong, not a security one.
+#
+# #832 (§12) — `put_blob_chunk_scoped`, `seal_stream_scoped` and
+# `read_blob_range_as` are DEONTIC for the reasons `put_blob_scoped` and
+# `read_blob_as` are: the chunk door decides which occurrences receive a DEK
+# wrap, the scoped seal decides that AND whether a manifest may be written over
+# the chunk rows it lists (a wrong entry writes a public manifest over sealed
+# chunks), and the range read enforces the grant per chunk. `stream_chunks_json`
+# is TESTIMONIAL under `log_commitment`, like `latest_stream_sth`: it reports
+# which prefix of a live stream a producer-signed STH commits to, and a wrong
+# entry makes a DVR consumer treat an uncommitted tail as tamper-evident.
+#
+# v45.0.0 (#871) — `store_plaintext_local` is DEONTIC: it decides what bytes
+# this node holds (the LocalOnly plaintext door, announcing nothing), and a
+# wrong stub stores bytes the node never verified. `list_holders_sized_json`
+# and `list_derived_json` are EMPIRICAL: listings of a signed claim's size and
+# of the rendition index; they permit nothing.
+#
+# v63.8.0 — `agent_graph_put_node`, `agent_graph_put_edge`, `agent_graph_sync`
+# and `agent_record_put` are DEONTIC, though the `cirisgraph_*` writes beside
+# them are empirical: each seals what it writes, or finds sealed, and decides
+# which keys of the agent are given the key to it. `agent_record_read` is
+# EMPIRICAL: it reads what this node was given. The two forgets are TESTIMONIAL
+# under `erasure_effect`, like the other erasing doors: they answer that content
+# is gone, which nobody can read back from the state they leave.
+#
+# CIRISPersist#595 / CIRISConstitution#83. One row per symbol PyO3 exports:
+#
+#     <stub owner>\t<exported name>\t<class>\t<frame>
+#
+# The FRAME column (v29.0.0, CIRISOntology#3/#1 via CIRISPersist#600) is
+# REQUIRED on `testimonial` rows and MUST be empty on every other class.
+#
+# The class answers ONE question — "what different kind of wrong happens if I
+# vary this?" — and NOTHING else. It is not derived from the name: a category
+# justified by "these all start with `list_`" is not a category under #83, and
+# this surface is prefixed by SUBSYSTEM (`cirisnode_`, `secrets_`, `tsdb_`),
+# not by verb, so a prefix rule would have grouped `cirisnode_put_slashing_
+# attestation` with `cirisnode_list_votes` and split it from `file_moderation`.
+# It is pinned here, by hand, so that a class change is a visible one-line diff
+# by a named author — the same shape as MINTED_NAMESPACE_FAMILIES (R2(a)),
+# src/federation/family_rules.rs, and scripts/ci_feature_matrix.py.
+#
+# BINDING classes (normative, per #83):
+#   structural   cannot vary — breaks the process, the handle, or dispatch
+#   deontic      changes what the mesh permits; a wrong stub is a security finding
+#   testimonial  makes the record unable to prove what happened (#83 twelfth row).
+#                A RELATION, not a property — see the frame vocabulary below.
+#   axiomatic    the cross-harness variable; changing it changes what two repos
+#                are even comparing
+#
+# DESCRIPTIVE classes (revisable on this repo's authority):
+#   ontological  changes who this node / key / identity IS
+#   nomological  changes the model every other symbol reasons under
+#   epistemic    changes how UNCERTAINTY is held — bands, absence, liveness
+#   empirical    makes a checkable, RE-DERIVABLE world-fact wrong
+#   axiotic      re-ranks outcomes without newly permitting any act
+#   procedural   changes orchestration — when and by whom, not what is true
+#   pragmatic    changes register or address, not content
+#   contingent   out of scope by construction — EMPTY here, see README note below
+#
+# Two lines that are easy to get wrong, and the reason each is drawn where it is:
+#
+#   empirical vs testimonial — both are gate-checkable. The difference is
+#     REPAIRABILITY. An empirical wrong is correctable by re-reading the world;
+#     a testimonial wrong is not, because the record WAS the world for that fact.
+#     `list_trace_summaries` projects the score plane and can be recomputed →
+#     empirical. `audit_record_entry` is the only source of its fact → testimonial.
+#
+# ── THE FRAME COLUMN (v29.0.0 — CIRISOntology#3/#1, ratified; #600) ─────────
+#
+# CIRISOntology proved in Lean that REPAIRABILITY DOES NOT FACTOR
+# (`repairable_does_not_factor`): `repairability_not_intrinsic` exhibits ONE
+# FACT, TWO FRAMES, OPPOSITE VERDICTS. So no artifact-only procedure can decide
+# "testimonial" by ANY procedure whatsoever. `testimonial` therefore survives
+# as a RELATION, not a property, and an assignment with no declared frame is
+# unwarranted AS STATED — not merely undocumented.
+#
+# A frame answers three things: WHOSE record, REPAIRABLE BY WHOM, FROM WHAT.
+# Verify supplies no default frame and must not (`Arity::testimonial` REFUSES an
+# undeclared one), because a defaulted frame is precisely the unstated
+# assumption that silently decides the verdict.
+#
+#   self_audit            this node's own operational history. Repairable by
+#                         NOBODY, from NOTHING — the hash chain is the only
+#                         artifact; no peer holds a copy to correct it.
+#   log_commitment        the transparency log's own past, as read by a relying
+#                         party. Repairable by NOBODY — an STH attests exactly
+#                         the history it commits to, so a wrong one cannot be
+#                         re-derived from what it is evidence for.
+#   delivery_event        a two-party delivery. Repairable by NOBODY — the
+#                         receipt exists BECAUSE the event leaves no other trace.
+#   equivocation_evidence a witness's divergent statements. Repairable by
+#                         NOBODY — divergence not captured when it occurred is
+#                         unprovable afterward.
+#   erasure_effect        that data was destroyed. Repairable by NOBODY, from
+#                         NOTHING — correct erasure and never-having-existed are
+#                         INDISTINGUISHABLE in the post-state. Erasure is the one
+#                         operation whose correctness cannot be audited from its
+#                         own result.
+#   upstream_attestation  this node's record of a verification performed
+#                         ELSEWHERE. Repairable by NOBODY here — re-running the
+#                         check locally answers a DIFFERENT question (did persist
+#                         verify?) than the one recorded (did the upstream Edge
+#                         verify?).
+#
+# WHAT THE RE-AUDIT MOVED. 49 rows were examined; 37 kept with a frame, and 12
+# were MISFILED and reclassified `epistemic`. Eleven were `list_signed_*_since`
+# readers plus `verify_trace`. Each serves signed rows that exist on other
+# nodes, so a consumer that gets a wrong or short answer re-queries, and the
+# signatures make the re-fetch byte-exact — an epistemic wrong, misreporting a
+# world still available to re-read. They earned `testimonial` on a
+# SOURCE-ATTRIBUTION reading ("it carries who signed it"), which is exactly the
+# reading CIRISPersist#597 named as misfiling. Claiming testimonial for them
+# needs the frame "this node is the sole surviving holder", and that is not a
+# frame persist operates in. `verify_trace` moved for a simpler reason: it
+# stores nothing, so it produces no record and cannot be the only one.
+#
+#   empirical vs deontic — a LISTING of permission state (list_trust_grants,
+#     list_revocations, moderators_of_json) is empirical: checkable and
+#     re-derivable. An ADJUDICATION whose answer a caller gates on
+#     (reachable_under_scope, resolve_transit_eligibility_json) is deontic,
+#     because misreading it permits what it refused.
+#
+# `contingent` is empty ON PURPOSE. It is defined relative to a comparison
+# between arms of a variation study, and an FFI surface has no such arms. The
+# thing it might have been stretched to cover — build-conditional presence via
+# `#[cfg(feature = ...)]` — is an ORTHOGONAL axis the eleven do not have, and is
+# DERIVED (see `pyi_surface.py report`), never pinned. 158 methods are
+# build-conditional and a `.pyi` structurally cannot express that.
+Engine	__init__	structural	
+Engine	apply_replicated_statement	deontic	
+# v62.0.0 (RL-fix1) — the replicated door with a feed position is DEONTIC like the door;
+# the rescan read and its ack are PROCEDURAL: they decide WHEN a feed is re-pulled.
+Engine	apply_replicated_statement_at_feed	deontic	
+Engine	accord_rescan_needed_json	procedural	
+Engine	ack_accord_rescan	procedural	
+# v62.0.0 (RL-fix2) — the contact path. The two checked doors are DEONTIC: a wrong one
+# stores a key or a route a node did not sign. The dial hint is PRAGMATIC: it changes an
+# address to try, never a key, a pair or a permission; its reads are PRAGMATIC too.
+# v62.0.0 (RL-fix2c) — the serve-standing read is EMPIRICAL: a re-derivable fact about this
+# store (its node key and its own standing), permitting nothing.
+Engine	dial_hints_for_json	pragmatic	
+Engine	list_dial_hints_json	pragmatic	
+Engine	remove_dial_hints	pragmatic	
+Engine	detection_draft	procedural	
+Engine	put_edition2_statement	deontic	
+Engine	audit_canonicalize_for_hash	nomological	
+Engine	audit_list_entries	testimonial	self_audit
+Engine	audit_next_chain_position	testimonial	self_audit
+Engine	audit_record_entry	testimonial	self_audit
+Engine	audit_verify_all_chains	testimonial	self_audit
+Engine	audit_verify_chain	testimonial	self_audit
+Engine	cache_stats	empirical	
+Engine	bundles_in_force_json	deontic	
+# v62.0.0 (ceremony gap 4) — `put_genesis_bundle` is DEONTIC: it roots the
+# node's trust (the accord's roster, the canonical seats). A wrong entry
+# grants or withholds constitutional authority.
+Engine	put_genesis_bundle	deontic	
+Engine	verify_composite_via_directory	epistemic	
+# v62.0.0 (ceremony gap 2) — the pre-roll gate's re-bind read is DEONTIC like
+# bundles_in_force_json: a wrong answer makes a key live a seat's holders never counted.
+Engine	rebind_held_for_json	deontic	
+# v62.0.0 (KR-fix2) — the read of a key's counted grants from the root is DEONTIC:
+# a wrong `confers` names a CI worker as holding infra:attest the bundle's holders never counted.
+# v62.0.0 (PR-fix1) — the peer verdict is DEONTIC: a wrong Rooted serves the
+# federation tier to a peer whose standing never reached this node's root (CC 3.2 T8).
+Engine	canonical_bootstrap_hints	ontological	
+Engine	canonicalize_envelope_for_signing	nomological	
+Engine	ceremony_record	empirical	
+Engine	cirisgraph_count_edges	empirical	
+Engine	cirisgraph_count_nodes	empirical	
+Engine	cirisgraph_count_nodes_by_type	empirical	
+Engine	cirisgraph_delete_node	empirical	
+Engine	cirisgraph_get_edges_for_node	empirical	
+Engine	cirisgraph_get_node	empirical	
+Engine	cirisgraph_query_nodes	empirical	
+Engine	cirisgraph_upsert_edge	empirical	
+Engine	cirisgraph_upsert_node	empirical	
+Engine	close	structural	
+Engine	correlation_delete	empirical	
+Engine	correlation_delete_many	empirical	
+Engine	correlation_get	empirical	
+Engine	correlation_query	empirical	
+Engine	correlation_record	empirical	
+Engine	correlation_update_status	empirical	
+Engine	count_traces	empirical	
+Engine	deferral_get	empirical	
+Engine	deferral_record	empirical	
+Engine	delete_traces_for_agent_id_hash	testimonial	erasure_effect
+Engine	edition2_statements_since	empirical	
+Engine	edition2_held_reason	empirical	
+# v62.0.0 (P10; CC 2.7.11) — the receipt leg is DEONTIC: a wrong answer runs
+# admitted code no trusted Transparency Service registered.
+# v62.0.0 (AU-fix2; CC 2.7.11) — the live admission read is DEONTIC: a held
+# or withdrawn row listed as live is code a host loads without an admission.
+Engine	edition2_held_rows	empirical	
+Engine	publish_self_occurrence	deontic
+Engine	evict_fountain_content_hard_delete	testimonial	erasure_effect
+Engine	fetch_trace_events_page	empirical	
+Engine	get_trace_detail	empirical	
+Engine	get_trace_summary	empirical	
+Engine	has_accord_conferred_role	deontic	
+Engine	incident_list	empirical	
+Engine	incident_record	empirical	
+Engine	is_canonical	nomological	
+Engine	is_closed	structural	
+Engine	keyring_path	ontological	
+Engine	list_attestations	empirical	
+Engine	list_attestations_by	empirical	
+Engine	list_attestations_for	empirical	
+Engine	list_canonical_servers	empirical	
+Engine	list_canonical_withdrawals	empirical	
+Engine	list_consent_peers	empirical	
+Engine	list_held_fountain_content	empirical	
+# v46.0.0 (#876) — `blob_provenance_from_attestation_json` is EMPIRICAL: it
+# READS the signed row and reports the provenance that row already states
+# (BLOB_REPLICATION.md §5). It permits nothing, stores nothing, and refuses
+# by member when the row does not cite the bytes.
+# v46.3.0 (#884) — `send_set_for_json` and `minter_of_blob_json` are EMPIRICAL:
+# they report who a record reaches / who sealed bytes, from rows this node
+# already admitted; they permit nothing. The two re-key doors are DEONTIC:
+# they wrap a DEK to a newcomer and emit the set — a wrong stub grants a key.
+# v61.4.0 (CC C559) — the seat door is DEONTIC: it wraps the epoch DEK to a
+# newcomer (or rotates and mints) and emits the rows; a wrong stub grants a key.
+Engine	list_revocations	empirical	
+Engine	list_signed_location_proofs_since	epistemic	
+Engine	list_tasks	empirical	
+Engine	list_trace_summaries	empirical	
+Engine	local_derived_key_id	ontological	
+Engine	local_identity_aggregate	ontological	
+Engine	local_key_id	ontological	
+Engine	local_pqc_key_id	ontological	
+Engine	local_pqc_public_key_b64	ontological	
+Engine	local_public_key_b64	ontological	
+Engine	lookup_public_key	ontological	
+Engine	maintain	procedural	
+Engine	store_space	procedural
+Engine	maintenance_prune_audit_chain	testimonial	self_audit
+Engine	owner_of_json	empirical	
+Engine	public_key_b64	ontological	
+Engine	rebuild_signed_wire_index	testimonial	upstream_attestation
+Engine	receive_and_persist	testimonial	upstream_attestation
+Engine	register_consumer	structural	
+Engine	register_public_key	deontic	
+Engine	register_self_federation_key	ontological	
+Engine	remove_peer_record	deontic	
+Engine	revocations_for	empirical	
+Engine	run_legacy_graph_migration	procedural	
+Engine	secrets_decapsulate	deontic	
+Engine	secrets_decrypt	deontic	
+Engine	secrets_encrypt	pragmatic	
+Engine	secrets_forget_secret	deontic	
+Engine	secrets_get_filter_config	empirical	
+Engine	secrets_get_service_stats	empirical	
+Engine	secrets_list_stored	empirical	
+Engine	secrets_migrate_to_hardware_key	deontic	
+Engine	secrets_process_incoming_text	deontic	
+Engine	secrets_recall_secret	deontic	
+Engine	secrets_reencrypt_all	deontic	
+Engine	secrets_rotate_master_key	deontic	
+Engine	secrets_store_detected_secret	deontic	
+Engine	secrets_test_encryption	epistemic	
+Engine	secrets_update_filter_config	deontic	
+Engine	self_enc_pubkeys	ontological	
+Engine	self_key_id	ontological	
+Engine	service_token_revocation_check	deontic	
+Engine	service_token_revocation_list	empirical	
+Engine	service_token_revocation_record	deontic	
+Engine	set_active_halt	deontic	
+Engine	set_self_key_id	ontological	
+Engine	sign_draft	procedural	
+Engine	sign_composite	ontological	
+Engine	accord_manifest_v2_message	nomological	
+Engine	identity_template_v1_message	nomological	
+Engine	audit_seal_entry	procedural	
+Engine	subscribe	structural	
+Engine	substrate_owner	structural	
+Engine	task_delete	empirical	
+Engine	task_get	empirical	
+Engine	task_list	empirical	
+Engine	task_try_claim_shared	procedural	
+Engine	task_update_status	empirical	
+Engine	task_upsert	empirical	
+Engine	telemetry_consolidate_period	procedural	
+Engine	thought_delete	empirical	
+Engine	thought_get	empirical	
+Engine	thought_get_descendants	empirical	
+Engine	thought_list	empirical	
+Engine	thought_update_status	empirical	
+Engine	thought_upsert	empirical	
+Engine	ticket_get	empirical	
+Engine	ticket_list	empirical	
+Engine	ticket_update_status	empirical	
+Engine	ticket_upsert	empirical	
+Engine	tsdb_consolidate_audit	procedural	
+Engine	tsdb_consolidate_conversations	procedural	
+Engine	tsdb_consolidate_tasks	procedural	
+Engine	tsdb_consolidate_traces	procedural	
+Engine	tsdb_prune_summaries	testimonial	erasure_effect
+Engine	tsdb_query_summary_nodes	empirical	
+Engine	unsubscribe	structural	
+Engine	voice_draft	procedural	
+# v62.0.0 (AU-fix2) — the host-side draft of a new statement: PROCEDURAL, as
+# voice_draft (it signs nothing and admits nothing; the door judges the result).
+Engine	voice_status	epistemic	
+Engine	wa_cert_get	empirical	
+Engine	wa_cert_get_by_kid	empirical	
+Engine	wa_cert_get_by_oauth	empirical	
+Engine	wa_cert_list_by_role	empirical	
+Engine	wa_cert_set_active	deontic	
+Engine	wa_cert_update_last_login	empirical	
+Engine	wa_cert_upsert	deontic	
+MODULE	_test_inject_panic	structural	
+MODULE	accord_threshold_for	deontic	
+MODULE	dimension_rejection_is_retryable	procedural	
+MODULE	engine_teardown_wait	structural	
+MODULE	engine_teardowns_in_flight	structural	
+MODULE	jcs_canonicalize	procedural	
+MODULE	key_grant_refusal_is_retryable	procedural	
+MODULE	namespace_manifest_version	axiomatic	
+MODULE	reset_engine	structural	
+MODULE	set_caller_scope	empirical	
+MODULE	transform_algebra_hash	axiomatic	
+ScoringFactorStream	__aiter__	structural	
+ScoringFactorStream	__anext__	structural	
+ScoringFactorStream	__iter__	structural	
+ScoringFactorStream	__len__	structural	
+ScoringFactorStream	__next__	structural	
+ScoringFactorStream	summary	epistemic	
+Engine	consent_peers_by_principals	deontic	
+Engine	self_roster_standing	deontic	
+# v53.1.8 (CIRISPersist#1013) — `capacity_consent_stance` is DEONTIC: it is the
+# consent-before-scoring gate's own fold; a wrong answer admits or refuses a score.
+# v54.1.0 (CIRISPersist#1041) — the same fold WITH the rows it rests on: deontic
+# for the same reason; the basis a scorer records is what the gate decides on.
+# v50.0.0 (CIRISPersist#926) — `resolve_community_json` is DEONTIC: a wrong
+# entry names the founders a consumer trusts, which is a security finding
+# (v62.0.0, C5-fix1: `pin_trust_from_bundle_response_json` is deleted).
+# `trust_root_statements_response_json` is EMPIRICAL: it
+# serves this node's stored state, re-derivable by re-reading it.
+Engine	accord_roster_json	empirical	
+Engine	trust_root_statements_response_json	empirical	
+# v54.0.0 (#996) — a count of rows by status: a read, like list_outbound.
+# v54.1.0 (CIRISPersist#1046) — the steward purge door. `purge_rows_json`,
+# `purge_finalize_json` and `apply_replicated_purge_json` are DEONTIC: each
+# decides whether rows the purger did not author stop being served, are
+# refused at admission, or are deleted, and a wrong entry removes rows no
+# trust-root quorum authorised. The dry run, status and ledger are EMPIRICAL
+# (re-derivable reads; the door re-resolves and re-digests, so a wrong dry run
+# is a refusal, never a wrong purge). The bundle serve is EPISTEMIC like the
+# `list_signed_*_since` readers: a short answer is re-fetched, the notice's
+# cosignatures make it byte-exact. The signing payload is NOMOLOGICAL: a
+# derivation rule (JCS bytes, their hash), like `ledger_derive_id`.
+# v55.0.0 (CIRISPersist#952) — the incremental plaintext chunk-DAG write.
+# Both are DEONTIC like `put_blob_chunks_signing_json`: the chunk door decides
+# what this node stores (the WILL decision, the per-chunk hash and size), and
+# the finalize decides when a DAG is whole enough to be held and claimed.
+# v61 (CC 2.6.2) — the open-time instant-form pass on demand, beside
+# the (since-deleted) run_pqc_sweep: a maintenance pass that re-signs this node's own rows; what
+# stands is decided by the pass, not by calling it.
+# v61.3.0 (CIRISPersist#1252) — the cosign sweep acts (lands, expires, ends a
+# hold): deontic, as execute_self_roster_due. The wire ref is a derivation
+# rule (the act's bytes, their hash): nomological, as ledger_derive_id.
+# v63.1.0 — the author's own copy. `set_local_device_keys`, `withdrawal_sweep`
+# and `own_copy_answer` are DEONTIC: each decides whether a withdrawn row's
+# copy on this node is deleted or kept (the keys the host reports, the sweep
+# that carries the cuts out, the person's keep or delete). The reads
+# (`local_device_keys`, `own_copies_waiting`, `own_copy_after_withdrawal` and
+# its many form) are EMPIRICAL: re-derivable from the held rows and the
+# reported keys; a wrong answer is asked again.
+Engine	set_local_device_keys	deontic	
+Engine	withdrawal_sweep	deontic	
+Engine	own_copy_answer	deontic	
+Engine	local_device_keys	empirical	
+Engine	own_copies_waiting	empirical	
+Engine	own_copy_after_withdrawal	empirical	
+Engine	own_copy_after_withdrawal_many	empirical
+#
+# v63.1.0 — `regrant_content_to` is DEONTIC: it decides which sealed content a
+# returned device may read (the person's confirmation of the device).
+Engine	regrant_content_to	deontic		
+# v63.1.0 — the silence of a device asked to leave. `may_sign_by_itself` and
+# `acknowledge_removal_request` are DEONTIC: they decide whether the device may
+# sign unasked. The two reads report rows held. `object_to_removal` is
+# PROCEDURAL, as `voice_draft`: it drafts and signs nothing.
+Engine	acknowledge_removal_request	deontic	
+Engine	agent_graph_forget_node	testimonial	erasure_effect
+Engine	agent_graph_put_edge	deontic	
+Engine	agent_graph_put_node	deontic	
+Engine	agent_graph_sync	deontic	
+Engine	agent_record_forget	testimonial	erasure_effect
+Engine	agent_record_put	deontic	
+Engine	agent_record_read	empirical	
+Engine	may_sign_by_itself	deontic	
+Engine	removal_asked_of	empirical	
+Engine	removals_to_object	empirical	
+Engine	object_to_removal	procedural	
