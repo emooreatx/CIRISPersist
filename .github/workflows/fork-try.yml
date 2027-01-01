@@ -1,0 +1,55 @@
+name: how deep the crate's tests go
+concurrency:
+  group: cov-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+on:
+  push:
+    branches:
+    - try/**
+defaults:
+  run:
+    shell: bash
+    working-directory: ceg-store
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '10'
+  RUSTUP_TOOLCHAIN: nightly
+jobs:
+  cov:
+    name: lines and branches
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+    - uses: actions/checkout@v5
+    - name: room on the disk
+      working-directory: .
+      run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+    - name: tools
+      run: |
+        rustup toolchain install nightly --profile minimal --component llvm-tools --no-self-update
+        rustc --version
+        curl -fsSL https://github.com/taiki-e/cargo-llvm-cov/releases/latest/download/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz | tar xzf - -C "$HOME/.cargo/bin"
+        cargo llvm-cov --version
+    - name: the whole suite, counted
+      run: |
+        cargo llvm-cov clean --workspace
+        cargo llvm-cov --branch --no-report --no-fail-fast --lib --bins --tests || echo "SOME TEST IS RED"
+        df -h / | tail -1
+    - name: what no test reached
+      if: always()
+      run: |
+        cargo llvm-cov report --branch --json --output-path "$RUNNER_TEMP/cov.json" 2>&1 | tail -3 || cargo llvm-cov report --json --output-path "$RUNNER_TEMP/cov.json"
+        python3 ../.github/uncovered.py "$RUNNER_TEMP/cov.json" "$PWD" > "$RUNNER_TEMP/uncovered.txt"
+        grep -E "^(TOTAL|FILE)" "$RUNNER_TEMP/uncovered.txt"
+        grep -cE "^NEVER" "$RUNNER_TEMP/uncovered.txt" || true
+        grep -cE "^ONE WAY" "$RUNNER_TEMP/uncovered.txt" || true
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: coverage
+        path: |
+          ${{ runner.temp }}/uncovered.txt
+          ${{ runner.temp }}/cov.json
