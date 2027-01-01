@@ -53,6 +53,10 @@ impl<F: Files> PieceWriter<F> {
 
     /// Write the next bytes, not more than are missing. After an error of the file nothing more can be
     /// written: give the piece up. The store itself goes on.
+    ///
+    /// `Error::Full` with nothing written, and the piece as it was: what is kept for erasures is not whole
+    /// ([`super::Trouble::reserve_missing`]), and what room there is belongs to that. It can go on once that is whole again. [`Store::flush`],
+    /// [`Store::note_the_end`] and any change that adds something see to it, if there is room. [`Self::missing`] says where it stands.
     pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
         self.writer.write(bytes)
     }
@@ -68,11 +72,14 @@ impl<F: Files, I: Index, R: Rule> Store<F, I, R> {
 
     /// Is this piece held?
     pub fn has_piece(&self, hash: &Id) -> Result<bool> {
-        Ok(self.at(PIECES, hash)?.is_some())
+        self.asking(|| Ok(self.at(PIECES, hash)?.is_some()))
     }
 
     /// Keep a piece of `len` bytes under its hash, which is not checked. It is safe when this returns.
     /// False: it is held already, and nothing was read. The store goes on while the bytes come.
+    ///
+    /// One that is damaged is held too, so this does not mend it: [`Store::remove_piece`] first, then this. Between
+    /// the two it is not there.
     pub fn put_piece(&self, hash: &Id, len: u64, from: &mut dyn Read) -> Result<bool> {
         if self.has_piece(hash)? {
             return Ok(false);
@@ -99,14 +106,17 @@ impl<F: Files, I: Index, R: Rule> Store<F, I, R> {
     /// Begin a piece of `len` bytes. `Error::Invalid`: it is held, or somebody is writing it.
     pub fn begin_piece(&self, hash: &Id, len: u64) -> Result<PieceWriter<F>> {
         let claim = self.claim(hash)?;
-        let mut w = self.writer()?;
-        if self.at(log::LOOSE, hash)?.is_some() {
-            // left over from a writer that was dropped
-            self.remove_file(&mut w, hash)?;
-        }
-        let begun = w.log.begin_piece(hash, len, &|space, key| self.at(space, key));
-        let (writer, commit) = self.done(&w, begun)?;
-        self.tell(&mut w, &commit)?;
+        let writer = self.changing(|w| {
+            if self.at(log::LOOSE, hash)?.is_some() {
+                // left over from a writer that was dropped
+                self.remove_file(w, hash)?;
+            }
+            let begun = w.log.begin_piece(hash, len, &|space, key| self.at(space, key));
+            // the log has this commit also if the file could not be made
+            let (writer, commit) = self.done(w, begun)?;
+            self.tell(w, &commit)?;
+            writer
+        })?;
         Ok(PieceWriter { writer, claim: Some(claim) })
     }
 
@@ -117,10 +127,11 @@ impl<F: Files, I: Index, R: Rule> Store<F, I, R> {
             // nobody waits for this one
             piece.writer.sync()?;
         }
-        let mut w = self.writer()?;
-        let done = w.log.finish_piece(&mut piece.writer, &|space, key| self.at(space, key));
-        let commit = self.done(&w, done)?;
-        self.tell(&mut w, &commit)?;
+        self.changing(|w| {
+            let done = w.log.finish_piece(&mut piece.writer, &|space, key| self.at(space, key));
+            let commit = self.done(w, done)?;
+            self.tell(w, &commit)
+        })?;
         piece.claim = None;
         Ok(())
     }
@@ -128,29 +139,43 @@ impl<F: Files, I: Index, R: Rule> Store<F, I, R> {
     /// Give up a piece that is being written: nothing of it is left when this returns.
     pub fn give_up_piece(&self, piece: PieceWriter<F>) -> Result<()> {
         // nobody begins it again before it is gone
+        let hash = *piece.hash();
         let PieceWriter { writer, claim: _claim } = piece;
-        let mut w = self.writer()?;
-        let given_up = w.log.give_up_piece(writer, &|space, key| self.at(space, key));
-        let commit = self.done(&w, given_up)?;
-        self.tell(&mut w, &commit)
+        let mut writer = Some(writer);
+        self.changing(|w| {
+            self.at(log::LOOSE, &hash)?;
+            let Some(writer) = writer.take() else {
+                // the index broke when the writer had gone already, and its file had not
+                return self.remove_file(w, &hash);
+            };
+            let given_up = w.log.give_up_piece(writer, &|space, key| self.at(space, key));
+            let commit = self.done(w, given_up)?;
+            self.tell(w, &commit)
+        })
     }
 
-    /// Remove a piece. It is in no file when this returns. False: it was not held. `Error::Invalid`: somebody
+    /// Remove a piece. It is in no file when this returns. False: nothing of it was there. `Error::Invalid`: somebody
     /// is writing it.
+    ///
+    /// A file of this hash goes also if the store does not hold the piece, and the answer is true: its record may have
+    /// been lost, or its writer was dropped.
     pub fn remove_piece(&self, hash: &Id) -> Result<bool> {
         let _claim = self.claim(hash)?;
-        let mut w = self.writer()?;
-        if !self.has_piece(hash)? {
-            return Ok(false);
-        }
-        let removed = w.log.remove_piece(hash, &|space, key| self.at(space, key));
-        let commit = self.done(&w, removed)?;
-        self.tell(&mut w, &commit)?;
-        Ok(true)
+        self.changing(|w| {
+            if self.at(PIECES, hash)?.is_none() && !w.log.has_piece_file(hash)? {
+                return Ok(false);
+            }
+            self.remove_file(w, hash)?;
+            Ok(true)
+        })
     }
 
-    /// Remove a file that is no piece.
+    /// Remove a piece, or a file that is none.
     pub(super) fn remove_file(&self, w: &mut Writer<F>, hash: &Id) -> Result<()> {
+        // whoever makes a copy may have it already
+        if let Some(gone) = &mut *self.gone() {
+            gone.insert(*hash);
+        }
         let removed = w.log.remove_piece(hash, &|space, key| self.at(space, key));
         let commit = self.done(w, removed)?;
         self.tell(w, &commit)
