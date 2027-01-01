@@ -1,0 +1,2 @@
+--test ceg_shell --lib
+test(no_read_is_forgotten) or test(no_answer_without_looking) or test(a_row_keeps_every_value) or test(whole_log_is_lost)
