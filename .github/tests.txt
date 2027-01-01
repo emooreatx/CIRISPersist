@@ -1,0 +1,2 @@
+--lib --test tables_correlations --test tables_deferrals --test tables_graph
+binary(tables_correlations) | binary(tables_deferrals) | binary(tables_graph) | test(~ceg::graph::tests) | test(~tables::deferrals::tests) | test(~tables::correlations::tests) | test(~ceg::lost::tests) | test(~ceg::tables::tests)
