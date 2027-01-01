@@ -1,0 +1,23 @@
+name: power cuts under real file systems, a try
+permissions: {contents: read}
+concurrency: {group: 'rc-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  try:
+    strategy: {fail-fast: false, matrix: {os: [ubuntu-latest, ubuntu-24.04, ubuntu-22.04]}}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - run: ./prepare.sh || { ls -la real-cuts && sudo modprobe f2fs; }
+    - name: no block log in between
+      run: |
+        set +e
+        uname -r
+        for wb in 5 500; do echo "== writeback every $wb"; echo $wb | sudo tee /proc/sys/vm/dirty_writeback_centisecs /proc/sys/vm/dirty_expire_centisecs
+        for v in f2fs f2fs-strict f2fs-noinline f2fs-noipu ext4 xfs btrfs; do sudo ./real-cuts plain volume=$v seeds=1..9 2>&1 | tail -18; done; done
+        sudo ./real-cuts plain volume=f2fs work=store seeds=1..5 2>&1 | tail -12
+        sudo dmesg | grep -i f2fs | tail -5; true
