@@ -1,0 +1,38 @@
+name: try
+on:
+  push:
+    branches: ['try/**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+defaults:
+  run:
+    shell: bash
+jobs:
+  marked:
+    name: what is left out
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - name: room on the disk
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - name: rust
+        run: rustup toolchain install 1.97.0 --profile minimal --component clippy --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - run: |
+          python3 design/ceg-store/step2/shell.py check
+          cargo nextest run --no-fail-fast --run-ignored ignored-only $(python3 design/ceg-store/step2/count.py files) \
+            --features "$(python3 scripts/ci_feature_matrix.py set ceg)" > marked.log 2>&1 || true
+          tail -5 marked.log
+          python3 design/ceg-store/step2/count.py check marked.log
+
