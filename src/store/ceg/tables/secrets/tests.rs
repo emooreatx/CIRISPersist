@@ -1123,6 +1123,56 @@ async fn one_content_master_is_made_at_one_time() {
     set_platform(None);
 }
 
+/// Settings that many write at one time count each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_writing_of_the_settings_counts() {
+    const EACH: i32 = 500;
+    let ceg = Arc::new(CegBackend::open_in_memory().await.expect("a store"));
+    let mut writers = vec![];
+    for _ in 0..4 {
+        let ceg = Arc::clone(&ceg);
+        writers.push(tokio::spawn(async move {
+            for _ in 0..EACH {
+                let updates = FilterUpdateRequest {
+                    config_id: "global".into(),
+                    new_config: serde_json::json!({}),
+                };
+                ceg.update_filter_config(updates, me()).await.expect("set");
+            }
+        }));
+    }
+    for writer in writers {
+        writer.await.expect("all went through");
+    }
+    let config = ceg.get_filter_config().await.expect("the settings");
+    assert_eq!(config.version, 4 * EACH);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_42_each_writing_of_the_settings_counts() {
+    std::env::set_var("CIRIS_M", "42");
+    const EACH: i32 = 500;
+    let ceg = Arc::new(CegBackend::open_in_memory().await.expect("a store"));
+    let mut writers = vec![];
+    for _ in 0..4 {
+        let ceg = Arc::clone(&ceg);
+        writers.push(tokio::spawn(async move {
+            for _ in 0..EACH {
+                let updates = FilterUpdateRequest {
+                    config_id: "global".into(),
+                    new_config: serde_json::json!({}),
+                };
+                ceg.update_filter_config(updates, me()).await.expect("set");
+            }
+        }));
+    }
+    for writer in writers {
+        writer.await.expect("all went through");
+    }
+    let config = ceg.get_filter_config().await.expect("the settings");
+    assert_eq!(config.version, 4 * EACH);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bad_40_calls_at_one_time_lose_nothing() {
     std::env::set_var("CIRIS_M", "40");
