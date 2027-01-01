@@ -1,0 +1,2 @@
+--success-output immediate --lib
+test(rev_10) | test(rev_11)
