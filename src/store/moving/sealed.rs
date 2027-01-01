@@ -79,23 +79,19 @@ pub(crate) fn is_in_memory(path: &Path) -> bool {
         return false;
     };
     let name = file_of(text);
-    if name.as_os_str().is_empty()
-        || name == Path::new(":memory:")
-            && !(crate::encrypted_kv::bad("memory") && text != ":memory:")
-    {
+    if name.as_os_str().is_empty() || name == Path::new(":memory:") {
         return true;
     }
     let address = text.strip_prefix("file:").unwrap_or_default();
     let address = address.split('#').next().unwrap_or_default();
     let (_, asks) = address.split_once('?').unwrap_or_default();
-    !crate::encrypted_kv::bad("memory")
-        && asks.split('&').any(|ask| {
-            // `%41` for an `A`, here too
-            let ask = file_of(&format!("file:{ask}"));
-            ["mode=memory", "vfs=memdb"]
-                .iter()
-                .any(|m| ask == Path::new(m))
-        })
+    asks.split('&').any(|ask| {
+        // `%41` for an `A`, here too
+        let ask = file_of(&format!("file:{ask}"));
+        ["mode=memory", "vfs=memdb"]
+            .iter()
+            .any(|m| ask == Path::new(m))
+    })
 }
 
 /// A place where a test can end the process, for the steps in the store.
@@ -174,7 +170,7 @@ impl KeyFile {
                 let count = format!("SELECT count(*) FROM {table} NOT INDEXED");
                 let mut left: i64 = c.query_row(&count, [], |r| r.get(0))?;
                 let mut lines =
-                    c.prepare(&if crate::encrypted_kv::bad("by_index") { format!("SELECT * FROM {table} INDEXED BY sqlite_autoindex_encrypted_kv_1 ORDER BY ns_blind, key_blind") } else { format!("SELECT * FROM {table} NOT INDEXED ORDER BY rowid") })?;
+                    c.prepare(&format!("SELECT * FROM {table} NOT INDEXED ORDER BY rowid"))?;
                 let mut lines = lines.query([])?;
                 while let Some(line) = lines.next()? {
                     failed = each(pair(line)?);
@@ -202,11 +198,6 @@ impl KeyFile {
                     let one = format!(
                         "SELECT * FROM {table} NOT INDEXED WHERE ns_blind = ?1 AND key_blind = ?2"
                     );
-                    let one = if crate::encrypted_kv::bad("teller_by_index") {
-                        one.replace(" NOT INDEXED", "")
-                    } else {
-                        one
-                    };
                     return c.query_row(&one, Keys::VERIFIER_AT, pair).optional();
                 }
             }
@@ -230,15 +221,11 @@ impl KeyFile {
     /// An error if SQLite finds its own file damaged: then pairs could be missing in what it gives. **The whole look**: the quick one does not compare an index with
     /// its table.
     pub(crate) fn is_whole(&self) -> Result<(), Refused> {
-        let look = if crate::encrypted_kv::bad("quick") {
-            "PRAGMA quick_check(1)"
-        } else {
-            "PRAGMA integrity_check(1)"
-        };
+        let look = "PRAGMA integrity_check(1)";
         let said = self
             .0
             .with(|c| c.query_row(look, [], |r| r.get::<_, String>(0)))?;
-        if said == "ok" || crate::encrypted_kv::bad("no_whole") {
+        if said == "ok" {
             Ok(())
         } else {
             Err(Refused::FileDamaged(said))
@@ -262,9 +249,13 @@ impl KeyFile {
             if has_table {
                 tx.execute_batch(&format!("ALTER TABLE {BEFORE} RENAME TO {BEHIND}"))?;
             }
+            if crate::encrypted_kv::bad("empty_table") {
+                tx.execute_batch(&format!("CREATE TABLE {BEFORE} AS SELECT * FROM {BEHIND} WHERE 0"))?;
+            } else if !crate::encrypted_kv::bad("no_view") {
+                tx.execute_batch(&format!("CREATE VIEW {BEFORE} AS SELECT * FROM \"{SAYS}\""))?;
+            }
             tx.execute_batch(&format!(
-                "CREATE VIEW {BEFORE} AS SELECT * FROM \"{SAYS}\"; \
-                 CREATE TABLE {MARK} (only INTEGER PRIMARY KEY CHECK (only = 0), store BLOB NOT NULL, number BLOB NOT NULL, stage INTEGER NOT NULL)"
+                "CREATE TABLE {MARK} (only INTEGER PRIMARY KEY CHECK (only = 0), store BLOB NOT NULL, number BLOB NOT NULL, stage INTEGER NOT NULL)"
             ))?;
             tx.execute(
                 &format!("INSERT INTO {MARK} (only, store, number, stage) VALUES (0, ?1, ?2, 0)"),
@@ -297,13 +288,12 @@ impl KeyFile {
     /// Take the pairs out of the file, and every trace of them out of its pages. Each step is a commit of its own, so this goes on where it was stopped. Tables of
     /// somebody else in the file stay.
     pub(crate) fn empty(&self) -> Result<(), Refused> {
+        if crate::encrypted_kv::bad("not_emptied") { return Ok(()); }
         if let Stage::Emptied(_) = self.stage()? {
             return Ok(());
         }
         self.journal("wal")?;
-        if !crate::encrypted_kv::bad("no_wipe") {
-            self.0.wipe_beside()?;
-        }
+        self.0.wipe_beside()?;
         self.set_stage(1)?;
         point("the file is being emptied");
         let step = || -> Result<(), Refused> {
@@ -326,7 +316,7 @@ impl KeyFile {
             .with(|c| c.execute_batch("CREATE TABLE IF NOT EXISTS moved_zeros (z BLOB)"))?;
         let free =
             |c: &Connection| c.query_row("PRAGMA freelist_count", [], |r| r.get::<_, i64>(0));
-        while self.0.with(free)? > 0 {
+        while !crate::encrypted_kv::bad("no_zeros") && self.0.with(free)? > 0 {
             self.0
                 .with(|c| c.execute("INSERT INTO moved_zeros VALUES (zeroblob(?1))", [ZEROS]))?;
             step()?;
@@ -427,29 +417,6 @@ mod tests {
             ("mode=memory", false),
         ] {
             assert_eq!(is_in_memory(Path::new(path)), is, "{path}");
-        }
-    }
-
-    #[test]
-    #[ignore = "mutants"]
-    fn mutants() {
-        for bad in ["none", "by_index", "teller_by_index"] {
-            let test = "store::moving::sealed::tests::the_table_itself_is_read";
-            let done = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", test])
-                .env("CIRIS_BAD", bad)
-                .output()
-                .unwrap();
-            let out = String::from_utf8_lossy(&done.stdout).into_owned();
-            assert!(out.contains("running 1 test"));
-            println!(
-                "MUTANT {} {bad} {test}",
-                if done.status.success() {
-                    "LIVES"
-                } else {
-                    "red"
-                }
-            );
         }
     }
 }

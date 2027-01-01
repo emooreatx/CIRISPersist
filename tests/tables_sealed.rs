@@ -1638,6 +1638,52 @@ mod in_the_store {
         panic!("it waits for something")
     }
 
+    /// **A write-ahead file is zeros before it is cut**: SQLite only cuts it, and the keys in it would stay on the disk. Here a killed process left all pairs in one.
+    #[test]
+    fn a_write_ahead_file_is_zeros_before_it_is_cut() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let (first, left) = (home.path().join("first"), home.path().join("left"));
+        let (_, before) = rt.block_on(with_a_file(&first, 50));
+        let sealed = sealed_in(&first.join("rooms.db"));
+        let c = Connection::open(first.join("rooms.db")).unwrap();
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; \
+             UPDATE encrypted_kv SET value_ct = value_ct, key_ct = key_ct",
+        )
+        .unwrap();
+        // as a kill leaves them: the connection is open still
+        copy_folder(&first, &left);
+        drop(c);
+        let path = left.join("rooms.db");
+        let wal = bytes_of(&path, "-wal");
+        assert!(sealed.iter().all(|s| has(&wal, s)), "they are not in it");
+
+        let engine = rt.block_on(on_ceg(left.join("store")));
+        let seen = Arc::new(Mutex::new(vec![]));
+        let look = (seen.clone(), path.clone());
+        at_each_point(move |at| {
+            if at == "the write-ahead file is zeros" {
+                let wal = bytes_of(&look.1, "-wal");
+                assert!(wal.iter().all(|b| *b == 0), "it is not zeros");
+                look.0.lock().unwrap().push(wal.len());
+            }
+        });
+        let (kv, _) = here(engine.open_mls_state(&path)).unwrap();
+        at_each_point(|_| ());
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.first().is_some_and(|len| *len >= wal.len()),
+            "{seen:?}, and it had {}",
+            wal.len()
+        );
+        assert!(rt.block_on(all(&kv)) == before);
+        is_emptied(&path, &sealed);
+    }
+
     /// The power goes at every operation on the store's files, with what was not safe there, missing or torn; the file is as it was at that moment.
     #[test]
     fn a_power_cut_under_the_store() {
@@ -1771,6 +1817,8 @@ mod in_the_store {
 
     /// **The power goes at operations all along on the real files of both**, SQLite's too. What a move does to them is written down by
     /// `design/ceg-store/bench/trace.c`. A new, renamed or deleted name counts as safe at once.
+    ///
+    /// And what is cut off a file of SQLite's or goes with its name had no sealed pair in it: nobody can write over it any more, and it stays on the disk.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "it needs a C compiler"]
@@ -1790,6 +1838,15 @@ mod in_the_store {
         assert!(made.expect("a C compiler").success());
         let mut disk = BTreeMap::new();
         files(&first, &first, &mut disk);
+        // SQLite's files as the system shows them, and how many writes beside the database had a pair in them
+        let mut shown: BTreeMap<String, Vec<u8>> = disk
+            .iter()
+            .map(|(name, file)| (name.clone(), file.safe.to_vec()))
+            .collect();
+        let mut beside = 0;
+        let parts: std::collections::HashSet<&[u8]> = sealed.iter().map(Vec::as_slice).collect();
+        let has_some = |bytes: &[u8]| bytes.windows(16).any(|w| parts.contains(w));
+        assert!(sealed.iter().all(|s| s.len() == 16) && has_some(&shown["/rooms.db"]));
         let moved = home.path().join("moved");
         copy_folder(&first, &moved);
         let child = a_child(&moved)
@@ -1815,6 +1872,22 @@ mod in_the_store {
                 _ => &[],
             };
             p += data.len();
+            if let (b'w' | b't' | b'd', Some(name)) = (op, names.get(file)) {
+                if name.starts_with("/rooms.db") {
+                    let img = shown.entry(name.clone()).or_default();
+                    if op == b'w' {
+                        beside += usize::from(name != "/rooms.db" && has_some(data));
+                        apply(img, &Op::Write(off, data.to_vec()), None);
+                    } else {
+                        let from = if op == b't' { len.min(img.len()) } else { 0 };
+                        let gone = img.split_off(from);
+                        assert!(
+                            !has_some(&gone),
+                            "{name}: a sealed pair stays on the disk where the file was cut"
+                        );
+                    }
+                }
+            }
             match op {
                 b'n' => names.push(String::from_utf8(data.to_vec()).unwrap()),
                 b'm' => {}
@@ -1845,6 +1918,8 @@ mod in_the_store {
                 disks.push(disk.clone());
             }
         }
+        assert!(beside > 0, "no pair came into a file beside the database");
+        println!("{beside} writes beside the database had a sealed pair in them");
         let (mut marked, mut wrote) = (0, 0);
         for (n, disk) in disks.iter().enumerate() {
             wrote += usize::from(disk.contains_key("/rooms.db-wal"));
@@ -1953,196 +2028,54 @@ mod in_the_store {
 
 #[cfg(feature = "ceg-under-test")]
 const MUTANTS: &[(&str, &str)] = &[
-    (
-        "none",
-        "in_the_store::a_change_goes_on_where_the_file_cannot_be_emptied",
-    ),
-    (
-        "none",
-        "in_the_store::a_deletion_that_is_refused_touches_nothing",
-    ),
-    (
-        "none",
-        "in_the_store::a_deletion_that_was_cut_off_is_made_again",
-    ),
-    (
-        "none",
-        "in_the_store::a_file_is_emptied_only_if_number_and_key_are_the_stores",
-    ),
-    (
-        "none",
-        "in_the_store::a_file_is_not_emptied_while_pairs_are_lost_here",
-    ),
-    ("none", "in_the_store::a_half_copy_is_no_store"),
-    (
-        "none",
-        "in_the_store::a_marked_file_of_another_store_is_left_whole",
-    ),
-    (
-        "none",
-        "in_the_store::a_pair_does_not_stay_in_the_file_when_it_goes_here",
-    ),
-    (
-        "none",
-        "in_the_store::a_pair_in_another_ones_place_is_an_error",
-    ),
-    (
-        "none",
-        "in_the_store::a_path_that_may_have_had_a_store_does_not_begin_empty",
-    ),
-    (
-        "none",
-        "in_the_store::a_put_beside_a_deletion_leaves_nothing",
-    ),
-    ("none", "in_the_store::a_store_is_deleted_by_the_host_alone"),
-    (
-        "none",
-        "in_the_store::an_address_in_memory_is_gone_at_the_next_open",
-    ),
-    ("none", "in_the_store::an_index_that_lacks_a_line_is_found"),
-    ("none", "in_the_store::an_open_waits_for_a_deletion"),
-    ("none", "in_the_store::nothing_is_left_beside_the_file"),
-    ("none", "in_the_store::one_way_leads_to_one_store"),
-    (
-        "none",
-        "in_the_store::opens_at_the_same_time_wait_for_each_other",
-    ),
-    (
-        "none",
-        "in_the_store::pairs_without_the_one_that_tells_the_key_are_refused",
-    ),
-    ("none", "in_the_store::the_file_goes_with_the_store"),
-    ("none", "in_the_store::the_mark_says_whose_the_file_is"),
-    ("none", "in_the_store::two_paths_never_share_a_store"),
-    (
-        "no_one",
-        "in_the_store::opens_at_the_same_time_wait_for_each_other",
-    ),
-    (
-        "no_one_in_delete",
-        "in_the_store::an_open_waits_for_a_deletion",
-    ),
-    (
-        "pairs_first",
-        "in_the_store::a_deletion_that_was_cut_off_is_made_again",
-    ),
-    (
-        "no_lock_in_delete",
-        "in_the_store::a_put_beside_a_deletion_leaves_nothing",
-    ),
-    (
-        "no_lock_in_put",
-        "in_the_store::a_put_beside_a_deletion_leaves_nothing",
-    ),
-    ("no_mark", "in_the_store::the_mark_says_whose_the_file_is"),
-    ("way_first", "in_the_store::one_way_leads_to_one_store"),
-    (
-        "no_all_read",
-        "in_the_store::a_file_is_not_emptied_while_pairs_are_lost_here",
-    ),
-    ("no_gone", "in_the_store::a_half_copy_is_no_store"),
-    (
-        "no_damaged",
-        "in_the_store::a_path_that_may_have_had_a_store_does_not_begin_empty",
-    ),
-    ("no_was", "in_the_store::two_paths_never_share_a_store"),
-    (
-        "no_folder",
-        "in_the_store::a_path_that_may_have_had_a_store_does_not_begin_empty",
-    ),
-    (
-        "no_file_name",
-        "in_the_store::a_path_that_may_have_had_a_store_does_not_begin_empty",
-    ),
-    (
-        "no_orphans",
-        "in_the_store::a_path_that_may_have_had_a_store_does_not_begin_empty",
-    ),
-    (
-        "no_lost",
-        "in_the_store::a_path_that_may_have_had_a_store_does_not_begin_empty",
-    ),
-    (
-        "one_copy",
-        "in_the_store::a_path_that_may_have_had_a_store_does_not_begin_empty",
-    ),
-    (
-        "no_ended",
-        "in_the_store::a_path_that_may_have_had_a_store_does_not_begin_empty",
-    ),
-    (
-        "not_counted",
-        "in_the_store::a_path_that_may_have_had_a_store_does_not_begin_empty",
-    ),
-    ("no_clear", "in_the_store::one_way_leads_to_one_store"),
-    (
-        "no_teller",
-        "in_the_store::pairs_without_the_one_that_tells_the_key_are_refused",
-    ),
-    (
-        "no_number",
-        "in_the_store::a_file_is_emptied_only_if_number_and_key_are_the_stores",
-    ),
-    (
-        "no_key",
-        "in_the_store::a_file_is_emptied_only_if_number_and_key_are_the_stores",
-    ),
-    (
-        "not_of_this",
-        "in_the_store::a_marked_file_of_another_store_is_left_whole",
-    ),
-    (
-        "no_deleted",
-        "in_the_store::a_store_is_deleted_by_the_host_alone",
-    ),
-    (
-        "no_empty_first",
-        "in_the_store::a_pair_does_not_stay_in_the_file_when_it_goes_here",
-    ),
-    (
-        "always_first",
-        "in_the_store::a_pair_does_not_stay_in_the_file_when_it_goes_here",
-    ),
-    (
-        "stops",
-        "in_the_store::a_change_goes_on_where_the_file_cannot_be_emptied",
-    ),
-    ("keep_file", "in_the_store::the_file_goes_with_the_store"),
-    (
-        "keep_pairs",
-        "in_the_store::a_store_is_deleted_by_the_host_alone",
-    ),
-    (
-        "no_whole",
-        "in_the_store::an_index_that_lacks_a_line_is_found",
-    ),
-    ("quick", "in_the_store::an_index_that_lacks_a_line_is_found"),
-    ("no_wipe", "in_the_store::nothing_is_left_beside_the_file"),
-    (
-        "memory",
-        "in_the_store::an_address_in_memory_is_gone_at_the_next_open",
-    ),
-    (
-        "no_place",
-        "in_the_store::a_pair_in_another_ones_place_is_an_error",
-    ),
-    (
-        "no_beside",
-        "in_the_store::a_store_is_deleted_by_the_host_alone",
-    ),
-    (
-        "no_look",
-        "in_the_store::a_deletion_that_is_refused_touches_nothing",
-    ),
-    ("keep_link", "in_the_store::the_file_goes_with_the_store"),
-    (
-        "no_own",
-        "in_the_store::a_deletion_that_is_refused_touches_nothing",
-    ),
-    (
-        "no_own_address",
-        "in_the_store::a_deletion_that_is_refused_touches_nothing",
-    ),
+    ("none", "in_the_store::a_damaged_pair_is_no_missing_one"),
+    ("none", "in_the_store::a_file_is_taken_over_once"),
+    ("none", "in_the_store::a_full_disk_loses_nothing"),
+    ("none", "in_the_store::a_kill_at_every_step"),
+    ("none", "in_the_store::a_list_is_of_one_moment"),
+    ("none", "in_the_store::a_power_cut_in_all_files"),
+    ("none", "in_the_store::a_power_cut_under_the_store"),
+    ("none", "in_the_store::a_store_is_found_where_its_folder_has_moved"),
+    ("none", "in_the_store::a_store_without_its_record_is_no_new_one"),
+    ("none", "in_the_store::a_volume_without_syncs_leaves_the_pairs_in_the_file"),
+    ("none", "in_the_store::a_write_ahead_file_is_zeros_before_it_is_cut"),
+    ("none", "in_the_store::a_write_that_was_cut_off_is_taken_back_first"),
+    ("none", "in_the_store::no_case_begins_anew"),
+    ("none", "in_the_store::nothing_stands_in_clear"),
+    ("none", "in_the_store::ten_thousand_pairs"),
+    ("none", "in_the_store::the_same_calls_by_chance_on_both"),
+    ("none", "in_the_store::the_scenes_in_the_store"),
+    ("none", "in_the_store::who_had_the_file_open_gets_an_error_and_no_empty_store"),
+    ("clear", "in_the_store::nothing_stands_in_clear"),
+    ("damaged_is_none", "in_the_store::a_damaged_pair_is_no_missing_one"),
+    ("early", "in_the_store::a_kill_at_every_step"),
+    ("early", "in_the_store::a_power_cut_under_the_store"),
+    ("gone", "in_the_store::no_case_begins_anew"),
+    ("no_copy", "in_the_store::a_damaged_pair_is_no_missing_one"),
+    ("no_delete", "in_the_store::the_same_calls_by_chance_on_both"),
+    ("no_file", "in_the_store::no_case_begins_anew"),
+    ("no_lock", "in_the_store::a_list_is_of_one_moment"),
+    ("order", "in_the_store::the_same_calls_by_chance_on_both"),
+    ("no_syncs", "in_the_store::a_volume_without_syncs_leaves_the_pairs_in_the_file"),
+    ("not_emptied", "in_the_store::a_file_is_taken_over_once"),
+    ("no_trace", "in_the_store::a_store_without_its_record_is_no_new_one"),
+    ("not_told", "in_the_store::a_file_is_taken_over_once"),
+    ("no_view", "in_the_store::a_kill_at_every_step"),
+    ("no_view", "in_the_store::a_write_that_was_cut_off_is_taken_back_first"),
+    ("empty_table", "in_the_store::who_had_the_file_open_gets_an_error_and_no_empty_store"),
+    ("no_zeros", "in_the_store::a_kill_at_every_step"),
+    ("one_name", "in_the_store::the_scenes_in_the_store"),
+    ("one_name", "in_the_store::the_same_calls_by_chance_on_both"),
+    ("whole_path", "in_the_store::a_store_is_found_where_its_folder_has_moved"),
+    ("no_path", "in_the_store::a_store_is_found_where_its_folder_has_moved"),
+    ("put_back", "in_the_store::no_case_begins_anew"),
+    ("seal_anew", "in_the_store::a_damaged_pair_is_no_missing_one"),
+    ("short", "in_the_store::a_file_is_taken_over_once"),
+    ("short_unseen", "in_the_store::ten_thousand_pairs"),
+    ("stale", "in_the_store::a_kill_at_every_step"),
+    ("touch_first", "in_the_store::a_full_disk_loses_nothing"),
+    ("wal", "in_the_store::a_write_ahead_file_is_zeros_before_it_is_cut"),
+    ("wal", "in_the_store::a_power_cut_in_all_files"),
 ];
 #[cfg(feature = "ceg-under-test")]
 #[test]
@@ -2150,29 +2083,11 @@ const MUTANTS: &[(&str, &str)] = &[
 fn mutants() {
     for (bad, test) in MUTANTS {
         let done = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture"])
-            .env("CIRIS_BAD", bad)
-            .output()
-            .unwrap();
+            .args(["--exact", test, "--nocapture", "--include-ignored"]).env("CIRIS_BAD", bad).output().unwrap();
         let out = [done.stdout, done.stderr].concat();
         let out = String::from_utf8_lossy(&out).into_owned();
         assert!(out.contains("running 1 test"), "{test}");
-        let why = out
-            .split("panicked at")
-            .nth(1)
-            .unwrap_or("")
-            .lines()
-            .take(3)
-            .collect::<Vec<_>>()
-            .join(" ");
-        println!(
-            "MUTANT {} {bad} {test}: {}",
-            if done.status.success() {
-                "LIVES"
-            } else {
-                "red"
-            },
-            why.chars().take(200).collect::<String>()
-        );
+        let why = out.split("panicked at").nth(1).unwrap_or("").lines().take(3).collect::<Vec<_>>().join(" ");
+        println!("MUTANT {} {bad} {test}: {}", if done.status.success() { "LIVES" } else { "red" }, why.chars().take(200).collect::<String>());
     }
 }

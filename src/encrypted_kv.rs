@@ -522,7 +522,7 @@ impl Keys {
         pair: &Sealed,
     ) -> Result<(), KVError> {
         let key = Zeroizing::new(unseal(k_value, &pair.key_nonce, &pair.key_ct)?);
-        if bad("no_place") || self.key_blind(ns_bytes, &key)[..] == pair.key_blind[..] {
+        if self.key_blind(ns_bytes, &key)[..] == pair.key_blind[..] {
             return Ok(());
         }
         Err(KVError::AuthFailure(
@@ -823,7 +823,6 @@ pub(crate) fn delete_its_file(path: &Path) -> Result<bool, KVError> {
     if file.is_file() {
         match tables_of_others(&file) {
             Ok(0) => {}
-            _ if bad("no_look") => {}
             Ok(_) => {
                 let why = "this file has tables that are not of sealed pairs. It was not touched";
                 return Err(says("sealed_file_shared", &why));
@@ -844,14 +843,11 @@ pub(crate) fn delete_its_file(path: &Path) -> Result<bool, KVError> {
     }
     let mut some = false;
     for end in ["", "-journal", "-wal", "-shm"] {
-        if bad("no_beside") && !end.is_empty() {
-            continue;
-        }
         let mut name = file.as_os_str().to_owned();
         name.push(end);
         some |= wiped(Path::new(&name)).map_err(|e| says("sealed_file_not_deleted", &e))?;
     }
-    if is_link && !bad("keep_link") {
+    if is_link {
         std::fs::remove_file(path).map_err(|e| says("sealed_file_not_deleted", &e))?;
     }
     // so that a power cut does not bring the names back

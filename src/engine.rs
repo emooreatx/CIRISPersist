@@ -99,6 +99,9 @@ use crate::store::Error as StoreError;
 mod chunk_doors;
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 pub mod piece_doors;
+// CIRISPersist#1389 — the doors a host takes in place of asking for a backend by name.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub mod host_doors;
 
 // v62.0.3 — the two reads about one person.
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
@@ -2413,14 +2416,12 @@ impl Engine {
                 return Ok(false);
             }
             if let Some(engines) = self.sqlite_main_database_file().await {
-                if same_database_file(&engines, &file)
-                    && !crate::encrypted_kv::bad("no_own_address")
-                {
+                if same_database_file(&engines, &file) {
                     return Err(own());
                 }
             }
             if let BackendDispatch::Ceg(b) = &self.backend {
-                if b.has_in_its_folder(&file) && !crate::encrypted_kv::bad("no_own") {
+                if b.has_in_its_folder(&file) {
                     return Err(own());
                 }
                 return b.delete_sealed_pairs(path).await;

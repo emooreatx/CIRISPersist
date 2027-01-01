@@ -521,3 +521,22 @@ async fn the_state_of_rooms_says_why_it_does_not_open() {
         engine.open_mls_state(&other).await.expect("the new key");
     }
 }
+
+const MUTANTS: &[(&str, &str)] = &[
+    ("none", "the_state_of_rooms_says_why_it_does_not_open"),
+    ("no_older", "the_state_of_rooms_says_why_it_does_not_open"),
+    ("touch_first", "the_state_of_rooms_says_why_it_does_not_open"),
+];
+#[test]
+#[ignore = "mutants"]
+fn mutants() {
+    for (bad, test) in MUTANTS {
+        let done = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture", "--include-ignored"]).env("CIRIS_BAD", bad).output().unwrap();
+        let out = [done.stdout, done.stderr].concat();
+        let out = String::from_utf8_lossy(&out).into_owned();
+        assert!(out.contains("running 1 test"), "{test}");
+        let why = out.split("panicked at").nth(1).unwrap_or("").lines().take(3).collect::<Vec<_>>().join(" ");
+        println!("MUTANT {} {bad} {test}: {}", if done.status.success() { "LIVES" } else { "red" }, why.chars().take(200).collect::<String>());
+    }
+}
