@@ -507,12 +507,6 @@ class Engine:
     def regrant_content_to(self, key: str) -> str:
         """(derived) deontic — Give one device everything this node keeps for it: the person's confirmation of a device that returned to the list. A device that returns to the li..."""
 
-    def remove_peer_record(self, key_id: str, hard: bool, reason: str, acting_under_delegation_id: str | None = None) -> None:
-        """(derived) deontic — Federation directory: remove a peer record. hard=false soft-marks removed_at; hard=true cascades through the FK to delete the federation_keys row (..."""
-
-    def secrets_decapsulate(self, action_type: str, action_params_json: str, ctx_json: str) -> str:
-        """(derived) deontic — Walk action_params_json, replacing every {SECRET:<uuid>:<description>} placeholder with the decrypted plaintext (when the action_type is in the sec... [build-conditional: #[cfg(feature = "secrets")]]"""
-
     def secrets_decrypt(self, ciphertext: str) -> str:
         """(derived) deontic — v0.6.1 — Direct AES-GCM decrypt. [build-conditional: #[cfg(feature = "secrets")]]"""
 
@@ -747,24 +741,6 @@ class Engine:
                 5xx.
         """
 
-    def tsdb_prune_summaries(
-        self,
-        level: str,
-        tenant_id: str,
-        before_rfc3339: str,
-    ) -> int:
-        """v1.6.0 (CIRISPersist#63) — Delete summary nodes whose
-        ``period_end < before`` for ``(level, tenant_id)``.
-        Cascades incident TEMPORAL_NEXT edges. Returns the count of
-        summary nodes deleted (edges deleted silently as part of the
-        cascade).
-
-        Used by CIRISAgent 2.9.0 Phase 3b's TSDB retention sweep:
-        once daily summaries roll up basic ones, the basic-tier rows
-        are purged after a retention window passes.
-        """
-
-
     # ==============================================================
     # ONTOLOGICAL  (descriptive)
     # Varying one of these changes who this node, this key, or this identity IS.
@@ -883,9 +859,6 @@ class Engine:
     # Varying one of these changes how uncertainty is held — bands, absence, liveness.
     # ==============================================================
 
-    def list_signed_location_proofs_since(self, since_rfc3339: str | None, since_id: str | None, limit: int) -> str:
-        """(derived) epistemic — v21.0.0 (CIRISPersist#504 FLOOR) — bulk-list the full SignedLocationProof wrappers since a cursor, as a JSON array (signed rows only, a pair cursor..."""
-
     def secrets_test_encryption(self) -> bool:
         """(derived) epistemic — v0.6.1 — Encrypt-decrypt round-trip health check. [build-conditional: #[cfg(feature = "secrets")]]"""
 
@@ -911,20 +884,6 @@ class Engine:
 
     def cache_stats(self) -> dict[str, Any]:
         """(derived) empirical — v53.1.8 (CIRISPersist#1014) — [crate::Engine::cache_stats] as a dict keyed by cache (repository_statistics, scoring_factors), each {hits, misses, e..."""
-
-    def ceremony_record(self, ceremony_json: str) -> str:
-        """v1.5.16 — Record a creation ceremony. ``ceremony_json``
-        is a JSON-encoded ``CreationCeremony`` (see the
-        ``ciris_persist.creation_ceremonies`` module). INSERT ON
-        CONFLICT (ceremony_id) DO NOTHING — write-once shape.
-
-        Returns a JSON-encoded ClaimResult object:
-        ``{"outcome": "stored" | "already_claimed",
-          "ceremony": <CreationCeremony>}``.
-        The race winner sees ``"stored"`` and their own row; race
-        losers see ``"already_claimed"`` and the EXISTING row
-        (the loser's payload is discarded — write-once contract).
-        """
 
     def cirisgraph_count_edges(self, scope: str) -> int:
         """v1.5.25 (CIRISPersist#65) — Count edges within ``scope``.
@@ -971,6 +930,120 @@ class Engine:
         ``memory_query_helpers.py``).
         """
 
+    def agent_graph_put_node(self, node_json: str, expected_version: int) -> str:
+        """v63.8.0 (CC 3.3.6, CC 4.4.3.16) — Put a node the agent keeps
+        into its graph, and into its records: it comes to every place the
+        agent runs in. ``node_json`` and ``expected_version`` as for
+        :meth:`cirisgraph_upsert_node`; an attribute that is missing is
+        taken away.
+
+        Returns JSON ``{"version": int, "recorded": bool, "reason"?: str}``:
+        the node's version now, and whether a record says so. Where none can
+        be made the node is on this node only, and ``reason`` says why:
+        ``not_an_agent``, ``agent_without_owner``, ``key_record_ended`` (the
+        engine's key has to renew its record), ``waiting`` (who owns the
+        agent cannot be told yet), ``too_large``, ``newer_form``.
+
+        Raises :class:`Conflict` where the node has changed since it was
+        read, here or in another place (the graph then has the change): read
+        it and put it again. ``ValueError`` for JSON that is no node.
+        [build-conditional: #[cfg(feature = "cirisgraph")]]
+        """
+
+    def agent_graph_put_edge(self, edge_json: str) -> str:
+        """v63.8.0 (CC 3.3.6, CC 4.4.3.16) — Put an edge between nodes the
+        agent keeps into its graph and its records. An edge that has a
+        record stays as it is. Its id becomes a UUID, one in every place and
+        in either kind of store: any other id is mapped to one, as
+        :meth:`run_legacy_graph_migration` maps them.
+
+        Returns JSON as :meth:`agent_graph_put_node` (its ``version`` is 0).
+        With the ``reason`` ``node_forgotten`` the edge is not written at
+        all: the agent has forgotten one of its nodes. ``ValueError`` for
+        JSON that is no edge.
+        [build-conditional: #[cfg(feature = "cirisgraph")]]
+        """
+
+    def agent_graph_forget_node(self, node_id: str, scope: str) -> bool:
+        """v63.8.0 (CC 2.4.1.1) — Forget a node of the agent's with its
+        edges: the content goes from every place the agent runs in, with
+        whatever was written of the node there without knowing. Whether there
+        was anything.
+
+        Raises ``ValueError`` (``agent_without_owner: …``,
+        ``key_record_ended: …``) where the node has a record and this place
+        cannot sign for the agent now: then nothing is forgotten, and the
+        host asks again.
+        [build-conditional: #[cfg(feature = "cirisgraph")]]
+        """
+
+    def agent_graph_sync(self, full: bool = False) -> str:
+        """v63.8.0 (CC 3.3.6, CC 4.4.3.16) — Bring the agent's graph on this
+        node to its records: what other places wrote and forgot since the
+        last call. It also gives the agent's other keys the keys of the
+        records they lack. The host calls it when rows came in, or every few
+        seconds, and again at once while ``more``. With ``full`` every record
+        is looked at: when the host starts, and some time after a call with
+        ``failed``.
+
+        Returns JSON ``{"shown", "deleted", "taken_over", "unrecorded",
+        "sealed", "given", "of_another_owner", "failed": int, "more": bool,
+        "nodes": [{"scope": str, "node_id": str}], "places"?, "keyless"?: int,
+        "agent"?: str, "not_ready"?: str}``.
+        ``nodes`` are those it wrote or deleted, also where something failed:
+        what the host keeps of one it reads again, for no later call names it.
+        ``agent`` is the agent whose records these are: a host that has not put
+        the nodes it keeps as this one puts them all again. ``places`` counts
+        the agent's keys that count now, this node's among them, and ``keyless``
+        those of them that read nothing; both are left out where that is not
+        known. ``of_another_owner`` counts what went because the agent has
+        another owner now: what the host kept of the agent's elsewhere goes too.
+        ``not_ready`` says why nothing was read, with the words of
+        :meth:`agent_graph_put_node`'s ``reason``.
+        [build-conditional: #[cfg(feature = "cirisgraph")]]
+        """
+
+    def agent_record_put(self, name: str, content: bytes, expect: list[str]) -> str:
+        """v63.8.0 (CC 3.3.6, CC 4.4.3.16) — Write a record of the agent's
+        that is no node or edge, under a ``name`` of the host's own, over the
+        versions that count. Those must be exactly ``expect``, the ``row`` of
+        each head :meth:`agent_record_read` gave: none for a record that is
+        new. Returns the row's id (64 hex).
+
+        Raises :class:`Conflict` (``agent_record_changed: …``) where other
+        versions count here. ``ValueError``: ``not_an_agent: …``,
+        ``agent_without_owner: …``, ``key_record_ended: …``;
+        ``agent_record_too_large: …``; ``agent_record_name: …`` for a name
+        that begins with ``graph/``. :class:`Waiting` where it cannot be told
+        yet who the engine writes as.
+        [build-conditional: #[cfg(feature = "cirisgraph")]]
+        """
+
+    def agent_record_read(self, name: str) -> str:
+        """v63.8.0 (CC 3.3.6) — What this node knows of a record of the
+        agent's, as of the last :meth:`agent_graph_sync`.
+
+        Returns JSON ``{"standing": str, "heads": [{"row": hex, "signer":
+        str, "asserted_at_ms": int, "content_b64": str}]}``. The heads are
+        the versions that count, in the order of their row ids: several where
+        two places wrote without knowing of each other. ``standing`` is
+        ``counts`` where there are any, ``forgotten``, ``void`` (what was
+        written of it is not held good) or ``unknown`` (there is none here,
+        or what counts is still to come).
+        [build-conditional: #[cfg(feature = "cirisgraph")]]
+        """
+
+    def agent_record_forget(self, name: str) -> bool:
+        """v63.8.0 (CC 2.4.1.1) — Forget a record of the agent's that is no
+        node or edge: its content goes from every place the agent runs in,
+        with whatever was written of it there without knowing. Whether there
+        was anything. It can be written again, over nothing.
+
+        Raises ``ValueError`` and :class:`Waiting` as
+        :meth:`agent_record_put`.
+        [build-conditional: #[cfg(feature = "cirisgraph")]]
+        """
+
     def cirisgraph_count_nodes_by_type(self, scope: str) -> str:
         """v1.5.25 (CIRISPersist#65) — Group-by-type histogram of
         nodes in ``scope``.
@@ -999,6 +1072,18 @@ class Engine:
 
     def cirisgraph_upsert_node(self, node_json: str, expected_version: int, bulk_import: bool = False) -> None:
         """(derived) empirical — v0.8.0 — Upsert a graph node with AV-48 optimistic-concurrency gate. Pass expected_version = 0 for new rows; current version for updates. [build-conditional: #[cfg(feature = "cirisgraph")]]"""
+
+    def correlation_delete(self, correlation_id: str) -> bool:
+        """v63.7.0 — Delete one correlation by id. ``True`` when there was
+        one, ``False`` when not (no error, so a retry is safe).
+        """
+
+    def correlation_delete_many(self, correlation_ids: list[str]) -> int:
+        """v63.7.0 — Delete the correlations with these ids in one
+        transaction. Returns how many there were; an id that names none is
+        not counted and is no error. Raises ``ValueError`` on an empty id,
+        and deletes nothing.
+        """
 
     def correlation_get(self, correlation_id: str) -> str | None:
         """v1.5.11 — Read one correlation by id. Returns the JSON-
@@ -1054,9 +1139,6 @@ class Engine:
         matching correlation exists (no error — caller treats as
         stale id).
         """
-
-    def count_traces(self, filter_json: str, caller_occurrence_key_id: str | None = None) -> int:
-        """(derived) empirical — Granular: count distinct trace_id matching filter."""
 
     def deferral_get(self, message_id: str) -> str | None:
         """v1.5.14 — Point lookup. Returns JSON-encoded
@@ -1117,29 +1199,11 @@ class Engine:
             ValueError: a malformed cursor.
         """
 
-    def fetch_trace_events_page(self, after_event_id: int = 0, limit: int = 1000, agent_id_hash: str | None = None) -> list[Any]:
-        """(derived) empirical — v0.3.5 (CIRISLens#8 ASK 3) — Page-cursor read primitive for analytical streaming. Returns up to limit trace_events rows where event_id > after_even..."""
-
-    def get_trace_detail(self, trace_id: str, caller_occurrence_key_id: str | None = None) -> str | None:
-        """(derived) empirical — Full trace reconstruction. Returns JSON-encoded TraceDetail or None. Drives /repository/traces/{trace_id}."""
-
-    def get_trace_summary(self, trace_id: str, caller_occurrence_key_id: str | None = None) -> str | None:
-        """(derived) empirical — Single-trace summary lookup. Returns JSON-encoded TraceSummary or None."""
-
-    def incident_list(self, filter_json: str, cursor_json: str | None, limit: int) -> str:
-        """(derived) empirical — v0.8.3 — Cursor-paged tenant-scoped incident listing. [build-conditional: #[cfg(feature = "cirisincident")]]"""
-
-    def incident_record(self, incident_json: str) -> str:
-        """(derived) empirical — v0.8.3 — Record an incident (correlation-keyed dedup; bumps occurrences on existing open match). Returns the incident_id of the row that took the w... [build-conditional: #[cfg(feature = "cirisincident")]]"""
-
     def list_attestations(self, filter_json: str, cursor_json: str | None, limit: int, caller_occurrence_key_id: str | None) -> str:
         """(derived) empirical — Bulk-list federation_attestations. Returns JSON-encoded AttestationListPage."""
 
     def list_attestations_by(self, attesting_key_id: str, limit: int, cursor_json: str | None = None, dimension_prefix: str | None = None) -> str:
         """(derived) empirical — v56.0.0 (CIRISPersist#1001) — federation directory: ONE PAGE of the federation-tier attestations attesting_key_id issued, newest first, as a JSON A..."""
-
-    def list_attestations_for(self, target_key_id: str, cursor_json: str | None = None, limit: int = 100, caller_occurrence_key_id: str | None = None) -> str:
-        """(derived) empirical — #135 + part of #150 — list every attestation whose subject is target_key_id (attested_key_id = target_key_id), newest-first, cursor-paged. Scope is..."""
 
     def list_canonical_servers(self) -> str:
         """(derived) empirical — v13.0.0 (CIRISPersist#372, CC 3.4.7.1) — enumerate the canonical / founding bootstrap servers as a JSON array of KeyRecords (the serve seats of the..."""
@@ -1147,20 +1211,8 @@ class Engine:
     def list_canonical_withdrawals(self) -> str:
         """(derived) empirical — v13.1.0 (CIRISPersist#377) — the canonical-role withdrawal tombstones (V095) as a JSON array of CanonicalWithdrawals (stable-sorted by key_id) — th..."""
 
-    def list_consent_peers(self, node_key_id: str) -> str:
-        """(derived) empirical — v21.0.0 (CIRISPersist#502 E7) — federation directory: the revocation-folded consent_peer_set read. node_key_id's live consent:replication:v1 peers,..."""
-
-    def list_held_fountain_content(self, publisher_key_id: str) -> str:
-        """(derived) empirical — v8.0.0 (CIRISPersist#227) — typed degraded read of a fountain content unit, JSON-over-FFI. Returns a JSON string:"""
-
-    def list_revocations(self, filter_json: str, cursor_json: str | None, limit: int, caller_occurrence_key_id: str | None) -> str:
-        """(derived) empirical — Bulk-list federation_revocations. Returns JSON-encoded RevocationListPage."""
-
     def list_tasks(self, filter_json: str, cursor_json: str | None, limit: int, caller_occurrence_key_id: str | None) -> str:
         """(derived) empirical — Page through tasks, each task carrying its component trace summaries. Drives task-axis views (qa-eval, discord, wakeup, real-user). Returns JSON-en..."""
-
-    def list_trace_summaries(self, filter_json: str, cursor_json: str | None = None, limit: int = 100, caller_occurrence_key_id: str | None = None) -> str:
-        """(derived) empirical — Lens-bleeding endpoint /repository/traces driver. Returns a JSON string of TraceListPage."""
 
     def local_device_keys(self) -> str:
         """(derived) empirical — What was reported: {"told": false} while never told, else {"told": true, "keys": [...]} (an empty list is an answer)."""
@@ -1419,35 +1471,6 @@ class Engine:
     def trust_root_statements_response_json(self) -> str:
         """(derived) empirical — v50.0.0 (CIRISPersist#926) — the CC 5.3.4 body (GET /v1/trust-root/statements), as JSON {"statements": [hex, …]}: the held named rows and voices of..."""
 
-    def tsdb_query_summary_nodes(
-        self,
-        node_type: str,
-        level: str,
-        tenant_id: str,
-        from_rfc3339: str,
-        to_rfc3339: str,
-    ) -> str:
-        """v1.6.2 (CIRISPersist#68) — Read typed summary nodes by
-        ``node_type``. Returns a JSON ``list[dict]`` — each entry is
-        the raw ``attributes`` JSON for one matching summary row.
-
-        ``node_type`` is one of
-        ``"task_summary" | "conversation_summary" |
-        "trace_summary" | "audit_summary"``.
-
-        Callers deserialize the dict per summary type
-        (``TaskSummary``, ``ConversationSummary``, ``TraceSummary``,
-        ``AuditSummary``) on their side — persist doesn't enforce
-        the per-type Python class because the agent owns those.
-
-        ``level`` filters ``consolidation_level``; ``tenant_id``
-        matches ``attributes.tenant_id``; ``from_rfc3339`` /
-        ``to_rfc3339`` bracket ``attributes.period_start``
-        (half-open). Results ordered by ``period_start ASC``.
-
-        Empty list when no rows match (not an error).
-        """
-
     def wa_cert_get(self, wa_id: str) -> str | None:
         """v1.5.19 — Point lookup by ``wa_id``. Returns JSON-encoded
         ``WaCert`` or ``None`` when no row matches.
@@ -1621,135 +1644,6 @@ class Engine:
         caller's payload).
         """
 
-    def telemetry_consolidate_period(self, req_json: str) -> str:
-        """(derived) procedural — v0.8.2 — Run 6-hour rollup for one (period, tenant) window. AV-53 stale-lock auto-break; AV-54 TEMPORAL_NEXT chain. Returns JSON ConsolidationOutcome. [build-conditional: #[cfg(feature = "telemetry")]]"""
-
-    def tsdb_consolidate_audit(self, req_json: str) -> str:
-        """v1.6.2 (CIRISPersist#68) — Consolidate audit-log rows into
-        an ``audit_summary`` graph node.
-
-        Aggregates ``cirislens.audit_log`` over the window. The
-        audit_log schema uses ``tenant_id`` directly (NOT
-        ``agent_occurrence_id``) and ``recorded_at`` (NOT
-        ``created_at``) per the V014 column shape. Builds a
-        ``by_action_type`` histogram + total count + distinct
-        ``actor_id`` count.
-
-        Emits an ``AuditSummary`` JSON ``attributes`` blob:
-
-        .. code-block:: json
-
-            {
-              "tenant_id": "...",
-              "period_start": "...",
-              "period_end":   "...",
-              "total_events": 12,
-              "by_action_type": {"task_signed": 6, "config_changed": 2},
-              "unique_actors": 4,
-              "consolidation_level": "basic"
-            }
-
-        Returns the JSON-encoded ``TypedConsolidationOutcome``.
-        """
-
-    def tsdb_consolidate_conversations(self, req_json: str) -> str:
-        """v1.6.2 (CIRISPersist#68) — Consolidate conversation-shaped
-        service correlations into a ``conversation_summary`` graph
-        node.
-
-        Filters ``cirislens.service_correlations`` to rows whose
-        ``action_type`` is one of ``speak | observe | speak_action |
-        observe_action`` (case-insensitive). Counts total matches +
-        distinct ``request_data->>'actor_id'`` over the window
-        (scoped by ``agent_occurrence_id = tenant_id``).
-
-        Emits a ``ConversationSummary`` JSON ``attributes`` blob:
-
-        .. code-block:: json
-
-            {
-              "tenant_id": "...",
-              "period_start": "...",
-              "period_end":   "...",
-              "total_messages": 17,
-              "unique_actors": 3,
-              "consolidation_level": "basic"
-            }
-
-        Returns the JSON-encoded ``TypedConsolidationOutcome``.
-        """
-
-    def tsdb_consolidate_tasks(self, req_json: str) -> str:
-        """v1.6.2 (CIRISPersist#68) — Consolidate task source data
-        over the request's period window into a ``task_summary``
-        graph node.
-
-        ``req_json`` is a JSON-encoded ``ConsolidationRequest`` — same
-        shape ``telemetry_consolidate_period`` accepts:
-
-        .. code-block:: json
-
-            {
-              "tenant_id": "agent-datum",
-              "period_start": "2026-05-19T00:00:00Z",
-              "period_end":   "2026-05-19T06:00:00Z",
-              "locked_by":    "tsdb-worker",
-              "level":        "basic"
-            }
-
-        Aggregates ``cirislens.tasks`` (status histogram, total) +
-        ``cirislens.thoughts`` (mean ``thought_depth``) over the
-        window, filtered by ``agent_occurrence_id = tenant_id``.
-        UPSERTs one ``task_summary`` row into ``cirisgraph.nodes``
-        (scope ``ENVIRONMENT``) carrying a ``TaskSummary`` JSON
-        ``attributes`` blob:
-
-        .. code-block:: json
-
-            {
-              "tenant_id": "agent-datum",
-              "period_start": "...",
-              "period_end":   "...",
-              "total_tasks": 42,
-              "by_status": {"completed": 30, "failed": 2, ...},
-              "mean_thought_depth": 1.8,
-              "consolidation_level": "basic"
-            }
-
-        Returns the JSON-encoded ``TypedConsolidationOutcome``
-        (``{"summary_written": bool, "source_rows": int}``).
-
-        Final blocker for CIRISAgent 2.9.0 Phase 3b — the agent's
-        TSDB pipeline emits these typed summaries alongside the
-        metric ``tsdb_summary`` so the UI can surface per-period
-        task / conversation / trace / audit rollups.
-        """
-
-    def tsdb_consolidate_traces(self, req_json: str) -> str:
-        """v1.6.2 (CIRISPersist#68) — Consolidate trace-shaped
-        service correlations into a ``trace_summary`` graph node.
-
-        Filters ``cirislens.service_correlations`` where
-        ``correlation_type = 'trace'`` over the window (scoped by
-        ``agent_occurrence_id = tenant_id``). Builds a
-        ``by_action_type`` histogram + total count.
-
-        Emits a ``TraceSummary`` JSON ``attributes`` blob:
-
-        .. code-block:: json
-
-            {
-              "tenant_id": "...",
-              "period_start": "...",
-              "period_end":   "...",
-              "total_traces": 8,
-              "by_action_type": {"call": 5, "tool_invoke": 3},
-              "consolidation_level": "basic"
-            }
-
-        Returns the JSON-encoded ``TypedConsolidationOutcome``.
-        """
-
     def voice_draft(self, row_id: str, signer_kid: str, signer_iss: str) -> str:
         """(derived) procedural — v62.0.0 (v62 P8-fix5) — a held row's voice, drafted for a hardware or remote second signer (signer_kid: its key's identity-ref; signer_iss: the ide..."""
 
@@ -1863,6 +1757,15 @@ def engine_teardowns_in_flight() -> int:
     ``0`` means the process is quiescent. Cheap and non-blocking —
     for assertions and diagnostics; use :func:`engine_teardown_wait`
     when you want to *wait* rather than observe.
+    """
+
+def move_under_way() -> str | None:
+    """How far the move of an old SQLite store is that an open of the
+    new store is making at this moment, in any thread of this process,
+    as one line for a person. ``None`` when none is under way.
+
+    ``Engine(...)`` blocks for as long as a move takes and holds no GIL
+    meanwhile, so a second thread can ask this and show it.
     """
 
 def reset_engine(timeout_seconds: float = 10.0) -> str:
