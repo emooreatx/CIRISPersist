@@ -1,0 +1,645 @@
+//! v25.1.0 (CIRISPersist#582) — **vocabulary tightening**: the reusable
+//! one-time maintenance sweep that retires a non-conformant wire identifier
+//! from stored attestations by SUPERSEDING the rows that carry it.
+//!
+//! # Why this is a primitive and not a script
+//!
+//! A ratification body periodically tightens a wire vocabulary: two spellings
+//! of one construction collapse to one, a free-form string becomes a closed
+//! enum, a version suffix is pinned. Every such tightening asks the substrate
+//! the same three questions —
+//!
+//! 1. which stored rows carry the value that is no longer conformant?
+//! 2. how is a signed row corrected without desyncing it from its signature?
+//! 3. how does a second run know the first one already happened?
+//!
+//! …so the answer is written once, here, and each tightening is a
+//! [`VocabularyTightening`] value passed to [`run_vocabulary_tightening`].
+//! CC 5.1's snake_case key-grant identifier
+//! ([`VocabularyTightening::key_grant_algorithm_v2`], CIRISVerify#234) is the
+//! FIRST CALLER, not the feature.
+//!
+//! # SUPERSEDE, never UPDATE
+//!
+//! Stored attestations are signed over their canonical envelope bytes.
+//! Rewriting a field in place would leave a row whose stored signature no
+//! longer covers its stored content — the *preserve-set ≠ verified-set* class
+//! this repo has already paid for (CIRISPersist#541). So a tightening never
+//! mutates. For each affected row it emits **two** freshly-signed rows:
+//!
+//! 1. a **replacement** — the identical attestation with the one field
+//!    tightened, re-canonicalized and re-signed, and
+//! 2. a **`supersedes` composer** ([`attestation_type::SUPERSEDES`]) naming
+//!    the original via `references_attestation_id`.
+//!
+//! The original row **survives, superseded, auditable** — CEG §6.1 precedence
+//! (see [`crate::federation::precedence`]) makes the replacement the
+//! consumer-visible head. No fourth retirement primitive is invented beside
+//! `supersedes` / `withdraws` / `recants`.
+//!
+//! # CC 5.1 — exact match, NEVER normalize
+//!
+//! [`VocabularyTightening::non_conformant`] is compared to the stored value by
+//! **byte equality**. The sweep does not fold separators, case, or whitespace
+//! before comparing. For the key-grant identifier specifically, folding
+//! `-` → `_` would make `x25519-mlkem768-…` and `x25519_mlkem768_…` compare
+//! equal — which is precisely the ambiguity CC 5.1's single-identifier rule
+//! exists to remove. Two distinct wire identifiers must stay distinct right up
+//! to the moment one of them is superseded.
+//!
+//! # Fail-secure
+//!
+//! Anything ambiguous is **skipped and reported**, never guessed at. A row
+//! attested by a key this node does not hold is not ours to supersede
+//! ([`TighteningSkip::ForeignAttester`]); a row already retired by an existing
+//! composer is left alone ([`TighteningSkip::AlreadyRetired`]); a row whose
+//! envelope cannot be re-canonicalized is never re-signed
+//! ([`TighteningSkip::EnvelopeNotTightenable`]). Every skip carries its reason
+//! into the report.
+//!
+//! # Report, never silent
+//!
+//! [`run_vocabulary_tightening`] always returns a
+//! [`VocabularyTighteningReport`] — a run that changed nothing is
+//! distinguishable from a run that never happened, because the report carries
+//! `started_at`, `examined`, and the per-reason skip histogram even when
+//! `superseded == 0`. (The withhold-ledger inversion, CIRISEdge#433: silence
+//! is not evidence of a no-op.)
+
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// Rows pulled per [`crate::federation::FederationDirectory::list_attestations_since`]
+/// page during the scan.
+const SCAN_PAGE: u32 = 2_000;
+
+// ─── the target ────────────────────────────────────────────────────────────
+
+/// Which `attestation_type`s a tightening looks at.
+///
+/// A tightening is scoped so a sweep cannot reach further than the
+/// ratification that motivated it. [`Self::Any`] exists for genuinely
+/// cross-family identifiers and should be paired with a narrow
+/// [`VocabularyTightening::field_path`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind", content = "value")]
+pub enum TighteningFamily {
+    /// Exactly this `attestation_type`.
+    Exact(String),
+    /// Every `attestation_type` starting with this prefix (e.g. `"consent:"`).
+    Prefix(String),
+    /// Every `attestation_type`.
+    Any,
+}
+
+impl TighteningFamily {
+    /// Does `attestation_type` fall inside this family? Exact string
+    /// comparison; no normalization (see the module's CC 5.1 note).
+    #[must_use]
+    pub fn matches(&self, attestation_type: &str) -> bool {
+        match self {
+            Self::Exact(t) => attestation_type == t,
+            Self::Prefix(p) => attestation_type.starts_with(p.as_str()),
+            Self::Any => true,
+        }
+    }
+
+    /// Stable token for the report.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Exact(t) => format!("exact:{t}"),
+            Self::Prefix(p) => format!("prefix:{p}"),
+            Self::Any => "any".to_string(),
+        }
+    }
+}
+
+/// One vocabulary tightening: a single non-conformant value at a single
+/// envelope field, over a single attestation family, and the conformant
+/// replacement that retires it.
+///
+/// Construct with [`Self::new`] (validated) or with a named first-caller
+/// constructor such as [`Self::key_grant_algorithm_v2`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocabularyTightening {
+    /// Stable identifier for this tightening — recorded in the emitted
+    /// `supersedes` envelope and echoed in the report, so an auditor can ask
+    /// "which ratification retired this row?" and get an answer from the row
+    /// itself.
+    pub tightening_id: String,
+    /// The governing citation (e.g. `"CC 5.1 / CIRISVerify#234"`). Recorded
+    /// alongside `tightening_id`.
+    pub citation: String,
+    /// Which `attestation_type`s to examine.
+    pub family: TighteningFamily,
+    /// Dot-separated path to the field inside the attestation envelope
+    /// (e.g. `"wrap_algorithm"` or `"payload.wrap_algorithm"`). Every segment
+    /// but the last must resolve to a JSON object.
+    pub field_path: String,
+    /// The value that is no longer conformant. Compared by **exact byte
+    /// equality** — never normalized (CC 5.1).
+    pub non_conformant: String,
+    /// The conformant value the replacement row carries.
+    pub conformant: String,
+}
+
+impl VocabularyTightening {
+    /// Build a validated tightening.
+    ///
+    /// Rejects an empty `field_path` / `non_conformant` / `conformant`, and
+    /// rejects `non_conformant == conformant` (a tightening that changes
+    /// nothing would supersede every matching row with an identical copy of
+    /// itself, forever).
+    pub fn new(
+        tightening_id: impl Into<String>,
+        citation: impl Into<String>,
+        family: TighteningFamily,
+        field_path: impl Into<String>,
+        non_conformant: impl Into<String>,
+        conformant: impl Into<String>,
+    ) -> Result<Self, super::Error> {
+        let t = Self {
+            tightening_id: tightening_id.into(),
+            citation: citation.into(),
+            family,
+            field_path: field_path.into(),
+            non_conformant: non_conformant.into(),
+            conformant: conformant.into(),
+        };
+        t.validate()?;
+        Ok(t)
+    }
+
+    /// **THE FIRST CALLER** (CC 5.1, CIRISVerify#234): the key-grant v2
+    /// algorithm identifier, hyphenated → snake_case.
+    ///
+    /// The two values are taken from `ciris_crypto::key_grant` itself
+    /// (`KEY_GRANT_ALGORITHM_V2_LEGACY_HYPHENATED` →
+    /// `KEY_GRANT_ALGORITHM_V2`) rather than spelled here, so persist can
+    /// never disagree with verify about what either form is. The caller
+    /// supplies `field_path` / `family` because the substrate knows the
+    /// *values*, while the deployment knows *where its producers put them*.
+    ///
+    /// The hyphenated form is a non-conformant alias that MUST NOT be
+    /// normalized before comparison — this sweep compares exactly, and
+    /// retires rather than rewrites.
+    #[must_use]
+    pub fn key_grant_algorithm_v2(field_path: impl Into<String>, family: TighteningFamily) -> Self {
+        Self {
+            tightening_id: "cc-5.1-key-grant-algorithm-v2-snake-case".to_string(),
+            citation: "CC 5.1 (class rule CC 3.3.2) / CIRISVerify#234".to_string(),
+            family,
+            field_path: field_path.into(),
+            non_conformant: crate::federation::key_grant::KEY_GRANT_ALGORITHM_V2_LEGACY_HYPHENATED
+                .to_string(),
+            conformant: ciris_crypto::key_grant::KEY_GRANT_ALGORITHM_V2.to_string(),
+        }
+    }
+
+    /// Reject a target that cannot describe a real tightening.
+    pub fn validate(&self) -> Result<(), super::Error> {
+        let bad = |m: String| Err(super::Error::InvalidArgument(m));
+        if self.tightening_id.trim().is_empty() {
+            return bad("vocabulary tightening needs a non-empty tightening_id".into());
+        }
+        if self.field_path.trim().is_empty() {
+            return bad("vocabulary tightening needs a non-empty field_path".into());
+        }
+        if self.field_path.split('.').any(|s| s.is_empty()) {
+            return bad(format!(
+                "field_path {:?} has an empty segment (expected `a` or `a.b.c`)",
+                self.field_path
+            ));
+        }
+        if self.non_conformant.is_empty() || self.conformant.is_empty() {
+            return bad(
+                "vocabulary tightening needs both a non_conformant and a conformant value".into(),
+            );
+        }
+        if self.non_conformant == self.conformant {
+            return bad(format!(
+                "non_conformant and conformant are the same value {:?} — a tightening that \
+                 changes nothing would supersede every matching row with a copy of itself",
+                self.conformant
+            ));
+        }
+        Ok(())
+    }
+
+    fn segments(&self) -> Vec<&str> {
+        self.field_path.split('.').collect()
+    }
+
+    /// Read the targeted field out of `envelope`, if it is present AND a JSON
+    /// string. `None` means "this row is not a candidate" — a missing path, a
+    /// non-object on the way down, or a non-string leaf are all simply not the
+    /// thing this tightening retires.
+    fn read_field<'a>(&self, envelope: &'a serde_json::Value) -> Option<&'a str> {
+        let segs = self.segments();
+        let (last, parents) = segs.split_last()?;
+        let mut cur = envelope;
+        for p in parents {
+            cur = cur.as_object()?.get(*p)?;
+        }
+        cur.as_object()?.get(*last)?.as_str()
+    }
+
+    /// Does this row carry the non-conformant value at the targeted field?
+    /// **Exact byte equality** — see the module's CC 5.1 note.
+    fn is_candidate(&self, attestation_type: &str, envelope: &serde_json::Value) -> bool {
+        self.family.matches(attestation_type)
+            && self.read_field(envelope) == Some(self.non_conformant.as_str())
+    }
+
+    /// The tightened envelope: `envelope` with the targeted field set to
+    /// [`Self::conformant`] and every other byte untouched. Returns `None` if
+    /// the path is not traversable (fail-secure: never fabricate structure).
+    fn tighten_envelope(&self, envelope: &serde_json::Value) -> Option<serde_json::Value> {
+        let segs = self.segments();
+        let (last, parents) = segs.split_last()?;
+        let mut out = envelope.clone();
+        {
+            let mut cur = out.as_object_mut()?;
+            for p in parents {
+                cur = cur.get_mut(*p)?.as_object_mut()?;
+            }
+            let slot = cur.get_mut(*last)?;
+            if !slot.is_string() {
+                return None;
+            }
+            *slot = serde_json::Value::String(self.conformant.clone());
+        }
+        Some(out)
+    }
+}
+
+// ─── the report ────────────────────────────────────────────────────────────
+
+/// Why a matching row was NOT superseded. Every variant is a deliberate
+/// fail-secure refusal, not a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TighteningSkip {
+    /// The row is attested by a key this node does not sign for. A
+    /// `supersedes` from a different attester opens a SECOND CEG §6.1 chain
+    /// rather than retiring the row (rule 4: cross-attester chains compose
+    /// independently), so the substrate refuses to speak for someone else.
+    ForeignAttester,
+    /// An existing `supersedes` / `withdraws` / `recants` already names this
+    /// row. **This is the idempotence hinge**: after the first run the
+    /// original still carries the non-conformant value (it must — it is
+    /// signed), so it still MATCHES; it is the composer emitted by the first
+    /// run that keeps the second run from acting.
+    AlreadyRetired,
+    /// The row is itself a structural composer. Superseding a `supersedes` is
+    /// ambiguous under CEG §6.1 precedence — refused.
+    StructuralComposer,
+    /// The row is not federation-tier, so the federation-tier emit path cannot
+    /// produce a like-for-like replacement.
+    NonFederationTier,
+    /// The envelope could not be tightened or re-canonicalized (non-traversable
+    /// path, non-object envelope, produce-gate rejection). Never re-signed on a
+    /// guess.
+    EnvelopeNotTightenable,
+    /// The replacement row was refused by the write path (admission gate,
+    /// backend error). The original is untouched and stays live.
+    ReplacementRefused,
+    /// The replacement landed but the `supersedes` composer was refused. The
+    /// corpus is left with both rows live; a re-run resumes and emits only the
+    /// missing composer (the replacement is detected by content, not re-emitted).
+    SupersedeRefused,
+}
+
+impl TighteningSkip {
+    /// Stable token used as the [`VocabularyTighteningReport::skipped_by_reason`]
+    /// key and in structured logs.
+    #[must_use]
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::ForeignAttester => "foreign_attester",
+            Self::AlreadyRetired => "already_retired",
+            Self::StructuralComposer => "structural_composer",
+            Self::NonFederationTier => "non_federation_tier",
+            Self::EnvelopeNotTightenable => "envelope_not_tightenable",
+            Self::ReplacementRefused => "replacement_refused",
+            Self::SupersedeRefused => "supersede_refused",
+        }
+    }
+}
+
+/// What the sweep did to (or refused to do to) one matching row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "outcome")]
+pub enum TighteningOutcome {
+    /// Retired: `replacement_attestation_id` carries the conformant value and
+    /// `supersedes_attestation_id` names the original.
+    Superseded {
+        /// The freshly-signed row carrying the conformant value.
+        replacement_attestation_id: String,
+        /// The `supersedes` composer naming the original.
+        supersedes_attestation_id: String,
+        /// `true` when a conformant replacement already existed (a previous
+        /// run's replacement landed but its composer did not) and only the
+        /// missing composer was emitted this run.
+        resumed: bool,
+    },
+    /// Would be retired, but `dry_run` was set — nothing was written.
+    Planned,
+    /// Refused. See [`TighteningSkip`].
+    Skipped {
+        /// Why.
+        reason: TighteningSkip,
+        /// Free-form context (backend message, path detail). Never `None` for
+        /// the `*_refused` reasons.
+        detail: Option<String>,
+    },
+}
+
+/// Per-row line item of a sweep.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TighteningAction {
+    /// The stored row carrying the non-conformant value.
+    pub attestation_id: String,
+    /// Its `attestation_type` (so a report is readable without a second query).
+    pub attestation_type: String,
+    /// What happened.
+    pub outcome: TighteningOutcome,
+}
+
+/// v25.1.0 (CIRISPersist#582) — result of one
+/// [`run_vocabulary_tightening`] pass. Mirrors the
+/// [`MaintenanceReport`](super::types::MaintenanceReport) idiom: a plain serde
+/// struct that crosses the PyO3 FFI as a JSON string, with per-phase counts
+/// and wall-clock framing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VocabularyTighteningReport {
+    /// Echo of [`VocabularyTightening::tightening_id`].
+    pub tightening_id: String,
+    /// Echo of [`VocabularyTightening::citation`].
+    pub citation: String,
+    /// Echo of [`TighteningFamily::describe`].
+    pub family: String,
+    /// Echo of [`VocabularyTightening::field_path`].
+    pub field_path: String,
+    /// Echo of [`VocabularyTightening::non_conformant`].
+    pub non_conformant: String,
+    /// Echo of [`VocabularyTightening::conformant`].
+    pub conformant: String,
+    /// The key the sweep signs as — the only attester whose rows it may retire.
+    pub attester_key_id: String,
+    /// `true` when the sweep examined and planned but wrote nothing.
+    pub dry_run: bool,
+    /// Federation-tier attestation rows scanned.
+    pub examined: usize,
+    /// Rows in-family carrying the non-conformant value at `field_path`.
+    /// **Stays non-zero after a successful sweep** — the superseded original
+    /// keeps its bytes (it is signed), so `matched > 0` with `superseded == 0`
+    /// and `already_retired == matched` is the steady state.
+    pub matched: usize,
+    /// `supersedes` composers emitted this run.
+    pub superseded: usize,
+    /// Replacement rows emitted this run (equals `superseded` except on a
+    /// resumed run, where a replacement already existed).
+    pub replacements_emitted: usize,
+    /// Matching rows deliberately left alone.
+    pub skipped: usize,
+    /// Skip histogram keyed by [`TighteningSkip::token`]. Present (empty) even
+    /// when nothing was skipped, so a zero is a stated zero.
+    pub skipped_by_reason: BTreeMap<String, usize>,
+    /// One line per matching row.
+    pub actions: Vec<TighteningAction>,
+    /// `false` when the scan could not page past a single visibility
+    /// timestamp shared by more than [`SCAN_PAGE`] rows — the report then
+    /// covers a prefix of the corpus and says so rather than claiming
+    /// completeness.
+    pub scan_complete: bool,
+    /// Wall-clock start of the sweep.
+    pub started_at: DateTime<Utc>,
+    /// Wall-clock elapsed time, in milliseconds.
+    pub elapsed_ms: u32,
+}
+
+impl VocabularyTighteningReport {
+    /// Did this run write anything? A `false` here on a corpus that still has
+    /// `matched > 0` is the idempotent steady state, NOT a silent failure —
+    /// check [`Self::skipped_by_reason`] for the reasons.
+    #[must_use]
+    pub fn wrote_nothing(&self) -> bool {
+        self.superseded == 0 && self.replacements_emitted == 0
+    }
+
+    /// Count for one skip reason (0 when absent).
+    #[must_use]
+    pub fn skipped_count(&self, reason: TighteningSkip) -> usize {
+        self.skipped_by_reason
+            .get(reason.token())
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+// ─── the sweep ─────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t() -> VocabularyTightening {
+        VocabularyTightening::new(
+            "t1",
+            "CC x.y",
+            TighteningFamily::Exact("scores".into()),
+            "payload.wrap_algorithm",
+            "a-b-c",
+            "a_b_c",
+        )
+        .expect("valid")
+    }
+
+    #[test]
+    fn family_matching_is_exact_or_prefix() {
+        assert!(TighteningFamily::Exact("scores".into()).matches("scores"));
+        assert!(!TighteningFamily::Exact("scores".into()).matches("scores:x"));
+        assert!(TighteningFamily::Prefix("consent:".into()).matches("consent:replication:v1"));
+        assert!(!TighteningFamily::Prefix("consent:".into()).matches("consentreplication"));
+        assert!(TighteningFamily::Any.matches("anything"));
+    }
+
+    #[test]
+    fn validate_rejects_degenerate_targets() {
+        let bad = |fp: &str, from: &str, to: &str| {
+            VocabularyTightening::new("t", "c", TighteningFamily::Any, fp, from, to).is_err()
+        };
+        assert!(bad("", "a", "b"), "empty field_path");
+        assert!(bad("a..b", "a", "b"), "empty path segment");
+        assert!(bad("f", "", "b"), "empty non_conformant");
+        assert!(bad("f", "a", ""), "empty conformant");
+        assert!(bad("f", "same", "same"), "no-op tightening");
+    }
+
+    /// **CC 5.1**: the hyphenated form is NON-CONFORMANT and MUST NOT be
+    /// normalized before comparison. Folding `-` → `_` would make two distinct
+    /// wire identifiers compare equal and defeat the single-identifier rule.
+    #[test]
+    fn comparison_is_exact_never_normalized() {
+        let t = t();
+        let env = |v: &str| serde_json::json!({"payload": {"wrap_algorithm": v}});
+        assert!(t.is_candidate("scores", &env("a-b-c")));
+        // The conformant form is NOT a candidate — nothing to do.
+        assert!(!t.is_candidate("scores", &env("a_b_c")));
+        // Case and whitespace are NOT folded either.
+        assert!(!t.is_candidate("scores", &env("A-B-C")));
+        assert!(!t.is_candidate("scores", &env(" a-b-c")));
+        // Out of family.
+        assert!(!t.is_candidate("delegates_to", &env("a-b-c")));
+    }
+
+    /// The PyO3 binding takes the target as JSON, so the wire shape IS the
+    /// host contract — and the shape documented on
+    /// `PyEngine::maintenance_tighten_vocabulary` must be the shape that
+    /// actually decodes, or the capability is unreachable in practice
+    /// (the AV-77 class, one level down).
+    #[test]
+    fn target_decodes_from_the_documented_ffi_json() {
+        let json = serde_json::json!({
+            "tightening_id": "cc-5.1-key-grant-algorithm-v2-snake-case",
+            "citation": "CC 5.1 (class rule CC 3.3.2) / CIRISVerify#234",
+            "family": {"kind": "prefix", "value": "key_grant:"},
+            "field_path": "payload.wrap_algorithm",
+            "non_conformant": "x25519-mlkem768-aes256-gcm-hkdf-sha256",
+            "conformant": "x25519_mlkem768_aes256_gcm_hkdf_sha256",
+        });
+        let t: VocabularyTightening = serde_json::from_value(json).expect("documented shape");
+        t.validate().expect("valid");
+        assert_eq!(t.family, TighteningFamily::Prefix("key_grant:".into()));
+        assert!(t.family.matches("key_grant:stream_epoch:v1"));
+
+        // `any` carries no `value`, and `exact` round-trips.
+        let any: TighteningFamily =
+            serde_json::from_value(serde_json::json!({"kind": "any"})).expect("any");
+        assert_eq!(any, TighteningFamily::Any);
+        let exact = TighteningFamily::Exact("scores".into());
+        assert_eq!(
+            serde_json::to_value(&exact).unwrap(),
+            serde_json::json!({"kind": "exact", "value": "scores"})
+        );
+    }
+
+    #[test]
+    fn reads_and_tightens_only_the_targeted_leaf() {
+        let t = t();
+        let env = serde_json::json!({
+            "dimension": "d:v1",
+            "payload": {"wrap_algorithm": "a-b-c", "other": "a-b-c"},
+            "wrap_algorithm": "a-b-c",
+        });
+        assert_eq!(t.read_field(&env), Some("a-b-c"));
+        let out = t.tighten_envelope(&env).expect("traversable");
+        assert_eq!(out["payload"]["wrap_algorithm"], "a_b_c");
+        // Sibling and top-level same-named fields are untouched — a tightening
+        // rewrites ONE field, not every occurrence of a string.
+        assert_eq!(out["payload"]["other"], "a-b-c");
+        assert_eq!(out["wrap_algorithm"], "a-b-c");
+        assert_eq!(out["dimension"], "d:v1");
+    }
+
+    #[test]
+    fn non_traversable_paths_are_refused_not_fabricated() {
+        let t = t();
+        // Missing parent.
+        assert!(t.tighten_envelope(&serde_json::json!({"x": 1})).is_none());
+        // Parent is not an object.
+        assert!(t
+            .tighten_envelope(&serde_json::json!({"payload": 7}))
+            .is_none());
+        // Leaf is not a string.
+        assert!(t
+            .tighten_envelope(&serde_json::json!({"payload": {"wrap_algorithm": 7}}))
+            .is_none());
+        assert!(t
+            .read_field(&serde_json::json!({"payload": {"wrap_algorithm": 7}}))
+            .is_none());
+    }
+
+    #[test]
+    fn skip_tokens_are_stable() {
+        for (r, tok) in [
+            (TighteningSkip::ForeignAttester, "foreign_attester"),
+            (TighteningSkip::AlreadyRetired, "already_retired"),
+            (TighteningSkip::StructuralComposer, "structural_composer"),
+            (TighteningSkip::NonFederationTier, "non_federation_tier"),
+            (
+                TighteningSkip::EnvelopeNotTightenable,
+                "envelope_not_tightenable",
+            ),
+            (TighteningSkip::ReplacementRefused, "replacement_refused"),
+            (TighteningSkip::SupersedeRefused, "supersede_refused"),
+        ] {
+            assert_eq!(r.token(), tok);
+        }
+    }
+
+    /// The FIRST CALLER takes both values from `ciris_crypto` so persist can
+    /// never disagree with verify about either spelling — and the two forms
+    /// differ only by separator, the exact shape a normalizing comparison
+    /// would erase.
+    #[test]
+    fn key_grant_first_caller_pins_verifys_own_constants() {
+        let t = VocabularyTightening::key_grant_algorithm_v2(
+            "payload.wrap_algorithm",
+            TighteningFamily::Any,
+        );
+        t.validate().expect("first caller is a valid tightening");
+        assert_eq!(
+            t.conformant,
+            ciris_crypto::key_grant::KEY_GRANT_ALGORITHM_V2
+        );
+        assert_eq!(
+            t.non_conformant,
+            crate::federation::key_grant::KEY_GRANT_ALGORITHM_V2_LEGACY_HYPHENATED
+        );
+        assert!(!t.conformant.contains('-'), "CC 5.1 ratified snake_case");
+        assert!(t.non_conformant.contains('-'));
+        assert_eq!(
+            t.non_conformant.replace('-', "_"),
+            t.conformant,
+            "the two forms differ ONLY by separator — which is exactly why the \
+             sweep must never normalize before comparing"
+        );
+    }
+
+    #[test]
+    fn report_helpers_state_zeros_explicitly() {
+        let r = VocabularyTighteningReport {
+            tightening_id: "t".into(),
+            citation: "c".into(),
+            family: "any".into(),
+            field_path: "f".into(),
+            non_conformant: "a".into(),
+            conformant: "b".into(),
+            attester_key_id: "k".into(),
+            dry_run: false,
+            examined: 3,
+            matched: 0,
+            superseded: 0,
+            replacements_emitted: 0,
+            skipped: 0,
+            skipped_by_reason: BTreeMap::new(),
+            actions: Vec::new(),
+            scan_complete: true,
+            started_at: Utc::now(),
+            elapsed_ms: 0,
+        };
+        assert!(r.wrote_nothing());
+        assert_eq!(r.skipped_count(TighteningSkip::AlreadyRetired), 0);
+        // A run that did nothing is still a RUN: it round-trips as JSON with
+        // its framing intact, so a consumer can tell it from silence.
+        let j: serde_json::Value = serde_json::to_value(&r).expect("serializes");
+        assert_eq!(j["examined"], 3);
+        assert!(j.get("started_at").is_some());
+        assert!(j.get("skipped_by_reason").is_some());
+    }
+}
