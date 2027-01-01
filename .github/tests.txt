@@ -1,0 +1,2 @@
+answer#--test persons_in_rooms|not test(/postgres/)
+kernel0190#--test persons_in_rooms --test object_to_removal --test persons_and_devices|not test(/postgres/)
