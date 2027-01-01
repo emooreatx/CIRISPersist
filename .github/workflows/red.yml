@@ -1,0 +1,50 @@
+name: python on both stores
+on:
+  push:
+    branches: ['try/py-red**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+jobs:
+  wheel:
+    name: pytest, ${{ matrix.on }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: "SQLite", with: "" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: maturin develop
+        run: |
+          python -m venv .venv; source .venv/bin/activate
+          pip install -q maturin pytest
+          F="$(python3 scripts/wheel_features.py line)${{ matrix.with }}"; echo "$F"
+          maturin develop --release --features "$F"
+      - name: pytest
+        run: |
+          source .venv/bin/activate
+          CIRIS_CEG_NOT_YET=$PWD/notyet.txt timeout 1500 pytest tests/python/test_open_surface.py -v -rs || bad=1
+          echo "--- asked and not written yet"; cut -f1 notyet.txt 2>/dev/null | sort | uniq -c
+          exit ${bad:-0}
+      - name: what a call costs
+        if: always()
+        run: |
+          source .venv/bin/activate
+          [ -f .github/cost.py ] && python .github/cost.py || true
