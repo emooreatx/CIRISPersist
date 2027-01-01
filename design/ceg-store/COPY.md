@@ -11,6 +11,14 @@ For whoever runs a node. The task is CIRISPersist#1389. The code is `ceg-store/s
 - **No erasure reaches a copy.** What was erased in the store afterwards is in the copy still. So let copies go in time.
 - **Keep a copy as you keep the store.** Where the node has a software key, the key to its private content lies in it in plain.
 
+## This is the copy for servers, and not a way to hand over data on a phone
+
+A host that wants to give a person their data from a phone, or to move them to another device, **uses none of the doors on this page**:
+
+- The look at a copy holds an index of the whole store in memory, some 500 MB for 200,000 statements. A phone does not have that to spare, and a copy that nobody looked at is none to rely on.
+- A copy needs as much room again as the store.
+- It is the whole device: its private content with the key to it, where that is a software key, and what was erased since. Who hands it on hands on all of that, and a second device that starts on it is the same device twice.
+
 ## Making one
 
 ```rust
@@ -41,9 +49,17 @@ It asks for as much room as the store takes and 16 MB more, and gives an error b
 | right after the store was written | 8.1 s | 3.2 s | 352 ms | 22 MB |
 | the second and third time | 0.5 s | 173 ms and 151 ms | 2 ms and 16 ms | 22 MB |
 
-On a machine of GitHub's (NVMe, ext4), six rounds: all of it 1.0 to 1.8 s, writers waited 114 to 118 ms at the most, a read at the most 5 ms, memory 18 MB. The look took 3.2 to 3.3 s and 520 MB, the first start 2 to 3 ms.
+On machines of GitHub's (NVMe, ext4), three rounds each:
 
-**So writers wait as long as the disk takes for the logs and the index (here 377 MB), and that is the number to expect on another machine.** The first row shows what it is when the system still has the store itself to write.
+| | all | writers were held | a writer waited at the most | a read at the most | memory |
+|---|---|---|---|---|---|
+| the same volume, one machine (six rounds) | 1.0 to 1.8 s | 114 to 117 ms | 114 to 118 ms | 0.4 to 5 ms | 18 MB |
+| the same volume, another machine | 2.4 to 2.5 s | 109 to 121 ms | 252 to 297 ms | 4 to 147 ms | 19 MB |
+| another volume of the same disk, that machine | 2.0 to 2.6 s | 107 to 113 ms | 196 to 250 ms | 0.4 to 106 ms | 18 MB |
+
+The look at it took 3.2 to 3.7 s and 490 to 540 MB, the first start 2 to 7 ms. **A copy onto another disk was not measured**: no machine at hand had two.
+
+**So writers are held as long as it takes to copy the logs and the index (here 377 MB).** A write can wait longer than that, for its own sync stands behind those of the copy. The first row of the first table shows what it is when the system still has the store itself to write.
 
 ## A folder is a copy only with the file `copied`
 
