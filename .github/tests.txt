@@ -1,0 +1,2 @@
+--test removal_closes_the_room
+test(mints_beside_the_first) | test(under_its_own) | test(under_itself)
