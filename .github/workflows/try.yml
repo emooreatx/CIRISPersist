@@ -1,0 +1,42 @@
+# One command on a snapshot of a working tree. Not for keeping: what is named for a merge runs in the workflows of `ceg-store/ci/`.
+name: try
+on:
+  push:
+    branches: ['try/**']
+concurrency:
+  group: try-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  try:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [a, b, c]
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          if ! grep -q "^${{ matrix.part }})" .github/try.sh; then echo "nothing for this part"; echo NOTHING=1 >> "$GITHUB_ENV"; fi
+      - if: env.NOTHING != '1'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          rustup toolchain install 1.97.0 --profile minimal --component clippy --component rustfmt --no-self-update
+      - if: env.NOTHING != '1'
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: try-${{ matrix.part }}
+      - if: env.NOTHING != '1'
+        uses: taiki-e/install-action@nextest
+      - if: env.NOTHING != '1'
+        run: bash .github/try.sh ${{ matrix.part }}
