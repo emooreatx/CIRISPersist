@@ -1,0 +1,36 @@
+name: doors looked at again
+on:
+  push:
+    branches: ['try/tables-rev-doors**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+jobs:
+  named:
+    name: ${{ matrix.on }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: "the new store", without: " none", files: "--test rev_doors", muts: "lock_active lock_login no_place" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - name: as it is
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/${{ matrix.without }}/}"; echo "F=$F" >> "$GITHUB_ENV"
+          cargo nextest run --no-fail-fast --success-output final --features "$F" ${{ matrix.files }}
+      - name: broken on purpose
+        if: always()
+        run: |
+          for m in ${{ matrix.muts }}; do echo "=== MUT $m"; REV_MUT=$m cargo nextest run --no-fail-fast --status-level fail --final-status-level fail --failure-output never --features "$F" --test rev_doors -E "test(p10) + test(p11)" 2>&1 | grep -E "FAIL|Summary|^error" | sort -u; done; true
