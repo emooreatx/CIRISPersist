@@ -12,16 +12,18 @@ defaults:
     working-directory: ceg-store
 jobs:
   plants:
-    name: plants ${{ matrix.slice }}
+    name: plants ${{ matrix.shift }} ${{ matrix.slice }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         slice: [1, 2, 3]
+        shift: [1, 2, 3]
     env:
+      SHIFT: ${{ matrix.shift }}
       SLICE: ${{ matrix.slice }}/3
     steps:
       - uses: actions/checkout@v5
       - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
-      - run: python3 tests/store_breakages.py "$RUNNER_TEMP/broken" "copy:"
+      - run: python3 tests/store_breakages.py "$RUNNER_TEMP/broken" "copy:" "nor what only that open" "an error of the log is passed over"
