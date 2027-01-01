@@ -1,0 +1,3 @@
+--test tables_tasks --test tables_thoughts --test tables_tickets
+all()
+upsert_task update_task_status try_claim_shared_task delete_task upsert_thought update_thought_status delete_thought upsert_ticket assign_ticket update_ticket_status
