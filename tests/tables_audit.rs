@@ -1,0 +1,1089 @@
+//! The audit on the new store against the audit on SQLite (CIRISPersist#1389): the chain, its tree and heads, and the keys of the
+//! accord. Each scene runs on both. Then the same calls by chance, and after each one the same answer.
+//!
+//! A chain that SQLite wrote and that is written here in order verifies and goes on; where that was made by copying rows, the unit
+//! tests of `src/store/ceg/tables/audit.rs` copy them.
+#![cfg(all(feature = "ceg", feature = "cirisaudit", feature = "test-anchor"))]
+
+use std::fmt::Debug;
+use std::sync::Arc;
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use chrono::{DateTime, Duration, TimeZone, Utc};
+use ciris_persist::audit::sqlite::SqliteAuditBackend;
+use ciris_persist::audit::types::AuditCursor;
+use ciris_persist::audit::verify::{
+    compute_entry_hash, entry_signing_preimage, truncate_to_micros,
+};
+use ciris_persist::audit::{
+    AuditEntry, AuditFilter, AuditService, ChainVerifyOutcome, CorrelationQuery, Error,
+    GENESIS_PREV_HASH,
+};
+use ciris_persist::federation::edition2::fixture_switch::{key_record, kid, signing_key};
+use ciris_persist::federation::edition2::ingest::{put_statement, INGEST_TIER};
+use ciris_persist::federation::FederationDirectory;
+use ciris_persist::signing::LocalSigner;
+use ciris_persist::store::ceg::CegBackend;
+use ciris_persist::store::sqlite::SqliteBackend;
+use ciris_persist::store::Backend;
+use ciris_persist::ClaimResult;
+
+/// One of the two stores, with everything that a scene asks of it.
+enum Side {
+    Sqlite(Box<(SqliteBackend, SqliteAuditBackend)>),
+    Ceg(Box<CegBackend>),
+}
+
+impl Side {
+    async fn sqlite() -> Side {
+        let backend = SqliteBackend::open_in_memory().await.unwrap();
+        backend.run_migrations().await.unwrap();
+        let audit = SqliteAuditBackend::new(backend.conn_handle());
+        Side::Sqlite(Box::new((backend, audit)))
+    }
+
+    async fn ceg() -> Side {
+        Side::Ceg(Box::new(CegBackend::open_in_memory().await.unwrap()))
+    }
+
+    fn dir(&self) -> &dyn FederationDirectory {
+        match self {
+            Side::Sqlite(b) => &b.0,
+            Side::Ceg(b) => &**b,
+        }
+    }
+
+    async fn record(&self, e: AuditEntry) -> Result<(), Error> {
+        match self {
+            Side::Sqlite(b) => b.1.record_entry(e).await,
+            Side::Ceg(b) => b.record_entry(e).await,
+        }
+    }
+
+    async fn claim(
+        &self,
+        hash: [u8; 32],
+        e: AuditEntry,
+        who: String,
+    ) -> Result<ClaimResult<ciris_persist::audit::AuditEventRef>, Error> {
+        match self {
+            Side::Sqlite(b) => b.1.try_claim_event(hash, e, who).await,
+            Side::Ceg(b) => b.try_claim_event(hash, e, who).await,
+        }
+    }
+
+    async fn list(
+        &self,
+        f: AuditFilter,
+        c: Option<AuditCursor>,
+        limit: i64,
+    ) -> Result<ciris_persist::audit::AuditListPage, Error> {
+        match self {
+            Side::Sqlite(b) => b.1.list_entries(f, c, limit).await,
+            Side::Ceg(b) => b.list_entries(f, c, limit).await,
+        }
+    }
+
+    async fn verify(
+        &self,
+        t: &str,
+        from: i64,
+        to: Option<i64>,
+    ) -> Result<ciris_persist::audit::ChainVerification, Error> {
+        match self {
+            Side::Sqlite(b) => b.1.verify_chain(t, from, to).await,
+            Side::Ceg(b) => b.verify_chain(t, from, to).await,
+        }
+    }
+
+    async fn query(&self, t: &str, c: &str, q: CorrelationQuery) -> Result<Vec<AuditEntry>, Error> {
+        match self {
+            Side::Sqlite(b) => b.1.query_by_correlation_id(t, c, q).await,
+            Side::Ceg(b) => b.query_by_correlation_id(t, c, q).await,
+        }
+    }
+
+    async fn position(&self, t: &str) -> Result<ciris_persist::audit::ChainPosition, Error> {
+        match self {
+            Side::Sqlite(b) => b.1.next_chain_position(t).await,
+            Side::Ceg(b) => b.next_chain_position(t).await,
+        }
+    }
+
+    async fn sth(&self, t: &str) -> Result<Option<(u64, [u8; 32], String)>, Error> {
+        let head = match self {
+            Side::Sqlite(b) => b.1.current_sth(t).await,
+            Side::Ceg(b) => b.current_sth(t).await,
+        }?;
+        Ok(head.map(|h| (h.tree_size, h.root_hash, h.log_id)))
+    }
+
+    fn sign_heads(&self, signer: Arc<LocalSigner>) {
+        match self {
+            Side::Sqlite(b) => b.1.set_merkle_signer(Some(signer)),
+            Side::Ceg(b) => b.set_merkle_signer(Some(signer)),
+        }
+    }
+
+    async fn accord_key(&self, id: &str, key: &str) -> String {
+        let expires = Some(Utc.with_ymd_and_hms(2040, 1, 2, 3, 4, 5).unwrap());
+        let said = match self {
+            Side::Sqlite(b) => {
+                b.0.register_accord_public_key(id, key, "Ed25519", Some("d"), expires, Some("me"))
+                    .await
+            }
+            Side::Ceg(b) => {
+                b.register_accord_public_key(id, key, "Ed25519", Some("d"), expires, Some("me"))
+                    .await
+            }
+        };
+        format!("{said:?}")
+    }
+}
+
+/// The instant from which the entries are dated: a little before now, so that a key that was put now covers them.
+fn base() -> DateTime<Utc> {
+    static BASE: std::sync::OnceLock<DateTime<Utc>> = std::sync::OnceLock::new();
+    *BASE.get_or_init(|| truncate_to_micros(Utc::now()) - Duration::seconds(60))
+}
+
+/// Make the key of `seed` known to the store, as a key that covers every instant.
+async fn put_actor(side: &Side, seed: &str) {
+    put_statement(side.dir(), &key_record(seed, &["user"]), None, INGEST_TIER)
+        .await
+        .expect("the key:record lands");
+}
+
+/// An entry of `seed`, whole and signed.
+fn seal(seed: &str, mut e: AuditEntry) -> AuditEntry {
+    e.actor_id = kid(seed);
+    e.recorded_at = truncate_to_micros(e.recorded_at);
+    e.signature = String::new();
+    e.entry_hash = compute_entry_hash(&e).unwrap().to_vec();
+    let preimage = entry_signing_preimage(&e).unwrap();
+    e.signature = B64.encode(signing_key(seed).sign(&preimage).expect("composite sign"));
+    e
+}
+
+fn plain(tenant: &str, seq: i64, prev: &[u8], id: &str, at: i64) -> AuditEntry {
+    AuditEntry {
+        entry_id: id.to_owned(),
+        sequence_number: seq,
+        tenant_id: tenant.to_owned(),
+        actor_id: String::new(),
+        action_type: "act".into(),
+        subject_kind: "task".into(),
+        subject_id: format!("s{seq}"),
+        payload: serde_json::json!({ "n": seq }),
+        prev_hash: prev.to_vec(),
+        entry_hash: vec![],
+        recorded_at: base() + Duration::seconds(at),
+        signature: String::new(),
+    }
+}
+
+/// The next entry of a tenant's chain, as the side's own position says.
+async fn next(side: &Side, seed: &str, tenant: &str, id: &str, at: i64) -> AuditEntry {
+    let p = side.position(tenant).await.unwrap();
+    seal(
+        seed,
+        plain(tenant, p.next_sequence_number, &p.prev_hash, id, at),
+    )
+}
+
+fn no_filter(tenant: &str) -> AuditFilter {
+    AuditFilter {
+        tenant_id: tenant.into(),
+        action_type: None,
+        actor_id: None,
+        subject_kind: None,
+        subject_id: None,
+        recorded_after: None,
+        recorded_before: None,
+    }
+}
+
+fn kind<T>(r: &Result<T, Error>) -> &'static str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => e.kind(),
+    }
+}
+
+fn said<T: Debug>(r: Result<T, Error>) -> String {
+    match r {
+        Ok(v) => format!("ok {v:?}"),
+        Err(e) => format!("err {}", e.kind()),
+    }
+}
+
+fn signer() -> Arc<LocalSigner> {
+    ciris_persist::federation::tier_ingest::test_support::local_signer("audit-heads")
+}
+
+/// One scene run on both stores, each time on a store of its own.
+async fn on_both<F, Fut>(scene: F)
+where
+    F: Fn(Side, &'static str) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    scene(Side::sqlite().await, "sqlite").await;
+    scene(Side::ceg().await, "ceg").await;
+}
+
+/// A chain, its refusals, its lists and its walk.
+async fn the_chain(side: Side, name: &'static str) {
+    let seed = "audit-scene";
+    put_actor(&side, seed).await;
+    let genesis = side.position("t1").await.unwrap();
+    assert_eq!(
+        (genesis.next_sequence_number, genesis.prev_hash),
+        (1, GENESIS_PREV_HASH),
+        "{name}"
+    );
+    assert_eq!(
+        kind(&side.position("").await),
+        "audit_invalid_argument",
+        "{name}"
+    );
+
+    let mut all = vec![];
+    for n in 0..4 {
+        let e = next(&side, seed, "t1", &format!("e{n}"), n % 2).await;
+        side.record(e.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        all.push(e);
+    }
+    let p = side.position("t1").await.unwrap();
+    assert_eq!(
+        (p.next_sequence_number, p.prev_hash.to_vec()),
+        (5, all[3].entry_hash.clone()),
+        "{name}"
+    );
+    let v = side.verify("t1", 1, None).await.unwrap();
+    assert_eq!(
+        (v.entries_walked, v.to_sequence, v.outcome),
+        (4, 4, ChainVerifyOutcome::Ok),
+        "{name}"
+    );
+    assert_eq!(
+        side.verify("t1", 3, Some(4)).await.unwrap().entries_walked,
+        2,
+        "{name}"
+    );
+    assert_eq!(
+        side.verify("t1", 9, None).await.unwrap().entries_walked,
+        0,
+        "{name}"
+    );
+    assert_eq!(
+        side.verify("t2", 1, None).await.unwrap().to_sequence,
+        0,
+        "{name}"
+    );
+
+    // the refusals, each by its kind
+    let tamper = |f: &dyn Fn(&mut AuditEntry)| {
+        let mut e = next_unsealed(&all);
+        f(&mut e);
+        e
+    };
+    for (what, e, want) in [
+        (
+            "a gap",
+            seal(seed, plain("t1", 7, &all[3].entry_hash, "g1", 0)),
+            "audit_chain_integrity",
+        ),
+        (
+            "a wrong prev",
+            seal(seed, plain("t1", 5, &[9; 32], "g2", 0)),
+            "audit_chain_integrity",
+        ),
+        (
+            "number 0",
+            seal(seed, plain("t1", 0, &[0; 32], "g3", 0)),
+            "audit_invalid_argument",
+        ),
+        (
+            "not first",
+            seal(seed, plain("t9", 2, &[0; 32], "g4", 0)),
+            "audit_chain_integrity",
+        ),
+        (
+            "no tenant",
+            seal(seed, plain("", 1, &[0; 32], "g5", 0)),
+            "audit_invalid_argument",
+        ),
+        (
+            "a hash that is not its own",
+            tamper(&|e| e.entry_hash = vec![1; 32]),
+            "audit_chain_integrity",
+        ),
+        (
+            "a short hash",
+            tamper(&|e| e.entry_hash = vec![1; 3]),
+            "audit_invalid_argument",
+        ),
+        (
+            "a stranger's key",
+            seal(
+                "audit-stranger",
+                plain("t1", 5, &all[3].entry_hash, "g6", 0),
+            ),
+            "audit_signature",
+        ),
+        (
+            "an id that is there",
+            seal(seed, plain("t1", 5, &all[3].entry_hash, "e0", 0)),
+            "audit_conflict",
+        ),
+    ] {
+        let r = side.record(e.clone()).await;
+        assert_eq!(kind(&r), want, "{name}: {what}");
+        let r = side.claim([3; 32], e, "x".into()).await;
+        assert_ne!(kind(&r), "ok", "{name}: {what}, as a claim");
+    }
+    assert_eq!(
+        side.position("t1").await.unwrap().next_sequence_number,
+        5,
+        "{name}"
+    );
+
+    // the list: the later first, and by the id where the times are equal
+    let page = side.list(no_filter("t1"), None, 10).await.unwrap();
+    let ids: Vec<_> = page.items.iter().map(|e| e.entry_id.as_str()).collect();
+    assert_eq!(ids, ["e3", "e1", "e2", "e0"], "{name}");
+    assert!(page.next_cursor.is_none(), "{name}");
+    let first = side.list(no_filter("t1"), None, 3).await.unwrap();
+    let cursor = first.next_cursor.clone().expect("a full page has a cursor");
+    let rest = side.list(no_filter("t1"), Some(cursor), 3).await.unwrap();
+    assert_eq!(
+        rest.items
+            .iter()
+            .map(|e| e.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        ["e0"],
+        "{name}"
+    );
+    let mut f = no_filter("t1");
+    f.action_type = Some("nothing".into());
+    assert!(
+        side.list(f, None, 5).await.unwrap().items.is_empty(),
+        "{name}"
+    );
+    let mut f = no_filter("t1");
+    f.recorded_after = Some(base() + Duration::seconds(1));
+    assert_eq!(
+        side.list(f, None, 5).await.unwrap().items.len(),
+        2,
+        "{name}"
+    );
+    assert_eq!(
+        kind(&side.list(no_filter(""), None, 5).await),
+        "audit_invalid_argument",
+        "{name}"
+    );
+    assert_eq!(
+        kind(&side.list(no_filter("t1"), None, 0).await),
+        "audit_invalid_argument",
+        "{name}"
+    );
+    assert_eq!(
+        kind(&side.list(no_filter("t1"), None, 10_001).await),
+        "audit_invalid_argument",
+        "{name}"
+    );
+    let odd = AuditCursor {
+        version: "v2".into(),
+        last_ts: base(),
+        last_id: "x".into(),
+    };
+    assert_eq!(
+        kind(&side.list(no_filter("t1"), Some(odd), 5).await),
+        "audit_invalid_argument",
+        "{name}"
+    );
+    let none_yet = AuditCursor {
+        version: "v1".into(),
+        last_ts: base(),
+        last_id: String::new(),
+    };
+    assert_eq!(
+        side.list(no_filter("t1"), Some(none_yet), 10)
+            .await
+            .unwrap()
+            .items
+            .len(),
+        4,
+        "{name}"
+    );
+}
+
+/// What a tampered entry can be made of: the next entry of `all`, not signed.
+fn next_unsealed(all: &[AuditEntry]) -> AuditEntry {
+    let last = all.last().unwrap();
+    plain(
+        "t1",
+        last.sequence_number + 1,
+        &last.entry_hash,
+        "tampered",
+        0,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chain_is_the_same_on_both() {
+    on_both(the_chain).await;
+}
+
+/// A claim, and what it refuses.
+async fn the_claims(side: Side, name: &'static str) {
+    let seed = "audit-claims";
+    put_actor(&side, seed).await;
+    let e = next(&side, seed, "c1", "k0", 0).await;
+    let stored = side.claim([1; 32], e.clone(), "w".into()).await.unwrap();
+    assert!(
+        matches!(&stored, ClaimResult::Stored(r) if r.entry_id == "k0" && r.sequence_number == 1),
+        "{name}"
+    );
+    // the same claim again, also with another entry: the first stands, and nothing is written
+    let again = next(&side, seed, "c1", "k1", 1).await;
+    let claimed = side
+        .claim([1; 32], again.clone(), "w".into())
+        .await
+        .unwrap();
+    assert!(
+        matches!(&claimed, ClaimResult::AlreadyClaimed(r) if r.entry_id == "k0"),
+        "{name}"
+    );
+    assert_eq!(
+        side.position("c1").await.unwrap().next_sequence_number,
+        2,
+        "{name}"
+    );
+    // another hash, and the chain's rules
+    let stored = side.claim([2; 32], again, "w".into()).await.unwrap();
+    assert!(
+        matches!(&stored, ClaimResult::Stored(r) if r.sequence_number == 2),
+        "{name}"
+    );
+    let gap = seal(seed, plain("c1", 9, &[1; 32], "k2", 0));
+    assert_eq!(
+        kind(&side.claim([3; 32], gap, "w".into()).await),
+        "audit_chain_integrity",
+        "{name}"
+    );
+    let dup_id = next(&side, seed, "c1", "k0", 2).await;
+    assert_eq!(
+        kind(&side.claim([4; 32], dup_id, "w".into()).await),
+        "audit_conflict",
+        "{name}"
+    );
+    // an entry that was written without a claim is no claim
+    let plain_one = next(&side, seed, "c1", "k3", 2).await;
+    side.record(plain_one).await.unwrap();
+    assert_eq!(
+        side.verify("c1", 1, None).await.unwrap().outcome,
+        ChainVerifyOutcome::Ok,
+        "{name}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn claims_are_the_same_on_both() {
+    on_both(the_claims).await;
+}
+
+/// The entries of one correlation id.
+async fn correlations(side: Side, name: &'static str) {
+    let seed = "audit-corr";
+    put_actor(&side, seed).await;
+    for (n, corr) in [Some("c-a"), None, Some("c-a"), Some("c-b")]
+        .into_iter()
+        .enumerate()
+    {
+        let p = side.position("r1").await.unwrap();
+        let mut e = plain(
+            "r1",
+            p.next_sequence_number,
+            &p.prev_hash,
+            &format!("r{n}"),
+            i64::from(n as i32 % 2),
+        );
+        if let Some(c) = corr {
+            e.payload = serde_json::json!({ "correlation_id": c });
+        }
+        // a number is no text: it does not match
+        if n == 1 {
+            e.payload = serde_json::json!({ "correlation_id": 5 });
+        }
+        side.record(seal(seed, e)).await.unwrap();
+    }
+    let q = |limit| CorrelationQuery {
+        limit,
+        ..CorrelationQuery::default()
+    };
+    let ids = |v: Vec<AuditEntry>| v.into_iter().map(|e| e.entry_id).collect::<Vec<_>>();
+    assert_eq!(
+        ids(side.query("r1", "c-a", q(10)).await.unwrap()),
+        ["r2", "r0"],
+        "{name}"
+    );
+    assert_eq!(
+        ids(side.query("r1", "c-a", q(1)).await.unwrap()),
+        ["r2"],
+        "{name}"
+    );
+    assert_eq!(
+        ids(side.query("r1", "c-b", q(0)).await.unwrap()),
+        ["r3"],
+        "{name}"
+    );
+    assert!(
+        side.query("r1", "5", q(10)).await.unwrap().is_empty(),
+        "{name}"
+    );
+    assert!(
+        side.query("r1", "", q(10)).await.unwrap().is_empty(),
+        "{name}"
+    );
+    assert!(
+        side.query("other", "c-a", q(10)).await.unwrap().is_empty(),
+        "{name}"
+    );
+    assert_eq!(
+        kind(&side.query("", "c-a", q(10)).await),
+        "audit_invalid_argument",
+        "{name}"
+    );
+    // both ends count: r0 and r2 stand at the base instant, r1 (no id) one second later
+    for (start, end, want) in [
+        (Some(0), None, vec!["r2", "r0"]),
+        (Some(1), None, vec![]),
+        (None, Some(0), vec!["r2", "r0"]),
+        (None, Some(-1), vec![]),
+    ] {
+        let window = CorrelationQuery {
+            time_window_start: start.map(|s| base() + Duration::seconds(s)),
+            time_window_end: end.map(|s| base() + Duration::seconds(s)),
+            ..q(10)
+        };
+        assert_eq!(
+            ids(side.query("r1", "c-a", window).await.unwrap()),
+            want,
+            "{name} {start:?} {end:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn correlations_are_the_same_on_both() {
+    on_both(correlations).await;
+}
+
+/// The heads: none where no signer was told, then one for each entry, over a tree that both stores work out alike.
+async fn heads(side: Side, name: &'static str) {
+    let seed = "audit-heads-scene";
+    put_actor(&side, seed).await;
+    assert!(side.sth("h1").await.unwrap().is_none(), "{name}");
+    assert_eq!(
+        kind(&side.sth("").await),
+        "audit_invalid_argument",
+        "{name}"
+    );
+    // without a signer there is no leaf and no head
+    side.record(next(&side, seed, "h1", "n0", 0).await)
+        .await
+        .unwrap();
+    assert!(side.sth("h1").await.unwrap().is_none(), "{name}");
+    side.sign_heads(signer());
+    let mut roots = vec![];
+    for n in 1..=9 {
+        side.record(next(&side, seed, "h1", &format!("n{n}"), n).await)
+            .await
+            .unwrap();
+        roots.push(side.sth("h1").await.unwrap().expect("a head"));
+    }
+    let sizes: Vec<_> = roots.iter().map(|r| r.0).collect();
+    assert_eq!(sizes, [1, 2, 3, 4, 5, 6, 7, 8, 9], "{name}");
+    assert!(roots.iter().all(|r| r.2 == "tenant:h1"), "{name}");
+    // another tenant has a tree of its own
+    side.record(next(&side, seed, "h2", "m0", 0).await)
+        .await
+        .unwrap();
+    let other = side.sth("h2").await.unwrap().unwrap();
+    assert_eq!(other.0, 1, "{name}");
+    assert_ne!(other.1, roots[0].1, "{name}");
+    // a claim that was stored has a leaf, and one that was not has none
+    let e = next(&side, seed, "h2", "m1", 1).await;
+    side.claim([7; 32], e, "w".into()).await.unwrap();
+    assert_eq!(side.sth("h2").await.unwrap().unwrap().0, 2, "{name}");
+    let e = next(&side, seed, "h2", "m2", 2).await;
+    side.claim([7; 32], e, "w".into()).await.unwrap();
+    assert_eq!(side.sth("h2").await.unwrap().unwrap().0, 2, "{name}");
+    // the root of each size is worked out the same on both
+    let trace: Vec<String> = roots
+        .iter()
+        .map(|r| hex::encode(r.1))
+        .chain([hex::encode(other.1)])
+        .collect();
+    std::fs::write(
+        std::env::temp_dir().join(format!("audit_roots_{name}.txt")),
+        trace.join("\n"),
+    )
+    .ok();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn heads_are_the_same_on_both() {
+    // the entries are sealed by the same key, with the same times: the leaves and so the roots are the same
+    on_both(heads).await;
+    let of = |name: &str| {
+        std::fs::read_to_string(std::env::temp_dir().join(format!("audit_roots_{name}.txt")))
+            .unwrap()
+    };
+    let (a, b) = (of("sqlite"), of("ceg"));
+    assert_eq!(a.lines().count(), 10);
+    // the entry ids and the chain differ by their signatures' hashes only where a signature is random; the roots are over the canonical bytes
+    assert_eq!(a, b, "the roots of the trees");
+}
+
+/// Two writers that ask for the same place: one gets it, and the other is told that it lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_writers_never_get_the_same_place() {
+    let seed = "audit-race";
+    for side in [Side::sqlite().await, Side::ceg().await] {
+        let side = Arc::new(side);
+        put_actor(&side, seed).await;
+        side.record(next(&side, seed, "w", "base", 0).await)
+            .await
+            .unwrap();
+        // eight writers read the same position, and each writes its own entry there
+        let p = side.position("w").await.unwrap();
+        let mut tasks = vec![];
+        for n in 0..8 {
+            let e = seal(
+                seed,
+                plain(
+                    "w",
+                    p.next_sequence_number,
+                    &p.prev_hash,
+                    &format!("w{n}"),
+                    1,
+                ),
+            );
+            let side = side.clone();
+            tasks.push(tokio::spawn(async move {
+                if n % 2 == 0 {
+                    side.record(e).await.map(|()| "stored")
+                } else {
+                    side.claim([n; 32], e, "w".into()).await.map(|_| "claimed")
+                }
+            }));
+        }
+        let mut won = 0;
+        for t in tasks {
+            match t.await.unwrap() {
+                Ok(_) => won += 1,
+                Err(e) => assert_eq!(e.kind(), "audit_chain_integrity"),
+            }
+        }
+        assert_eq!(won, 1, "one writer gets the place");
+        assert_eq!(side.position("w").await.unwrap().next_sequence_number, 3);
+        let walk = side.verify("w", 1, None).await.unwrap();
+        assert_eq!(
+            (walk.entries_walked, walk.outcome),
+            (2, ChainVerifyOutcome::Ok)
+        );
+
+        // the same claim by eight at once: one stores, the others find it
+        let e = next(&side, seed, "w2", "same", 0).await;
+        let mut tasks = vec![];
+        for _ in 0..8 {
+            let (side, e) = (side.clone(), e.clone());
+            tasks.push(tokio::spawn(async move {
+                side.claim([9; 32], e, "w".into()).await.unwrap()
+            }));
+        }
+        let mut stored = 0;
+        for t in tasks {
+            stored += usize::from(matches!(t.await.unwrap(), ClaimResult::Stored(_)));
+        }
+        assert_eq!(stored, 1);
+    }
+}
+
+/// A chain that SQLite wrote is written here in order, verifies, and goes on, with the same tree.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_of_sqlite_goes_on_here() {
+    let (old, new, seed) = (Side::sqlite().await, Side::ceg().await, "audit-carried");
+    for s in [&old, &new] {
+        put_actor(s, seed).await;
+        s.sign_heads(signer());
+    }
+    for n in 0..6 {
+        old.record(next(&old, seed, "m", &format!("m{n}"), n).await)
+            .await
+            .unwrap();
+    }
+    // read it page by page, as a host would, and write it in order
+    let (mut got, mut cursor) = (vec![], None);
+    loop {
+        let page = old.list(no_filter("m"), cursor, 4).await.unwrap();
+        got.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    got.sort_by_key(|e| e.sequence_number);
+    assert_eq!(got.len(), 6);
+    for e in got {
+        new.record(e).await.unwrap();
+    }
+    let (a, b) = (
+        old.verify("m", 1, None).await.unwrap(),
+        new.verify("m", 1, None).await.unwrap(),
+    );
+    assert_eq!(
+        (a.outcome.clone(), a.entries_walked),
+        (ChainVerifyOutcome::Ok, 6)
+    );
+    assert_eq!(format!("{a:?}"), format!("{b:?}"));
+    assert_eq!(
+        old.position("m").await.unwrap(),
+        new.position("m").await.unwrap()
+    );
+    // and on: the next entry is made from the position that the new store gives, and the old one takes it too
+    let e = next(&new, seed, "m", "m6", 6).await;
+    new.record(e.clone()).await.unwrap();
+    old.record(e).await.unwrap();
+    assert_eq!(new.verify("m", 1, None).await.unwrap().entries_walked, 7);
+    assert_eq!(
+        old.sth("m").await.unwrap().unwrap().1,
+        new.sth("m").await.unwrap().unwrap().1
+    );
+}
+
+/// What was written is there after the store was closed and opened again, and the chain goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chain_is_there_after_a_reopen() {
+    let (folder, seed) = (tempfile::tempdir().unwrap(), "audit-reopen");
+    let path = folder.path().join("store");
+    let expected;
+    {
+        let side = Side::Ceg(Box::new(CegBackend::open(&path).await.unwrap()));
+        put_actor(&side, seed).await;
+        side.sign_heads(signer());
+        for n in 0..3 {
+            side.record(next(&side, seed, "o", &format!("o{n}"), n).await)
+                .await
+                .unwrap();
+        }
+        let e = next(&side, seed, "o", "o3", 3).await;
+        side.claim([5; 32], e, "w".into()).await.unwrap();
+        expected = (
+            side.position("o").await.unwrap(),
+            side.sth("o").await.unwrap(),
+        );
+        assert_eq!(side.accord_key("k", "AAAA").await, "Ok(Registered)");
+    }
+    let side = Side::Ceg(Box::new(CegBackend::open(&path).await.unwrap()));
+    assert_eq!(
+        (
+            side.position("o").await.unwrap(),
+            side.sth("o").await.unwrap()
+        ),
+        expected
+    );
+    assert_eq!(side.verify("o", 1, None).await.unwrap().entries_walked, 4);
+    // the claim is still a claim
+    let e = next(&side, seed, "o", "o4", 4).await;
+    assert!(
+        matches!(side.claim([5; 32], e, "w".into()).await.unwrap(), ClaimResult::AlreadyClaimed(r) if r.entry_id == "o3")
+    );
+    assert_eq!(side.accord_key("k", "AAAA").await, "Ok(AlreadyRegistered)");
+    side.sign_heads(signer());
+    side.record(next(&side, seed, "o", "o5", 5).await)
+        .await
+        .unwrap();
+    assert_eq!(side.sth("o").await.unwrap().unwrap().0, 5);
+}
+
+/// More entries than a page are walked, and the walk breaks where the chain does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_chain_is_walked_in_pages() {
+    let (side, seed) = (Side::ceg().await, "audit-long");
+    put_actor(&side, seed).await;
+    for n in 0..300 {
+        side.record(next(&side, seed, "long", &format!("l{n}"), n % 7).await)
+            .await
+            .unwrap();
+    }
+    let v = side.verify("long", 1, None).await.unwrap();
+    assert_eq!(
+        (v.entries_walked, v.to_sequence, v.outcome),
+        (300, 300, ChainVerifyOutcome::Ok)
+    );
+    let v = side.verify("long", 250, Some(290)).await.unwrap();
+    assert_eq!((v.entries_walked, v.outcome), (41, ChainVerifyOutcome::Ok));
+}
+
+/// The keys of the accord: a key, the same again, and another with the same name.
+#[tokio::test(flavor = "multi_thread")]
+async fn accord_keys_are_the_same_on_both() {
+    let mut said = vec![];
+    for side in [Side::sqlite().await, Side::ceg().await] {
+        let mut this = vec![];
+        for (id, key) in [
+            ("a", "AAAA"),
+            ("a", "AAAA"),
+            ("a", "BBBB"),
+            ("b", "BBBB"),
+            ("", ""),
+            ("a", "AAAA"),
+        ] {
+            this.push(side.accord_key(id, key).await);
+        }
+        said.push(this);
+    }
+    assert_eq!(said[0], said[1]);
+    assert_eq!(said[0][0], "Ok(Registered)");
+    assert!(said[0][2].contains("RotationCollision"));
+}
+
+// ---- the same calls by chance
+
+struct Chance(u64);
+
+impl Chance {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn pick<'a, T>(&mut self, of: &'a [T]) -> &'a T {
+        &of[self.below(of.len())]
+    }
+
+    fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+}
+
+const TENANTS: [&str; 3] = ["ta", "tb", ""];
+const IDS: [&str; 10] = ["i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9"];
+
+/// An entry to try: mostly the next one of a chain, often something that is wrong in one way.
+async fn candidate(chance: &mut Chance, side: &Side) -> AuditEntry {
+    let tenant = *chance.pick(&TENANTS[..2]);
+    let p = side.position(tenant).await.unwrap();
+    let mut e = plain(
+        tenant,
+        p.next_sequence_number,
+        &p.prev_hash,
+        chance.pick(&IDS),
+        chance.below(4) as i64,
+    );
+    e.action_type = chance.pick(&["act", "other"]).to_string();
+    e.subject_kind = chance.pick(&["task", "thought"]).to_string();
+    e.subject_id = chance.pick(&["s1", "s2"]).to_string();
+    if chance.one_in(2) {
+        e.payload = serde_json::json!({ "correlation_id": chance.pick(&["c1", "c2", "c3"]) });
+    }
+    let seed = if chance.one_in(12) {
+        "chance-stranger"
+    } else {
+        "chance-actor"
+    };
+    match chance.below(14) {
+        0 => e.sequence_number += 1,
+        1 => e.sequence_number = (e.sequence_number - 1).max(0),
+        2 => e.prev_hash = vec![3; 32],
+        3 => e.tenant_id = TENANTS[2].into(),
+        _ => {}
+    }
+    let mut e = seal(seed, e);
+    match chance.below(16) {
+        0 => e.entry_hash = vec![8; 32],
+        1 => e.signature = B64.encode([1u8; 64]),
+        2 => e.entry_hash.truncate(5),
+        3 => e.prev_hash.truncate(5),
+        _ => {}
+    }
+    e
+}
+
+async fn a_step(
+    chance: &mut Chance,
+    sides: [&Side; 2],
+    cursor: &mut Option<AuditCursor>,
+) -> String {
+    macro_rules! both {
+        (|$s:ident: &Side| $e:expr) => {{
+            let a = {
+                let $s = sides[0];
+                $e.await
+            };
+            let b = {
+                let $s = sides[1];
+                $e.await
+            };
+            (a, b)
+        }};
+    }
+    let (what, a, b): (String, String, String) = match chance.below(20) {
+        0..=6 => {
+            let e = candidate(chance, sides[0]).await;
+            let (a, b) = both!(|s: &Side| s.record(e.clone()));
+            (
+                format!("record {} {}", e.tenant_id, e.sequence_number),
+                said(a),
+                said(b),
+            )
+        }
+        7..=9 => {
+            let e = candidate(chance, sides[0]).await;
+            let hash = [chance.below(4) as u8; 32];
+            let (a, b) = both!(|s: &Side| s.claim(hash, e.clone(), "x".into()));
+            (format!("claim {hash:?}"), said(a), said(b))
+        }
+        10..=12 => {
+            let mut f = no_filter(chance.pick(&TENANTS));
+            if chance.one_in(3) {
+                f.action_type = Some(chance.pick(&["act", "other"]).to_string());
+            }
+            if chance.one_in(4) {
+                f.subject_id = Some(chance.pick(&["s1", "s2", "s3"]).to_string());
+            }
+            if chance.one_in(5) {
+                f.subject_kind = Some("task".into());
+            }
+            if chance.one_in(5) {
+                f.actor_id = Some(kid("chance-actor"));
+            }
+            if chance.one_in(3) {
+                f.recorded_after = Some(base() + Duration::seconds(chance.below(4) as i64));
+            }
+            if chance.one_in(3) {
+                f.recorded_before = Some(base() + Duration::seconds(chance.below(4) as i64));
+            }
+            let limit = *chance.pick(&[1, 2, 3, 5, 100, 0, 10_001]);
+            let use_cursor = match chance.below(4) {
+                0 => cursor.clone(),
+                1 => Some(AuditCursor {
+                    version: chance.pick(&["v1", "v1", "v2"]).to_string(),
+                    last_ts: base() + Duration::seconds(chance.below(4) as i64),
+                    last_id: chance.pick(&["", "i3", "i5", "zz"]).to_string(),
+                }),
+                _ => None,
+            };
+            let (a, b) = both!(|s: &Side| s.list(f.clone(), use_cursor.clone(), limit));
+            if let (Ok(page), true) = (&a, chance.one_in(2)) {
+                *cursor = page.next_cursor.clone();
+            }
+            (format!("list {f:?} {limit}"), said(a), said(b))
+        }
+        13..=14 => {
+            let t = *chance.pick(&TENANTS);
+            let from = chance.below(6) as i64;
+            let to = [None, Some(from + chance.below(4) as i64), Some(from - 1)][chance.below(3)];
+            let (a, b) = both!(|s: &Side| s.verify(t, from, to));
+            (format!("verify {t} {from} {to:?}"), said(a), said(b))
+        }
+        15..=16 => {
+            let (t, c) = (
+                *chance.pick(&TENANTS),
+                *chance.pick(&["c1", "c2", "c4", ""]),
+            );
+            let q = CorrelationQuery {
+                time_window_start: chance
+                    .one_in(3)
+                    .then(|| base() + Duration::seconds(chance.below(4) as i64)),
+                time_window_end: chance
+                    .one_in(3)
+                    .then(|| base() + Duration::seconds(chance.below(4) as i64)),
+                limit: *chance.pick(&[0, 1, 2, 50, 5000]),
+            };
+            let (a, b) = both!(|s: &Side| s.query(t, c, CorrelationQuery { ..clone_q(&q) }));
+            (format!("query {t} {c} {q:?}"), said(a), said(b))
+        }
+        17 => {
+            let t = *chance.pick(&TENANTS);
+            let (a, b) = both!(|s: &Side| s.position(t));
+            (format!("position {t}"), said(a), said(b))
+        }
+        18 => {
+            let t = *chance.pick(&TENANTS);
+            let (a, b) = both!(|s: &Side| s.sth(t));
+            (format!("sth {t}"), said(a), said(b))
+        }
+        _ => {
+            let (id, key) = (
+                *chance.pick(&["k1", "k2", ""]),
+                *chance.pick(&["AAAA", "BBBB"]),
+            );
+            let (a, b) = both!(|s: &Side| s.accord_key(id, key));
+            (format!("key {id} {key}"), a, b)
+        }
+    };
+    assert_eq!(a, b, "{what}");
+    what
+}
+
+fn clone_q(q: &CorrelationQuery) -> CorrelationQuery {
+    CorrelationQuery {
+        time_window_start: q.time_window_start,
+        time_window_end: q.time_window_end,
+        limit: q.limit,
+    }
+}
+
+async fn by_chance(seed: u64, steps: usize) {
+    let (old, new) = (Side::sqlite().await, Side::ceg().await);
+    for s in [&old, &new] {
+        put_actor(s, "chance-actor").await;
+        s.sign_heads(signer());
+    }
+    let (mut chance, mut cursor) = (Chance(seed), None);
+    let mut done = std::collections::BTreeMap::<String, usize>::new();
+    for _ in 0..steps {
+        let what = a_step(&mut chance, [&old, &new], &mut cursor).await;
+        *done
+            .entry(what.split(' ').next().unwrap().to_owned())
+            .or_default() += 1;
+    }
+    // every kind of call was made, and the chains of both are whole
+    assert_eq!(done.len(), 8, "{done:?}");
+    for t in ["ta", "tb"] {
+        let (a, b) = (
+            old.verify(t, 1, None).await.unwrap(),
+            new.verify(t, 1, None).await.unwrap(),
+        );
+        assert_eq!(a.outcome, ChainVerifyOutcome::Ok);
+        assert_eq!(format!("{a:?}"), format!("{b:?}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_calls_by_chance_1() {
+    by_chance(0x9E37_79B9_7F4A_7C15, 400).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_calls_by_chance_2() {
+    by_chance(0xD1B5_4A32_D192_ED03, 400).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_calls_by_chance_3() {
+    by_chance(0x1234_5678_9ABC_DEF1, 400).await;
+}
