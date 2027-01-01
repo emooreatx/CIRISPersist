@@ -1,0 +1,37 @@
+name: records of a host
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  named:
+    name: probes
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: probes
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ ceg ceg-under-test/}"
+          cat .github/probe_grants.rs >> tests/persons_in_rooms.rs
+          cat .github/probe_leaves.rs >> tests/blob_gate_private_room.rs
+          python3 .github/dbg.py
+          cargo test --no-fail-fast --features "$F" --test ask_occurrence_withdrawals --test persons_in_rooms --test blob_gate_private_room -- --nocapture withdrawal zz_probe seat_that_names 2>&1 | tee out | grep -E "^(error|warning: unused)|PROBE|DBG|panicked|^test |test result" -A4
+          cat .github/fn.patch | git apply -R
+          echo "== with the function back"
+          cargo test --no-fail-fast --features "$F" --test ask_occurrence_withdrawals -- withdrawal 2>&1 | grep -E "^error|panicked|^test |test result" -A3
