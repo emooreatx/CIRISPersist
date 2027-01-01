@@ -1,0 +1,385 @@
+//! v53.0.0 (CIRISPersist#975, **CC 2.4** "The row-type slot is closed") — the
+//! `attestation_type` allowlist.
+//!
+//! `attestation_type` was free text: V004 has no CHECK, `attestation_type::ALL`
+//! was read only by a test, and [`DimensionAdmissionPolicy::check`] returned
+//! `Ok` for every non-`scores` type. The absence of a check is not a gate.
+//!
+//! CC 2.4 closes the slot: a row's type is one of the five structural types
+//! (`scores`, `delegates_to`, `supersedes`, `withdraws`, `recants`) or a
+//! whole-string, byte-exact match for a registered **carrier**; anything else
+//! is refused `attestation_type_unregistered`. rc7 registers no carrier (the
+//! two rc6 carriers became rows on the five, CIRISConstitution#141/#143), so
+//! the slot is the five; the rc6 carriers are retired
+//! ([`registry::RETIRED_CARRIER_STEMS`], v55 slices A and B). The set is read
+//! from the vendored
+//! registry's `_meta.row_types` ([`registry::row_types`],
+//! [`registry::carrier_row_type`]) and from nothing in this tree.
+//!
+//! # What v53 enforces, and what it reports
+//!
+//! - **Carrier shape — ENFORCED.** A carrier row is a self-attestation whose
+//!   envelope `kind` is the carrier's and which carries no claim member
+//!   (`dimension`, `score`, `confidence`, `weight`, `subject_key_ids`). Every
+//!   emitter of a carrier (persist's blob doors and key-grant sets) already
+//!   writes that shape, and no other repo emits a carrier.
+//! - **The allowlist — REPORTED** ([`ROW_TYPE_ENFORCEMENT`] = `Report`). An
+//!   unregistered type is admitted, counted per stem
+//!   (`persist_attestation_type_unregistered_total{type_stem}`), and logged.
+//!   Production holds 1,060 `consent`-typed rows from 578 authors
+//!   (CIRISServer#713); a node re-authors its own as `scores` on its first boot
+//!   of server 0.5.219+, and CC asks that no release a server consumes refuse
+//!   them before that has rolled out. Server 0.5.220 consumes v53.
+//! - **The dimension gate on the four composers (CC 2.4 ask 3) — REPORTED**
+//!   under the same switch ([`DimensionAdmissionPolicy::check`]).
+//! - **Held rows of an unregistered type** are reported by
+//!   `row_type_report`; never deleted. Under `Enforce` the two serve reads
+//!   (`list_attestations_since`, `list_attestation_log`) leave them out
+//!   ([`serve_filter_sql`]).
+//! - **A RETIRED carrier is refused and never served — ENFORCED, whatever
+//!   the mode** (v55.0.0, CIRISPersist#989; [`registry::RETIRED_CARRIER_STEMS`]). The
+//!   Report mode exists for types a host still writes while it moves (the
+//!   Server's `consent` rows); a retired carrier has no emitter left anywhere
+//!   — persist was its only one (CIRISEdge's audit on #975), and persist now
+//!   writes the holding claim — so there is nothing to wait for. A held row
+//!   of one stays stored and reported, "neither served nor replicated, and …
+//!   not deleted" (CC 2.4).
+//!
+//! A later release flips [`ROW_TYPE_ENFORCEMENT`] to `Enforce` — one constant,
+//! fleet-wide, never a per-node setting (two nodes disagreeing about which rows
+//! exist is a partition) — once the report door reads zero admissions under
+//! the switch across the fleet.
+//!
+//! [`DimensionAdmissionPolicy::check`]: super::admission::DimensionAdmissionPolicy::check
+
+use super::namespace::registry::{self, CarrierRowType};
+use super::{Attestation, Error, FederationDirectory};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// Whether an unregistered row type is refused or only reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowTypeEnforcement {
+    /// Admitted, counted per stem, logged. v53's setting.
+    Report,
+    /// Refused `attestation_type_unregistered`; held rows left out of the
+    /// serve reads.
+    Enforce,
+}
+
+impl RowTypeEnforcement {
+    /// The stable token (`report` / `enforce`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Report => "report",
+            Self::Enforce => "enforce",
+        }
+    }
+}
+
+/// The fleet's setting. See the module doc for why v53 ships `Report`, and
+/// for what a later release reads before flipping it.
+pub const ROW_TYPE_ENFORCEMENT: RowTypeEnforcement = RowTypeEnforcement::Report;
+
+#[cfg(test)]
+tokio::task_local! {
+    static ENFORCEMENT_OVERRIDE: RowTypeEnforcement;
+}
+
+/// The enforcement in force for the current task: [`ROW_TYPE_ENFORCEMENT`],
+/// or (tests only) the mode a witness scoped with [`with_enforcement`].
+#[must_use]
+pub fn enforcement() -> RowTypeEnforcement {
+    #[cfg(test)]
+    if let Ok(mode) = ENFORCEMENT_OVERRIDE.try_with(|m| *m) {
+        return mode;
+    }
+    ROW_TYPE_ENFORCEMENT
+}
+
+/// Run `fut` with `mode` in force — how a witness measures the refusing
+/// branch the shipped constant does not take. Task-scoped, so concurrent
+/// tests in one process do not see each other's mode.
+#[cfg(test)]
+pub async fn with_enforcement<F: std::future::Future>(
+    mode: RowTypeEnforcement,
+    fut: F,
+) -> F::Output {
+    ENFORCEMENT_OVERRIDE.scope(mode, fut).await
+}
+
+/// The retired carrier stem `attestation_type` falls under, if any.
+#[must_use]
+pub fn retired_carrier(attestation_type: &str) -> Option<&'static str> {
+    registry::RETIRED_CARRIER_STEMS
+        .iter()
+        .find(|(entry, how, _)| how.matches(entry, attestation_type))
+        .map(|(entry, _, _)| *entry)
+}
+
+/// What the closed slot makes of a row type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowTypeClass {
+    /// One of the five.
+    Structural,
+    /// A registered carrier.
+    Carrier(&'static CarrierRowType),
+    /// Neither.
+    Unregistered,
+}
+
+fn row_types() -> &'static registry::RowTypes {
+    registry::row_types().expect(
+        "the vendored registry carries `_meta.row_types` (CC 2.4, rc6) — a re-vendor that drops \
+         it removes the row-type gate's only source",
+    )
+}
+
+/// Classify `attestation_type` against the vendored `_meta.row_types`:
+/// byte-exact, whole-string.
+#[must_use]
+pub fn classify(attestation_type: &str) -> RowTypeClass {
+    if row_types().structural.iter().any(|s| s == attestation_type) {
+        return RowTypeClass::Structural;
+    }
+    match registry::carrier_row_type(attestation_type) {
+        Some(c) => RowTypeClass::Carrier(c),
+        None => RowTypeClass::Unregistered,
+    }
+}
+
+/// Is `attestation_type` in the closed set?
+#[must_use]
+pub fn is_registered(attestation_type: &str) -> bool {
+    classify(attestation_type) != RowTypeClass::Unregistered
+}
+
+/// The part of the carrier shape a row broke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CarrierShapeViolation {
+    /// `attesting_key_id != attested_key_id`.
+    NotSelfAttested,
+    /// The envelope `kind` is absent or is not the carrier's.
+    KindDisagrees,
+    /// The envelope carries a `dimension`.
+    CarriesDimension,
+    /// The envelope carries a `score`.
+    CarriesScore,
+    /// The envelope carries a `confidence`.
+    CarriesConfidence,
+    /// The row carries a `weight`.
+    CarriesWeight,
+    /// `subject_key_ids` is not empty.
+    CarriesSubjects,
+}
+
+impl CarrierShapeViolation {
+    /// The stable reason token.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotSelfAttested => "carrier_not_self_attested",
+            Self::KindDisagrees => "carrier_kind_disagrees",
+            Self::CarriesDimension => "carrier_carries_dimension",
+            Self::CarriesScore => "carrier_carries_score",
+            Self::CarriesConfidence => "carrier_carries_confidence",
+            Self::CarriesWeight => "carrier_carries_weight",
+            Self::CarriesSubjects => "carrier_carries_subjects",
+        }
+    }
+}
+
+/// The carrier shape (CC 2.4): which part, if any, `row` breaks.
+#[must_use]
+pub fn carrier_shape_violation(
+    row: &Attestation,
+    carrier: &CarrierRowType,
+) -> Option<CarrierShapeViolation> {
+    use crate::federation::envelope::paths;
+    let env = &row.attestation_envelope;
+    if row.attesting_key_id != row.attested_key_id {
+        return Some(CarrierShapeViolation::NotSelfAttested);
+    }
+    if env.get("kind").and_then(|k| k.as_str()) != Some(carrier.kind.as_str()) {
+        return Some(CarrierShapeViolation::KindDisagrees);
+    }
+    if env.get(paths::DIMENSION).is_some() {
+        return Some(CarrierShapeViolation::CarriesDimension);
+    }
+    if env.get("score").is_some() {
+        return Some(CarrierShapeViolation::CarriesScore);
+    }
+    if env.get("confidence").is_some() {
+        return Some(CarrierShapeViolation::CarriesConfidence);
+    }
+    if row.weight.is_some() {
+        return Some(CarrierShapeViolation::CarriesWeight);
+    }
+    if !row.subject_key_ids.is_empty() {
+        return Some(CarrierShapeViolation::CarriesSubjects);
+    }
+    None
+}
+
+fn unregistered(attestation_type: &str) -> Error {
+    Error::AttestationTypeUnregistered {
+        attestation_type: attestation_type.to_owned(),
+        reason: ATTESTATION_TYPE_UNREGISTERED,
+    }
+}
+
+/// CC's refusal token. Pinned against `_meta.row_types.refusal` by a witness.
+pub const ATTESTATION_TYPE_UNREGISTERED: &str = "attestation_type_unregistered";
+
+/// The row-type gate as a pure function of `row` — no counter, no log. For a
+/// door that re-asks a row another door already admitted and counted (the
+/// promotion door, the emit mint).
+///
+/// # Errors
+///
+/// [`Error::CarrierRowMalformed`] for a carrier of the wrong shape (always);
+/// [`Error::AttestationTypeUnregistered`] for an unregistered type under
+/// [`RowTypeEnforcement::Enforce`], and for a RETIRED carrier
+/// ([`registry::RETIRED_CARRIER_STEMS`]) under either mode.
+pub fn check_row_type(row: &Attestation) -> Result<RowTypeClass, Error> {
+    let class = classify(&row.attestation_type);
+    match class {
+        RowTypeClass::Structural => {}
+        RowTypeClass::Carrier(c) => {
+            if let Some(v) = carrier_shape_violation(row, c) {
+                return Err(Error::CarrierRowMalformed {
+                    attestation_type: row.attestation_type.clone(),
+                    reason: v.as_str(),
+                });
+            }
+        }
+        RowTypeClass::Unregistered => {
+            if enforcement() == RowTypeEnforcement::Enforce
+                || retired_carrier(&row.attestation_type).is_some()
+            {
+                return Err(unregistered(&row.attestation_type));
+            }
+        }
+    }
+    Ok(class)
+}
+
+/// The metric label for `attestation_type`: its family stem (through the first
+/// `:`), at most [`STEM_LABEL_MAX`] characters, control characters replaced.
+/// A label is never the raw type: a peer chooses it.
+#[must_use]
+pub fn type_stem(attestation_type: &str) -> String {
+    registry::family_stem(attestation_type)
+        .chars()
+        .take(STEM_LABEL_MAX)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// Longest metric label kept.
+pub const STEM_LABEL_MAX: usize = 64;
+/// Most distinct stems counted; the rest share [`OVERFLOW_STEM`]. A peer
+/// chooses the type, so the label set must be bounded.
+pub const MAX_COUNTED_STEMS: usize = 64;
+/// The label beyond [`MAX_COUNTED_STEMS`].
+pub const OVERFLOW_STEM: &str = "_other";
+
+fn bump(map: &Mutex<BTreeMap<String, u64>>, label: String) {
+    let mut m = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = if m.contains_key(&label) || m.len() < MAX_COUNTED_STEMS {
+        label
+    } else {
+        OVERFLOW_STEM.to_owned()
+    };
+    *m.entry(key).or_insert(0) += 1;
+}
+
+static COMPOSER_DIMENSION_WOULD_REFUSE: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+/// CC 2.4 ask 3 under `Report`: a composer row (`delegates_to`, `supersedes`,
+/// `withdraws`, `recants`) whose `dimension` the scores-row dimension gate
+/// refuses was admitted. Counted by `{attestation_type}:{refusal kind}` (both
+/// closed sets, so the label set is bounded) and logged.
+pub(crate) fn record_composer_dimension_would_refuse(
+    attestation_type: &str,
+    dimension: &str,
+    refusal: &Error,
+) {
+    let label = format!("{}:{}", type_stem(attestation_type), refusal.kind());
+    bump(&COMPOSER_DIMENSION_WOULD_REFUSE, label.clone());
+    tracing::warn!(
+        metric = "persist_composer_dimension_would_refuse_total",
+        label = %label,
+        dimension = ?dimension,
+        error = %refusal,
+        "admitted a composer row whose dimension the scores dimension gate refuses (CC 2.4 ask 3; \
+         CIRISPersist#975 reports it in this release and refuses it once enforcement flips)"
+    );
+}
+
+/// **The row's family, in either form** — the one classifier every
+/// family-keyed reader and gate asks: the envelope `dimension` of a `scores`
+/// row (CC 2.4's shape), else the `attestation_type` itself (the type-slot
+/// shape rows already held were written in, which `ROW_TYPE_ENFORCEMENT =
+/// Report` still admits). Both shapes resolve identically, so an emitter can
+/// move to `scores` without its subject's band changing — and without the row
+/// slipping past a gate that names its family.
+///
+/// v61.1.0 (CIRISPersist#1174) — four admission gates keyed on the type slot
+/// (or a dimension prefix) alone, so a `scores` row met none of them: the
+/// `health:liveness:` self-emission ban, the `hard_case:` emitter rule, the
+/// CC 3.4.3 substrate self-report attester, and `trace_summary:`. Each now
+/// asks this function (or [`claim_token_of`] where the door holds no row
+/// yet), so both forms meet the same gate. A composer's verb is its token,
+/// which names no family: a `dimension` label on a composer is the dimension
+/// gate's to judge under the CC 2.4 ask 3 Report latch, not these gates'.
+#[must_use]
+pub fn claim_token(row: &Attestation) -> Option<&str> {
+    claim_token_of(
+        &row.attestation_type,
+        super::admission::envelope_dimension(&row.attestation_envelope),
+    )
+}
+
+/// [`claim_token`] over a row's two parts, for a door that holds them before
+/// there is a row (the local write).
+#[must_use]
+pub fn claim_token_of<'a>(
+    attestation_type: &'a str,
+    dimension: Option<&'a str>,
+) -> Option<&'a str> {
+    if attestation_type == crate::federation::types::attestation_type::SCORES {
+        dimension
+    } else {
+        Some(attestation_type)
+    }
+}
+
+// ── the serve filter ─────────────────────────────────────────────────
+
+/// The SQL dialect a predicate is rendered for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SqlDialect {
+    /// SQLite: carriers as `GLOB` (case-sensitive, whole-string).
+    Sqlite,
+    /// PostgreSQL: carriers as an anchored `~` regular expression.
+    Postgres,
+}
+
+// ── the report door ──────────────────────────────────────────────────
+
+/// One stored `attestation_type` and how many rows carry it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AttestationTypeCount {
+    /// The type, verbatim.
+    pub attestation_type: String,
+    /// Rows of that type, every tier.
+    pub count: u64,
+    /// Earliest `asserted_at`.
+    pub oldest: chrono::DateTime<chrono::Utc>,
+    /// Latest `asserted_at`.
+    pub newest: chrono::DateTime<chrono::Utc>,
+}
