@@ -1,0 +1,2 @@
+--lib --test ceg_agent_cuts --test ceg_agent_damage --test ceg_door_cuts --test ceg_last_cuts --test ceg_read_cuts --test ceg_lost_key --test ceg_lost_keys
+(all() - test(no_read_is_forgotten) - test(by_chance)) & (test(store::ceg) | test(maintenance) | test(secrets) | kind(test))
