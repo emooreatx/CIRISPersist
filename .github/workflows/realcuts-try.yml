@@ -1,0 +1,21 @@
+name: power cuts under real file systems, a try
+permissions: {contents: read}
+concurrency: {group: 'rc-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  try:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - run: ./prepare.sh
+    - name: f2fs and its second cut
+      run: |
+        set +e
+        sudo ./real-cuts run volume=f2fs-nodiscard seeds=1 cuts=1500 second=0 minutes=3 explain=1 workers=1 beside=0 2>&1 | tail -260
+        for v in f2fs f2fs-strict ext4 ext4-writeback xfs btrfs; do
+        sudo ./real-cuts run volume=$v work=files seeds=1..13 cuts=400 second=3 minutes=4 2>&1 | tail -30; done
+        true
