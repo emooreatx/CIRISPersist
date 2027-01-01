@@ -476,6 +476,7 @@ impl CegBackend {
             };
             let store = s.store;
             let (id, _) = find(store, &names, mark.map(|m| m.store))?;
+            step("what is deleted is found");
             let had_file = if crate::encrypted_kv::bad("keep_file") {
                 false
             } else {

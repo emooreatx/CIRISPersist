@@ -1487,23 +1487,38 @@ mod in_the_store {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_open_and_a_deletion_wait_for_each_other() {
-        for round in 0..12 {
-            let home = tempfile::tempdir().unwrap();
-            let (_, pairs) = with_a_file(home.path(), 200).await;
-            let path = home.path().join("rooms.db");
-            let engine = Arc::new(on_ceg(home.path().join("store")).await);
-            let opens = {
-                let (engine, path) = (engine.clone(), path.clone());
-                tokio::spawn(async move { engine.open_mls_state(&path).await.map(drop) })
-            };
-            tokio::time::sleep(std::time::Duration::from_millis(round)).await;
-            assert!(engine.delete_mls_state(&path).await.unwrap());
-            opens.await.unwrap().unwrap();
-            let left = all(&open(&engine, &path).await).await;
-            assert!(left.is_empty(), "{} of {}", left.len(), pairs.len());
-        }
+    /// The open comes when the deletion has looked and has not deleted yet. What it would take over then would stay.
+    #[test]
+    fn an_open_waits_for_a_deletion() {
+        let rt = || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let (home, first) = (tempfile::tempdir().unwrap(), rt());
+        first.block_on(with_a_file(home.path(), 50));
+        let path = home.path().join("rooms.db");
+        let engine = Arc::new(first.block_on(on_ceg(home.path().join("store"))));
+        let opens = Arc::new(Mutex::new(None));
+        let at_the_point = (opens.clone(), engine.clone(), path.clone());
+        at_each_point(move |at| {
+            if at == "what is deleted is found" {
+                let (engine, path) = (at_the_point.1.clone(), at_the_point.2.clone());
+                let open = std::thread::spawn(move || {
+                    let opened = rt().block_on(engine.open_mls_state(&path));
+                    opened.map(drop).map_err(|e| e.to_string())
+                });
+                *at_the_point.0.lock().unwrap() = Some(open);
+                std::thread::sleep(std::time::Duration::from_millis(700));
+            }
+        });
+        assert!(here(engine.delete_mls_state(&path)).unwrap());
+        at_each_point(|_| ());
+        let open = opens.lock().unwrap().take().expect("it came by the point");
+        assert_eq!(open.join().unwrap(), Ok(()));
+        let left = first.block_on(async { all(&super::open(&engine, &path).await).await });
+        assert!(left.is_empty(), "{} are left", left.len());
     }
 
     /// What is refused is whole behind it: the file and the pairs.
@@ -1985,10 +2000,7 @@ const MUTANTS: &[(&str, &str)] = &[
         "in_the_store::an_address_in_memory_is_gone_at_the_next_open",
     ),
     ("none", "in_the_store::an_index_that_lacks_a_line_is_found"),
-    (
-        "none",
-        "in_the_store::an_open_and_a_deletion_wait_for_each_other",
-    ),
+    ("none", "in_the_store::an_open_waits_for_a_deletion"),
     ("none", "in_the_store::nothing_is_left_beside_the_file"),
     ("none", "in_the_store::one_way_leads_to_one_store"),
     (
@@ -2008,7 +2020,7 @@ const MUTANTS: &[(&str, &str)] = &[
     ),
     (
         "no_one_in_delete",
-        "in_the_store::an_open_and_a_deletion_wait_for_each_other",
+        "in_the_store::an_open_waits_for_a_deletion",
     ),
     (
         "pairs_first",
