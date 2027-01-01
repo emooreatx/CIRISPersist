@@ -1,0 +1,2 @@
+--lib
+test(no_answer_without_looking) | test(no_read_is_forgotten) | test(the_table_has_every_read) | test(every_remedy_is_there) | test(secrets::)
