@@ -1142,3 +1142,112 @@ fn an_agents_graph() {
         },
     });
 }
+
+/// The reviewer's: the writes of the talk services.
+#[cfg(feature = "cirisgraph")]
+#[test]
+fn rev_talk_sequence() {
+    use crate::correlations::*;
+    use crate::deferral_reports::{DeferralReport, DeferralReportService as _};
+    use crate::graph::{GraphEdge, GraphNode, GraphScope, GraphService as _};
+    crate::host::clock::install(std::sync::Arc::new(crate::host::clock::FixedClock::new(at(9))));
+    fn node(id: &str, day: i64) -> GraphNode {
+        GraphNode {
+            node_id: id.into(),
+            scope: GraphScope::Local,
+            node_type: "user".into(),
+            attributes: serde_json::json!({ "words": format!("words-of-{id}") }),
+            version: 1,
+            updated_by: "agent".into(),
+            updated_at: at(day),
+            created_at: at(day),
+            signature: None,
+            signing_key_id: None,
+            signature_verified: false,
+        }
+    }
+    fn correlation(id: &str) -> Correlation {
+        Correlation {
+            correlation_id: id.into(),
+            service_type: "comm".into(),
+            handler_name: "h".into(),
+            action_type: "speak".into(),
+            request_data: Some(serde_json::json!({ "w": format!("said-{id}") })),
+            response_data: None,
+            status: CorrelationStatus::Pending,
+            created_at: at(1),
+            updated_at: at(1),
+            correlation_type: CorrelationType::ServiceInteraction,
+            timestamp: None,
+            metric_name: None,
+            metric_value: None,
+            log_level: None,
+            trace_id: Some("tr".into()),
+            span_id: None,
+            parent_span_id: None,
+            tags: None,
+            retention_policy: RetentionPolicy::Raw,
+            agent_occurrence_id: "o".into(),
+        }
+    }
+    let report = || DeferralReport {
+        message_id: "m".into(),
+        task_id: "t".into(),
+        thought_id: "h".into(),
+        package: None,
+        created_at: at(1),
+        resolved_at: None,
+        resolution_notes: None,
+    };
+    let edge = || GraphEdge {
+        edge_id: "ab".into(),
+        source_node_id: "a".into(),
+        target_node_id: "b".into(),
+        scope: GraphScope::Local,
+        relationship: "KNOWS".into(),
+        weight: None,
+        attributes: serde_json::json!({}),
+        created_at: at(1),
+    };
+    holds(&Sequence {
+        name: "the talk services",
+        steps: vec![
+            step("the content master", |c| {
+                let key =
+                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [5; 32]);
+                now(c.seed_content_master("software", Some(key), String::new()));
+                Ok("seeded".into())
+            }),
+            step("the lists made", |c| say(c.count_edges(GraphScope::Local))),
+            step("the parents", |c| {
+                let name = |id: &str| super::super::tables::named(&[id.as_bytes()]).to_vec();
+                let (t, h) = (name("t"), name("h"));
+                let put = |space, key| ceg_store::log::Change { space, key, value: Some(b"{}") };
+                let done = c.open.store.change(&[put(spaces::TASKS, &t), put(spaces::THOUGHTS, &h)]);
+                done.map(|()| "put".to_owned()).map_err(|e| e.to_string())
+            }),
+            step("a correlation", |c| say(c.record_correlation(correlation("c1")))),
+            step("another", |c| say(c.record_correlation(correlation("c2")))),
+            step("its status", |c| {
+                say(c.update_correlation_status("c1", CorrelationStatus::Completed, None))
+            }),
+            step("both deleted", |c| {
+                say(c.delete_correlations(&["c1".into(), "c2".into()]))
+            })
+            .gone(b"said-c1")
+            .gone(b"said-c2"),
+            step("a report", move |c| say(c.record_deferral(report()))),
+            step("resolved", |c| say(c.resolve_deferral("m", at(3), Some("n".into())))),
+            step("node a", |c| say(c.upsert_node(node("a", 1), 0, false))),
+            step("node b", |c| say(c.upsert_node(node("b", 2), 0, false))),
+            step("edge", move |c| say(c.upsert_edge(edge(), false))),
+            step("a marked", |c| say(c.delete_node("a", GraphScope::Local, false))),
+            step("the old ones go", |c| {
+                say(c.delete_nodes_before(GraphScope::Local, "user", at(50), 10))
+            })
+            .gone(b"words-of-a")
+            .gone(b"words-of-b"),
+        ],
+        reads: |_| vec![],
+    });
+}

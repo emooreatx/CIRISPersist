@@ -397,3 +397,40 @@ async fn cost_of_the_sweep() {
     assert_eq!(b.delete_nodes_before(LOCAL, "tsdb", at(10_000_000), i64::MAX).await.unwrap(), 20_000);
     eprintln!("COST 20,000 in one call: {:?}", t.elapsed());
 }
+
+/// A damaged report: is there a call that opens the list of the open ones again?
+#[tokio::test(flavor = "multi_thread")]
+async fn p11_a_damaged_report_shuts_the_list() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("store");
+    let b = CegBackend::open(&path).await.unwrap();
+    parents(&b).await;
+    b.record_deferral(report("m1", at(1))).await.unwrap();
+    let mut r = report("m2", at(2));
+    r.resolution_notes = Some("unusual-words-here".into());
+    b.record_deferral(r.clone()).await.unwrap();
+    drop(b);
+    let hit = for_tests::lose_fact(&path, b"unusual-words-here").unwrap();
+    let b = CegBackend::open(&path).await.unwrap();
+    let f = DeferralFilter::default();
+    let list = b.list_active_deferrals(f.clone(), 10).await.is_ok();
+    let get = b.get_deferral("m2").await.is_ok();
+    let again = b.record_deferral(r).await.is_ok();
+    let resolved = b.resolve_deferral("m2", at(5), None).await.is_ok();
+    let after = b.list_active_deferrals(f, 10).await.is_ok();
+    eprintln!("P11 hit {hit}; ok: list {list}, get {get}, record again {again}, resolve {resolved}, list after {after}");
+    assert!(after);
+}
+
+/// What the lists cost where a store of before has none.
+#[tokio::test(flavor = "multi_thread")]
+async fn cost_of_making_the_lists() {
+    let b = CegBackend::open_in_memory().await.unwrap();
+    for i in 0..50_000 {
+        b.upsert_node(node(&format!("n{i}"), "tsdb", json!({"k": i % 50, "w": "w".repeat(200)}), i), 0, false).await.unwrap();
+    }
+    b.for_tests().delete_fact("GRAPH_LISTED", &[0]).await.unwrap();
+    let t = std::time::Instant::now();
+    b.get_node("n1", LOCAL).await.unwrap();
+    eprintln!("COST the lists of 50,000 nodes made by the first call: {:?}", t.elapsed());
+}
