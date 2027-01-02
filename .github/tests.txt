@@ -1,0 +1,2 @@
+--lib --test tables_secrets --test secrets_wiped --success-output immediate
+test(tables::secrets::tests::) | binary(tables_secrets) | binary(secrets_wiped)
