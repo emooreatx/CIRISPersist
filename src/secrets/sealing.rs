@@ -249,8 +249,11 @@ impl Sealed {
     }
 
     /// Open it with [`Self::key`].
-    pub(crate) fn open(&self, key: &[u8; crypto::KEY_LEN]) -> Result<Vec<u8>, SecretsError> {
-        crypto::decrypt(key, &self.nonce, &self.ciphertext)
+    pub(crate) fn open(
+        &self,
+        key: &Zeroizing<[u8; crypto::KEY_LEN]>,
+    ) -> Result<Vec<u8>, SecretsError> {
+        crypto::decrypt(&key[..], &self.nonce, &self.ciphertext)
     }
 
     /// The text, for who does not give it out. It is wiped when it goes.

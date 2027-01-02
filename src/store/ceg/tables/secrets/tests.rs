@@ -1704,7 +1704,7 @@ async fn ceg_with_a_text_twice() -> CegBackend {
 async fn a_text_is_known_while_it_goes_under_another_key() {
     let ceg = Arc::new(CegBackend::open_in_memory().await.expect("a store"));
     ceg.rotate_master_key(None, me()).await.expect("a key");
-    some(&ceg).await;
+    some(&*ceg).await;
     damage(&ceg, &SECRETS, SECRETS.at(&[ID])).await;
     let is_over = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut readers = vec![];
