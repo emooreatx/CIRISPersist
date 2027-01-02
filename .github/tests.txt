@@ -1,0 +1,2 @@
+--success-output immediate --lib --test tables_audit --test tables_traces
+test(rev_5) | test(rev_p2) | test(rev_p4) | test(rev_p6) | test(rev_q1) | test(rev_q6) | test(rev_mut_)
