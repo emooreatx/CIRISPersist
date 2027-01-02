@@ -1,0 +1,29 @@
+name: the crate
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+defaults:
+  run:
+    working-directory: ceg-store
+jobs:
+  plants:
+    name: plants ${{ matrix.shift }} ${{ matrix.slice }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1]
+        shift: [1, 2, 3]
+    env:
+      SHIFT: ${{ matrix.shift }}
+      SLICE: ${{ matrix.slice }}/1
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - run: python3 tests/store_breakages.py "$RUNNER_TEMP/broken" "shorter is not noted" "that went is not noted" "also where facts are lost" "each open says another" "not flushed while the changes" "across" "what a round passed"
