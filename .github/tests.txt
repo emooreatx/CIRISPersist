@@ -1,0 +1,2 @@
+none#--test erasure_stalled --test erasure_room_key|not test(/postgres/)
+e#--test erasure_stalled|not test(/postgres/)
