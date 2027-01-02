@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# rev.sh <group>: the questions of a review
+set -uo pipefail
+cd "$(dirname "$0")"
+failed=0
+run() {
+    sudo ./real-cuts run seeds=1..9999 cuts=400 "$@" > one.txt 2>&1
+    if [ $? -gt 1 ]; then failed=1; echo "NO RESULT: $*"; tail -20 one.txt; sudo rm -rf /dev/shm/real-cuts-*; sudo losetup -D; return; fi
+    echo "#### $*"; grep -m1 ipu_policy one.txt; grep -A60 '^== ' one.txt | cut -c1-500
+}
+case $1 in
+  phone-files) run volume=f2fs-phone work=files-big minutes=8; run volume=f2fs work=files-big minutes=4; run volume=f2fs-phone work=files minutes=6;;
+  phone-store) run volume=f2fs-phone minutes=14; run volume=f2fs-phone work=sqlite-full minutes=6;;
+  round2-files) run volume=f2fs-phone work=files-big mistake=round2 minutes=9; run volume=f2fs-phone work=files mistake=round2 minutes=6; run volume=f2fs work=files mistake=round2 minutes=4;;
+  round2-store) run volume=f2fs-phone mistake=round2 minutes=14; run volume=f2fs-noipu mistake=round2 minutes=6;;
+  datasync) run volume=f2fs-phone work=files-big mistake=datasync minutes=8; run volume=f2fs-phone mistake=datasync minutes=8;;
+  lfs) run volume=f2fs-noipu work=files minutes=6; run volume=f2fs-noipu minutes=8; run volume=f2fs-noipu work=files mistake=round2 minutes=6;;
+  race) for m in slow slowround2; do for v in f2fs-nobarrier f2fs; do run volume=$v work=files mistake=$m beside=1 busy=1 minutes=5; done; done;;
+  trace)
+    T=/sys/kernel/tracing; sudo sh -c "echo 200000 > $T/buffer_size_kb; for e in f2fs_do_write_data_page f2fs_sync_file_exit f2fs_write_checkpoint; do echo 1 > $T/events/f2fs/\$e/enable; done"
+    for w in append-big files-big store; do sudo sh -c "echo > $T/trace"
+      sudo ./real-cuts run seeds=1..3 cuts=4 second=0 beside=0 minutes=2 volume=f2fs-phone work=$w > one.txt 2>&1; echo "#### trace $w"; grep ipu_policy one.txt
+      sudo cat $T/trace > trace.txt
+      echo "data pages:"; grep f2fs_do_write_data_page trace.txt | grep -oE 'type = [A-Z_]+|(IN|OUT)[A-Z-]*|(IPU|OPU)[A-Z]*' | sort | uniq -c
+      echo "syncs:"; grep f2fs_sync_file_exit trace.txt | grep -oE 'cp_reason:? ?= ?[a-z ]+|checkpoint is [a-z ]+|cp[a-z_]*: ?[^,]+' | sort | uniq -c
+      grep -v '^#' trace.txt | sed -n 200,260p; done;;
+  big) run volume=f2fs-phone work=append-big beside=0 minutes=6; run volume=f2fs-phone work=append-big beside=0 mistake=round2 minutes=6; run volume=f2fs-phone work=append-big beside=0 mistake=datasync minutes=5; run volume=f2fs work=append-big beside=0 minutes=3;;
+  lfs-big) run volume=f2fs-noipu work=append-big beside=0 minutes=6; run volume=f2fs-noipu work=append-big beside=0 mistake=round2 minutes=6;;
+  inside) for m in cpinside cpinside-round2; do for v in f2fs-nobarrier f2fs; do run volume=$v work=files mistake=$m beside=0 minutes=5; done; done
+    run volume=f2fs-nobarrier mistake=cpinside beside=0 minutes=6;;
+  price) sudo ./price.sh /var/tmp 1500;;
+esac
+exit $failed

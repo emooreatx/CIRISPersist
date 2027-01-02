@@ -29,7 +29,12 @@
 //! threads that both come first to a folder both sync it.
 //!
 //! A delete is made safe on Unix, and may come back on Windows. The contract does not promise it.
-use super::{check_name, Durability, File, Files};
+use super::{
+    can_be_in, check_folder, check_name,
+    f2fs::{Settled, Steps},
+    volume::Volume,
+    Durability, File, Files,
+};
 use crate::{lock::Lock, Error, Result};
 use std::{
     collections::HashSet,
@@ -37,7 +42,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
     },
 };
 
@@ -52,6 +57,10 @@ pub struct SystemFiles {
     by_file: bool,
     /// A folder could not be synced here.
     unsynced: AtomicBool,
+    /// What the volume promises, as it is mounted.
+    promised: Durability,
+    /// The store's folder, where each sync of a file needs one of a folder behind it: f2fs.
+    checkpoint: Option<Arc<fs::File>>,
 }
 
 /// What is known of names. Never held during a sync.
@@ -70,7 +79,11 @@ struct Names {
 }
 
 /// One of the system's files.
-pub struct SystemFile(fs::File);
+pub struct SystemFile {
+    file: fs::File,
+    /// On f2fs: how it is synced.
+    f2fs: Option<(Arc<fs::File>, Settled)>,
+}
 
 /// A full disk has an error of its own; every other one is the system's.
 fn error(e: io::Error) -> Error {
@@ -112,15 +125,22 @@ impl SystemFiles {
     /// The files of this folder, which is made if it is not there. It takes no lock: see [`crate::lock`].
     pub fn new(root: impl Into<PathBuf>) -> Result<Self> {
         let root = std::path::absolute(root.into()).map_err(error)?;
-        let s = SystemFiles {
+        let mut s = SystemFiles {
             root,
             names: Default::default(),
             made: Condvar::new(),
             #[cfg(test)]
             by_file: cfg!(windows),
             unsynced: AtomicBool::new(false),
+            promised: Durability::Synced,
+            checkpoint: None,
         };
         s.make_folder(&s.root)?;
+        let volume = Volume::of(&s.root);
+        s.promised = volume.durability;
+        if volume.f2fs {
+            s.checkpoint = Some(Arc::new(fs::File::open(&s.root).map_err(error)?));
+        }
         // a process that died after making the folder may have left its entry unsafe; one we may not
         // sync (on a phone the folder above can be closed to us) is not ours, and was there before
         if let Some(above) = s.root.parent() {
@@ -132,6 +152,11 @@ impl SystemFiles {
     /// The store's lock, `<store>/lock`. `Error::Locked`: another process, or another part of this one, has it.
     pub fn lock(&self) -> Result<Lock> {
         Lock::take(&self.root)
+    }
+
+    /// `made`: by this call.
+    fn file(&self, file: fs::File, made: bool) -> SystemFile {
+        SystemFile { file, f2fs: self.checkpoint.clone().map(|folder| (folder, Settled::new(made))) }
     }
 
     /// Known when it is built, so that no system has the other's code; the tests try both.
@@ -284,11 +309,11 @@ impl Files for SystemFiles {
         match fs::OpenOptions::new().read(true).write(true).open(&path) {
             Ok(f) => {
                 self.found(&f, &path, folder, create)?;
-                Ok(Some(SystemFile(f)))
+                Ok(Some(self.file(f, false)))
             }
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(error(e)),
             Err(_) if !create => Ok(None),
-            Err(_) => Ok(Some(SystemFile(self.make(&path, folder)?))),
+            Err(_) => Ok(Some(self.file(self.make(&path, folder)?, true))),
         }
     }
 
@@ -309,15 +334,34 @@ impl Files for SystemFiles {
         self.sync_folder(path.parent().unwrap_or(&self.root))
     }
 
+    fn names(&self, folder: &str) -> Result<Option<Vec<String>>> {
+        check_folder(folder)?;
+        let entries = match fs::read_dir(self.root.join(folder)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(vec![])),
+            entries => entries.map_err(error)?,
+        };
+        let mut names = vec![];
+        for entry in entries {
+            // one that is no UTF-8 is none of the store's
+            if let Ok(name) = entry.map_err(error)?.file_name().into_string() {
+                if can_be_in(folder, &name) {
+                    names.push(name);
+                }
+            }
+        }
+        Ok(Some(names))
+    }
+
     fn free_space(&self) -> Result<Option<u64>> {
         fs4::available_space(&self.root).map(Some).map_err(error)
     }
 
-    /// `BestEffort` once a folder could not be synced; every store syncs one when it opens its first file.
+    /// As the volume is mounted: `volume.rs`. And `BestEffort` once a folder could not be synced; every store syncs one when it opens its first
+    /// file.
     fn durability(&self) -> Durability {
         match self.unsynced.load(Ordering::Relaxed) {
             true => Durability::BestEffort,
-            false => Durability::Synced,
+            false => self.promised,
         }
     }
 }
@@ -325,19 +369,40 @@ impl Files for SystemFiles {
 impl SystemFile {
     #[cfg(unix)]
     fn read_some(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
-        std::os::unix::fs::FileExt::read_at(&self.0, buf, at)
+        std::os::unix::fs::FileExt::read_at(&self.file, buf, at)
     }
     #[cfg(unix)]
     fn write_some(&self, buf: &[u8], at: u64) -> io::Result<usize> {
-        std::os::unix::fs::FileExt::write_at(&self.0, buf, at)
+        std::os::unix::fs::FileExt::write_at(&self.file, buf, at)
     }
     #[cfg(windows)]
     fn read_some(&self, buf: &mut [u8], at: u64) -> io::Result<usize> {
-        std::os::windows::fs::FileExt::seek_read(&self.0, buf, at)
+        std::os::windows::fs::FileExt::seek_read(&self.file, buf, at)
     }
     #[cfg(windows)]
     fn write_some(&self, buf: &[u8], at: u64) -> io::Result<usize> {
-        std::os::windows::fs::FileExt::seek_write(&self.0, buf, at)
+        std::os::windows::fs::FileExt::seek_write(&self.file, buf, at)
+    }
+}
+
+/// The steps of a sync there.
+struct OnF2fs<'a> {
+    file: &'a fs::File,
+    folder: &'a fs::File,
+}
+
+impl Steps for OnF2fs<'_> {
+    fn size(&self) -> Result<u64> {
+        self.file.metadata().map(|m| m.len()).map_err(error)
+    }
+    fn touch(&self) -> Result<()> {
+        self.file.set_modified(std::time::SystemTime::now()).map_err(error)
+    }
+    fn fsync(&self) -> Result<()> {
+        self.file.sync_all().map_err(error)
+    }
+    fn checkpoint(&self) -> Result<()> {
+        self.folder.sync_all().map_err(error)
     }
 }
 
@@ -369,15 +434,18 @@ impl File for SystemFile {
     }
 
     fn sync(&self) -> Result<()> {
-        self.0.sync_all().map_err(error)
+        match &self.f2fs {
+            None => self.file.sync_all().map_err(error),
+            Some((folder, settled)) => settled.sync(&OnF2fs { file: &self.file, folder }),
+        }
     }
 
     fn truncate(&self, len: u64) -> Result<()> {
-        self.0.set_len(len).map_err(error)
+        self.file.set_len(len).map_err(error)
     }
 
     fn size(&self) -> Result<u64> {
-        self.0.metadata().map(|m| m.len()).map_err(error)
+        self.file.metadata().map(|m| m.len()).map_err(error)
     }
 }
 
@@ -484,7 +552,16 @@ mod tests {
     static SLOW: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 
     #[cfg(unix)]
+    thread_local! {
+        /// What happens in the middle of this thread's next sync of a folder, once.
+        static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(unix)]
     pub(super) fn slow(folder: &Path) {
+        if let Some(happens) = MEANWHILE.with(|m| m.take()) {
+            happens();
+        }
         let is = |s: &Option<(PathBuf, bool)>| s.as_ref().is_some_and(|s| s.0 == folder);
         if is(&SLOW.lock().unwrap()) {
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -513,6 +590,67 @@ mod tests {
             files.open("d/b", false).unwrap().unwrap();
             assert!(SLOW.lock().unwrap().as_ref().unwrap().1, "given before its folder was synced");
         });
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two threads come first to a folder, and the second finds it safe when its turn comes: it syncs nothing.
+    #[test]
+    fn a_folder_that_was_made_safe_meanwhile_is_not_synced_again() {
+        let dir = std::env::temp_dir().join(format!("ceg-twice-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        drop(SystemFiles::new(&dir).unwrap().open("d/a", true).unwrap().unwrap());
+        let files = SystemFiles::new(&dir).unwrap();
+        for synced in [vec![files.root.join("d"), files.root.clone()], vec![]] {
+            STEPS.with(|s| s.take());
+            files.make_folder_safe(&files.root.join("d")).unwrap();
+            assert_eq!(STEPS.with(|s| s.take()), synced.into_iter().map(|f| ("sync", f)).collect::<Vec<_>>());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While a folder is made safe, the sync of a file that another thread makes fails. These syncs may not have seen that one, so the
+    /// folder is not taken for safe: the next open syncs it again.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_not_safe_if_a_sync_failed_meanwhile() {
+        let dir = std::env::temp_dir().join(format!("ceg-meanwhile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        drop(SystemFiles::new(&dir).unwrap().open("d/a", true).unwrap().unwrap());
+        let files = std::sync::Arc::new(SystemFiles::new(&dir).unwrap());
+        let other = files.clone();
+        let fails = move || {
+            let other = std::thread::spawn(move || {
+                FAILS.set(1);
+                assert!(other.open("d/b", true).is_err());
+            });
+            other.join().unwrap();
+        };
+        MEANWHILE.with(|m| *m.borrow_mut() = Some(Box::new(fails)));
+        for synced in [true, true, false] {
+            STEPS.with(|s| s.take());
+            files.open("d/a", false).unwrap().unwrap();
+            assert_eq!(STEPS.with(|s| s.take()).contains(&("sync", files.root.join("d"))), synced);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where each file is synced by itself a folder says nothing of them: if its sync fails the files that were safe are so still. No host does
+    /// this, for where folders are not synced no such sync fails.
+    #[cfg(unix)]
+    #[test]
+    fn where_each_file_is_synced_a_folder_that_fails_takes_nothing_back() {
+        let dir = std::env::temp_dir().join(format!("ceg-stays-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let files = SystemFiles { by_file: true, ..SystemFiles::new(&dir).unwrap() };
+        for name in ["d/a", "d/b"] {
+            files.open(name, true).unwrap().unwrap();
+            files.open(name, true).unwrap().unwrap();
+        }
+        FAILS.set(1);
+        assert!(files.delete("d/b").is_err());
+        STEPS.with(|s| s.take());
+        files.open("d/a", true).unwrap().unwrap();
+        assert!(STEPS.with(|s| s.take()).is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 
