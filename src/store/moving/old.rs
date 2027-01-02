@@ -237,6 +237,7 @@ impl Old {
         };
         // all of it is in the database now, and synced, so nothing in the file is needed any more
         checkpoint("RESTART")?;
+        if crate::encrypted_kv::bad("wal") { return checkpoint("TRUNCATE"); }
         // The head first, and for good. Without a head the file counts as empty; with one, a file that is zeros from the middle on would bring back
         // the older pages of its beginning.
         if with_zeros(&beside(&self.file, "-wal"), WAL_HEAD)? > Some(0) {

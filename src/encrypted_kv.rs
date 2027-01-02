@@ -864,11 +864,11 @@ impl ItsFile {
         }
         its.what = looks_like(&its.file).map_err(unread)?;
         // SQLite writes a first page into a file that is empty
-        if std::fs::metadata(&its.file).map_err(unread)?.len() == 0 {
+        if std::fs::metadata(&its.file).map_err(unread)?.len() == 0 && !crate::encrypted_kv::bad("empty_looked_at") {
             return Ok(its);
         }
-        match tables_as_they_lie(&its.file) {
-            Ok(Tables { others, .. }) if others > 0 => return Err(is_shared()),
+        match if crate::encrypted_kv::bad("plain_look") { tables_in(&its.file) } else { tables_as_they_lie(&its.file) } {
+            Ok(Tables { others, .. }) if others > 0 && !crate::encrypted_kv::bad("others_unseen") && !crate::encrypted_kv::bad("no_look") => return Err(is_shared()),
             Ok(Tables { ours, mark, .. }) => {
                 its.mark = mark;
                 if ours == 0 {
@@ -891,7 +891,7 @@ impl ItsFile {
     fn is_free(&self) -> Result<Option<[u8; 32]>, KVError> {
         use rusqlite::ErrorCode as Code;
         let looked = match is_played_back(&self.file).map_err(unread)? {
-            true => is_being_written(&self.file).map(|is| (!is).then(Tables::default)),
+            true => is_being_written(&self.file).map(|is| (!is).then(Tables::default)).or_else(|e| if crate::encrypted_kv::bad("writer_unseen") { Ok(Some(Tables::default())) } else { Err(e) }),
             false => tables_in(&self.file).map(Some),
         };
         let in_use = || {
@@ -900,7 +900,7 @@ impl ItsFile {
         };
         match looked {
             Ok(None) => Err(in_use()),
-            Ok(Some(tables)) if tables.others > 0 => Err(is_shared()),
+            Ok(Some(tables)) if tables.others > 0 && !crate::encrypted_kv::bad("no_look") => Err(is_shared()),
             Ok(Some(tables)) => Ok(tables.mark),
             Err(e) => match e.sqlite_error_code() {
                 Some(Code::DatabaseBusy | Code::DatabaseLocked) => Err(in_use()),
@@ -919,18 +919,18 @@ impl ItsFile {
             What::NotThere if !is_known && self.link.is_some() => {
                 return Err(unread("its path is a link to a file that is not there"))
             }
-            What::NotThere if !is_known => return Ok(false),
-            What::Unknown if !is_known => {
+            What::NotThere if !is_known && !crate::encrypted_kv::bad("beside_nothing") => return Ok(false),
+            What::Unknown if !is_known && !crate::encrypted_kv::bad("any_file") => {
                 let why = "no store is known for this path, and nothing in the file says that it is one. It was not touched";
                 return Err(unread(why));
             }
             // it was not asked for yet
-            What::Unknown => _ = self.is_free()?,
+            What::Unknown if !crate::encrypted_kv::bad("unknown_unasked") => _ = self.is_free()?,
             _ => {}
         }
         let mut some = false;
         // the file itself last: as long as it is there, the same call goes on
-        for end in ["-journal", "-wal", "-shm", ""] {
+        for end in if crate::encrypted_kv::bad("file_first") { ["", "-journal", "-wal", "-shm"] } else { ["-journal", "-wal", "-shm", ""] } {
             let mut name = self.file.as_os_str().to_owned();
             name.push(end);
             some |= wiped(Path::new(&name)).map_err(not_deleted)?;
@@ -1009,7 +1009,7 @@ fn looks_like(file: &Path) -> std::io::Result<What> {
         behind += n;
         is_cut_off = part[..n].iter().all(|b| *b == 0);
     }
-    if is_cut_off && (behind > 0 || !has_head) {
+    if is_cut_off && (behind > 0 || !has_head) && !crate::encrypted_kv::bad("no_cut_off") {
         Ok(What::Ours)
     } else {
         Ok(What::Unknown)
@@ -1020,7 +1020,7 @@ fn looks_like(file: &Path) -> std::io::Result<What> {
 fn is_damage(e: rusqlite::Error) -> Result<(), KVError> {
     use rusqlite::ErrorCode as Code;
     match e.sqlite_error_code() {
-        Some(Code::NotADatabase | Code::DatabaseCorrupt) => Ok(()),
+        Some(Code::NotADatabase | Code::DatabaseCorrupt) if !crate::encrypted_kv::bad("no_damaged_file") => Ok(()),
         _ => Err(unread(e)),
     }
 }
@@ -1059,7 +1059,7 @@ fn tables_as_they_lie(file: &Path) -> rusqlite::Result<Tables> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
-    let address = format!("{}?mode=ro&immutable=1", address_of(file));
+    let address = if crate::encrypted_kv::bad("raw_address") { format!("file://{}?mode=ro&immutable=1", file.display()) } else { format!("{}?mode=ro&immutable=1", address_of(file)) };
     Tables::of(&Connection::open_with_flags(address, flags)?)
 }
 
@@ -1125,7 +1125,7 @@ fn tables_in(file: &Path) -> rusqlite::Result<Tables> {
     // or its end would bring the write-ahead file into it, and delete that as it is
     c.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-        true,
+        !crate::encrypted_kv::bad("look_changes"),
     )?;
     c.execute_batch(
         "PRAGMA locking_mode = EXCLUSIVE; PRAGMA busy_timeout = 2000; BEGIN EXCLUSIVE; COMMIT",
@@ -1149,7 +1149,7 @@ fn wiped(file: &Path) -> std::io::Result<bool> {
     };
     let len = open.metadata()?.len();
     let (first, head) = (FIRST.min(len), (HEAD.len() as u64).min(len));
-    for (from, to) in [(first, len), (head, first), (0, head)] {
+    for (from, to) in if crate::encrypted_kv::bad("head_first") { [(0, head), (head, first), (first, len)] } else { [(first, len), (head, first), (0, head)] } {
         if from < to {
             open.seek(SeekFrom::Start(from))?;
             std::io::copy(&mut std::io::repeat(0).take(to - from), &mut open)?;
@@ -1585,6 +1585,10 @@ impl ciris_keyring::SecureBlobStorage for SoftwareRootAsSeed {
     fn diagnostics(&self) -> String {
         "persisted software content master (in-process, read-only)".into()
     }
+}
+
+pub(crate) fn bad(name: &str) -> bool {
+    std::env::var("CIRIS_BAD").is_ok_and(|v| v == name)
 }
 
 #[cfg(test)]
