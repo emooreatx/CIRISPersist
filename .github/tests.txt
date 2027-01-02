@@ -1,0 +1,2 @@
+--lib
+(test(bad_83) | test(bad_92) | test(bad_93) | test(bad_104) | test(bad_105))
