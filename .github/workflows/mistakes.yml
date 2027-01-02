@@ -34,7 +34,7 @@ jobs:
         run: |
           F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/${{ matrix.without }}/}"; echo "F=$F" >> "$GITHUB_ENV"; echo "$F"
           N="cargo nextest run --no-fail-fast --features $F --lib --test tables_graph --test tables_deferrals --test tables_correlations"
-          $N --no-run
+          ${N/--no-fail-fast/} --no-run
           C='(kind(lib) & test(/store::ceg::tables::/)) | (binary(tables_correlations) & !test(/on_sqlite/))'
           D='(kind(lib) & test(/store::ceg::tables::/)) | (binary(tables_deferrals) & !test(/on_sqlite/))'
           G='(kind(lib) & (test(/store::ceg::graph::/) | test(/an_agents_graph/) | test(/store::ceg::agent/) | test(/store::ceg::own_keys/))) | (binary(tables_graph) & !test(/on_sqlite/))'
