@@ -1,0 +1,3 @@
+--test acts_of_a_removed_device --test persons_in_rooms --test persons_in_moderation --test deputies --test ask_moderation --test removed_item_stays_gone --test object_to_removal --test takedown_v62 --test takedown_rooms --test ask_reads --test ask_scoring --test ask_objection_after_window --test files_in_public_rooms --test moderator_election
+not test(/postgres/)
+0 1 2 3 4 5 6 7 8 9 10 11 12

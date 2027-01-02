@@ -29,7 +29,7 @@
 //! threads that both come first to a folder both sync it.
 //!
 //! A delete is made safe on Unix, and may come back on Windows. The contract does not promise it.
-use super::{check_name, Durability, File, Files};
+use super::{can_be_in, check_folder, check_name, Durability, File, Files};
 use crate::{lock::Lock, Error, Result};
 use std::{
     collections::HashSet,
@@ -73,7 +73,7 @@ struct Names {
 pub struct SystemFile(fs::File);
 
 /// A full disk has an error of its own; every other one is the system's.
-fn error(e: io::Error) -> Error {
+pub(crate) fn error(e: io::Error) -> Error {
     match e.kind() {
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Error::Full,
         _ => Error::Io(e),
@@ -309,6 +309,24 @@ impl Files for SystemFiles {
         self.sync_folder(path.parent().unwrap_or(&self.root))
     }
 
+    fn names(&self, folder: &str) -> Result<Option<Vec<String>>> {
+        check_folder(folder)?;
+        let entries = match fs::read_dir(self.root.join(folder)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Some(vec![])),
+            entries => entries.map_err(error)?,
+        };
+        let mut names = vec![];
+        for entry in entries {
+            // one that is no UTF-8 is none of the store's
+            if let Ok(name) = entry.map_err(error)?.file_name().into_string() {
+                if can_be_in(folder, &name) {
+                    names.push(name);
+                }
+            }
+        }
+        Ok(Some(names))
+    }
+
     fn free_space(&self) -> Result<Option<u64>> {
         fs4::available_space(&self.root).map(Some).map_err(error)
     }
@@ -484,7 +502,16 @@ mod tests {
     static SLOW: Mutex<Option<(PathBuf, bool)>> = Mutex::new(None);
 
     #[cfg(unix)]
+    thread_local! {
+        /// What happens in the middle of this thread's next sync of a folder, once.
+        static MEANWHILE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(unix)]
     pub(super) fn slow(folder: &Path) {
+        if let Some(happens) = MEANWHILE.with(|m| m.take()) {
+            happens();
+        }
         let is = |s: &Option<(PathBuf, bool)>| s.as_ref().is_some_and(|s| s.0 == folder);
         if is(&SLOW.lock().unwrap()) {
             std::thread::sleep(std::time::Duration::from_millis(500));
@@ -513,6 +540,67 @@ mod tests {
             files.open("d/b", false).unwrap().unwrap();
             assert!(SLOW.lock().unwrap().as_ref().unwrap().1, "given before its folder was synced");
         });
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two threads come first to a folder, and the second finds it safe when its turn comes: it syncs nothing.
+    #[test]
+    fn a_folder_that_was_made_safe_meanwhile_is_not_synced_again() {
+        let dir = std::env::temp_dir().join(format!("ceg-twice-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        drop(SystemFiles::new(&dir).unwrap().open("d/a", true).unwrap().unwrap());
+        let files = SystemFiles::new(&dir).unwrap();
+        for synced in [vec![files.root.join("d"), files.root.clone()], vec![]] {
+            STEPS.with(|s| s.take());
+            files.make_folder_safe(&files.root.join("d")).unwrap();
+            assert_eq!(STEPS.with(|s| s.take()), synced.into_iter().map(|f| ("sync", f)).collect::<Vec<_>>());
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While a folder is made safe, the sync of a file that another thread makes fails. These syncs may not have seen that one, so the
+    /// folder is not taken for safe: the next open syncs it again.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_not_safe_if_a_sync_failed_meanwhile() {
+        let dir = std::env::temp_dir().join(format!("ceg-meanwhile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        drop(SystemFiles::new(&dir).unwrap().open("d/a", true).unwrap().unwrap());
+        let files = std::sync::Arc::new(SystemFiles::new(&dir).unwrap());
+        let other = files.clone();
+        let fails = move || {
+            let other = std::thread::spawn(move || {
+                FAILS.set(1);
+                assert!(other.open("d/b", true).is_err());
+            });
+            other.join().unwrap();
+        };
+        MEANWHILE.with(|m| *m.borrow_mut() = Some(Box::new(fails)));
+        for synced in [true, true, false] {
+            STEPS.with(|s| s.take());
+            files.open("d/a", false).unwrap().unwrap();
+            assert_eq!(STEPS.with(|s| s.take()).contains(&("sync", files.root.join("d"))), synced);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Where each file is synced by itself a folder says nothing of them: if its sync fails the files that were safe are so still. No host does
+    /// this, for where folders are not synced no such sync fails.
+    #[cfg(unix)]
+    #[test]
+    fn where_each_file_is_synced_a_folder_that_fails_takes_nothing_back() {
+        let dir = std::env::temp_dir().join(format!("ceg-stays-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let files = SystemFiles { by_file: true, ..SystemFiles::new(&dir).unwrap() };
+        for name in ["d/a", "d/b"] {
+            files.open(name, true).unwrap().unwrap();
+            files.open(name, true).unwrap().unwrap();
+        }
+        FAILS.set(1);
+        assert!(files.delete("d/b").is_err());
+        STEPS.with(|s| s.take());
+        files.open("d/a", true).unwrap().unwrap();
+        assert!(STEPS.with(|s| s.take()).is_empty());
         fs::remove_dir_all(&dir).unwrap();
     }
 
