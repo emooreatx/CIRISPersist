@@ -88,11 +88,22 @@
 //!
 //! Derived keys and the passphrase copy are zeroized on drop where
 //! practical.
+//!
+//! # Where the pairs are (CIRISPersist#1389)
+//!
+//! An engine on the CEG store keeps the pairs of `open_mls_state(path)` in
+//! that store, apart for each path, and takes over the SQLite file that an
+//! earlier release left at the path. On every other engine, and with a
+//! caller's passphrase, they are in the SQLite file at the path. The keys
+//! and the sealed bytes are the same in both.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
+#[cfg(feature = "ceg")]
+use crate::store::ceg::SealedPairs;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension};
 use zeroize::{Zeroize, Zeroizing};
@@ -277,11 +288,38 @@ pub enum KVError {
     /// (`HardwareRootError`), never read from a message. A room id is not a
     /// passphrase.
     HardwareCustodyUnavailable(String),
+    /// CIRISPersist#1389, the CEG store only — **the content master this file is keyed from is lost or cannot be read**, and none
+    /// is made in its place until the host decides. The file was not touched, and opens when the master is back.
+    #[cfg(feature = "ceg")]
+    ContentKeyMissing(crate::store::ceg::KeyMissing),
+    /// CIRISPersist#1389, the CEG store only — **the content master this file was keyed from was lost, and the host ordered a new
+    /// one.** The file is whole and was not touched. The device is not out of its rooms: it cannot read what it kept of them.
+    #[cfg(feature = "ceg")]
+    ContentMasterMadeAnew {
+        /// When the new master was made.
+        made: chrono::DateTime<chrono::Utc>,
+        /// What can be done.
+        remedy: &'static str,
+        /// What the open said.
+        source: Box<KVError>,
+    },
 }
 
 impl std::fmt::Display for KVError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            #[cfg(feature = "ceg")]
+            KVError::ContentKeyMissing(missing) => write!(f, "encrypted-kv: {missing}"),
+            #[cfg(feature = "ceg")]
+            KVError::ContentMasterMadeAnew {
+                made,
+                remedy,
+                source,
+            } => write!(
+                f,
+                "encrypted-kv: the content master this store is keyed from was missing, and a new one was \
+                 ordered at {made}. The file is not touched. {remedy}. ({source})"
+            ),
             KVError::WrongPassphrase => write!(
                 f,
                 "encrypted-kv: wrong passphrase (verifier AEAD open failed) — refusing to operate"
@@ -300,7 +338,17 @@ impl std::fmt::Display for KVError {
     }
 }
 
-impl std::error::Error for KVError {}
+impl std::error::Error for KVError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            #[cfg(feature = "ceg")]
+            KVError::ContentMasterMadeAnew { source, .. } => Some(source),
+            #[cfg(feature = "ceg")]
+            KVError::ContentKeyMissing(missing) => Some(missing),
+            _ => None,
+        }
+    }
+}
 
 /// A recovered `(plaintext_key, plaintext_value)` pair — the
 /// [`EncryptedKVStore::scan`] element type.
@@ -350,20 +398,42 @@ pub trait EncryptedKVStore: Send + Sync {
 
 /// XChaCha20-Poly1305-backed [`EncryptedKVStore`].
 ///
-/// Backed by a **dedicated** rusqlite [`Connection`] (its own DB file,
+/// The pairs are in the engine's own store, where that is the CEG store and
+/// [`crate::Engine::open_mls_state`] opened this one. **It keeps that store
+/// open as long as it lives.** Otherwise it is
+/// backed by a **dedicated** rusqlite [`Connection`] (its own DB file,
 /// separate from the federation-directory DB) wrapped in
 /// `Arc<Mutex<…>>`, mirroring [`crate::store::sqlite::SqliteBackend`]'s
 /// sync-`Connection`-in-async pattern. The table is self-created on open
 /// (no refinery migration — this is a standalone local store, not part of
 /// the versioned federation schema).
 pub struct XChaChaKvStore {
-    conn: Arc<Mutex<Connection>>,
+    place: Place,
     /// Derived key material. Zeroized on drop.
     keys: Keys,
 }
 
+/// Where the sealed pairs are.
+enum Place {
+    Sqlite(Arc<Mutex<Connection>>),
+    #[cfg(feature = "ceg")]
+    Ceg(Box<SealedPairs>),
+}
+
+/// A pair as it is kept: the columns of `encrypted_kv`. Nothing of it is in
+/// clear.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Sealed {
+    pub(crate) ns_blind: Vec<u8>,
+    pub(crate) key_blind: Vec<u8>,
+    pub(crate) nonce: Vec<u8>,
+    pub(crate) value_ct: Vec<u8>,
+    pub(crate) key_nonce: Vec<u8>,
+    pub(crate) key_ct: Vec<u8>,
+}
+
 /// Derived key hierarchy. Held only in memory; zeroized on drop.
-struct Keys {
+pub(crate) struct Keys {
     /// Root key (HKDF over the passphrase). Retained so per-namespace
     /// `K_value` can be derived lazily on each op.
     root: [u8; KEY_LEN],
@@ -379,8 +449,39 @@ impl Drop for Keys {
 }
 
 impl Keys {
+    /// Where the verifier is: the blinds of its namespace and of its key.
+    #[cfg(feature = "ceg")]
+    pub(crate) const VERIFIER_AT: [[u8; 32]; 2] = [VERIFIER_NS_BLIND, VERIFIER_KEY_BLIND];
+
+    /// A verifier, sealed anew: what the first open of a store writes.
+    pub(crate) fn verifier(&self) -> Result<Sealed, KVError> {
+        let k_value = self.k_value(VERIFIER_NS.as_bytes())?;
+        let (nonce, value_ct) = seal(&k_value, VERIFIER_PLAINTEXT)?;
+        let (key_nonce, key_ct) = seal(&k_value, VERIFIER_KEY)?;
+        Ok(Sealed {
+            ns_blind: VERIFIER_NS_BLIND.to_vec(),
+            key_blind: VERIFIER_KEY_BLIND.to_vec(),
+            nonce: nonce.to_vec(),
+            value_ct,
+            key_nonce: key_nonce.to_vec(),
+            key_ct,
+        })
+    }
+
+    /// Does this verifier open under these keys? [`KVError::WrongPassphrase`]
+    /// if not.
+    pub(crate) fn check(&self, verifier: &Sealed) -> Result<(), KVError> {
+        let k_value = self.k_value(VERIFIER_NS.as_bytes())?;
+        let nonce = to_nonce(&verifier.nonce)?;
+        match ciris_crypto::xchacha::open(&k_value, &nonce, &verifier.value_ct) {
+            Ok(opened) if opened.as_slice() == VERIFIER_PLAINTEXT => Ok(()),
+            // the derived key is wrong, so the passphrase is
+            _ => Err(KVError::WrongPassphrase),
+        }
+    }
+
     /// Derive the root + blinding keys from the boot passphrase.
-    fn derive(passphrase: &[u8]) -> Result<Keys, KVError> {
+    pub(crate) fn derive(passphrase: &[u8]) -> Result<Keys, KVError> {
         let mut root_v =
             ciris_crypto::kdf::hkdf_sha3_256(passphrase, FIXED_APP_SALT, INFO_ROOT, KEY_LEN)
                 .map_err(|e| KVError::Crypto(format!("hkdf root: {e}")))?;
@@ -412,6 +513,24 @@ impl Keys {
         Ok(Zeroizing::new(k))
     }
 
+    /// Whether the sealed key of this pair is the one that it stands at. A pair that was laid in another one's place has the other's
+    /// key with it.
+    #[cfg(feature = "ceg")]
+    fn is_in_its_place(
+        &self,
+        ns_bytes: &[u8],
+        k_value: &[u8; KEY_LEN],
+        pair: &Sealed,
+    ) -> Result<(), KVError> {
+        let key = Zeroizing::new(unseal(k_value, &pair.key_nonce, &pair.key_ct)?);
+        if self.key_blind(ns_bytes, &key)[..] == pair.key_blind[..] {
+            return Ok(());
+        }
+        Err(KVError::AuthFailure(
+            "this is the pair of another key".into(),
+        ))
+    }
+
     /// `ns_blind = HMAC-SHA3-256(K_blind, ns_bytes)`.
     fn ns_blind(&self, ns_bytes: &[u8]) -> [u8; 32] {
         ciris_crypto::hmac::sha3_256(&self.k_blind, ns_bytes)
@@ -440,7 +559,10 @@ fn random_nonce() -> Result<[u8; NONCE_LEN], KVError> {
 
 /// Seal `plaintext` under `key` with a fresh CSPRNG nonce. Returns
 /// `(nonce, ciphertext‖tag)`.
-fn seal(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<([u8; NONCE_LEN], Vec<u8>), KVError> {
+pub(crate) fn seal(
+    key: &[u8; KEY_LEN],
+    plaintext: &[u8],
+) -> Result<([u8; NONCE_LEN], Vec<u8>), KVError> {
     let nonce = random_nonce()?;
     let ct = ciris_crypto::xchacha::seal(key, &nonce, plaintext)
         .map_err(|e| KVError::Crypto(format!("seal: {e}")))?;
@@ -524,81 +646,19 @@ impl XChaChaKvStore {
         hardware: impl FnOnce(bool) -> HardwareRootResult,
     ) -> Result<(Self, MlsStateCustody), KVError> {
         let path = path.as_ref();
-        let connect = || Connection::open(path).map_err(|e| KVError::Backend(e.to_string()));
-        // Every arm resolves its root BEFORE touching the file, so a refusal
-        // leaves nothing behind.
-        match key_kind {
-            "hardware" => {
-                let (key, seed_descriptor) = hardware(false).map_err(|e| {
-                    KVError::HardwareCustodyUnavailable(format!(
-                        "the content master row says hardware; {e}; none is minted in its \
-                         place (context={MLS_STATE_CONTEXT})"
-                    ))
-                })?;
-                let store = Self::open_rooted(connect()?, move |_first_open| Ok(key))?;
-                Ok((
-                    store,
-                    MlsStateCustody {
-                        kind: MlsStateCustodyKind::Hardware,
-                        descriptor: format!(
-                            "hardware root ({seed_descriptor}); content master row: {row_descriptor}"
-                        ),
-                    },
-                ))
-            }
-            "software" => {
-                let key = software_mls_state_key(master_key_b64)?;
-                match Self::open_rooted(connect()?, move |_first_open| Ok(key)) {
-                    Ok(store) => Ok((
-                        store,
-                        MlsStateCustody {
-                            kind: MlsStateCustodyKind::Software,
-                            descriptor: format!(
-                                "software root: the persisted software content master, \
-                                 HKDF context={MLS_STATE_CONTEXT}; content master row: \
-                                 {row_descriptor}"
-                            ),
-                        },
-                    )),
-                    // The verifier refused: a store in use under another key.
-                    // The one other key it may legitimately hold is v49's.
-                    // Its seed unreachable keeps the reason (§11.7 wording);
-                    // `WrongPassphrase` means BOTH keys were tried.
-                    Err(KVError::WrongPassphrase) => {
-                        let (legacy, seed_descriptor) = match hardware(false) {
-                            Ok(v) => v,
-                            // No hardware backing: v49 refused here, so no
-                            // v49-keyed store can exist — it is wrong-keyed.
-                            Err(HardwareRootError::NotHardwareBacked(_)) => {
-                                return Err(KVError::WrongPassphrase)
-                            }
-                            Err(HardwareRootError::Unreachable(reason)) => {
-                                return Err(KVError::HardwareCustodyUnavailable(format!(
-                                    "the store refuses the software-root key, and the only other \
-                                     key it may hold (v49's, from the hardware-sealed seed) is \
-                                     unreachable: {reason}"
-                                )))
-                            }
-                        };
-                        let store = Self::open_rooted(connect()?, move |_first_open| Ok(legacy))?;
-                        Ok((
-                            store,
-                            MlsStateCustody {
-                                kind: MlsStateCustodyKind::Hardware,
-                                descriptor: format!(
-                                    "legacy-v49-hardware-keyed-under-software-row: hardware root \
-                                     ({seed_descriptor}), not re-keyed; content master row: \
-                                     {row_descriptor}"
-                                ),
-                            },
-                        ))
-                    }
-                    Err(other) => Err(other),
-                }
-            }
-            other => Err(KVError::InvalidArgument(format!(
-                "content master row has unknown key_kind {other:?}"
-            ))),
+        with_key_of_row(key_kind, master_key_b64, row_descriptor, hardware, |key| {
+            let conn = Connection::open(path).map_err(|e| KVError::Backend(e.to_string()))?;
+            Self::open_rooted(conn, move |_first_open| Ok(key))
+        })
+    }
+
+    /// The store over pairs that are in the engine's own, whose verifier was
+    /// checked.
+    #[cfg(feature = "ceg")]
+    pub(crate) fn in_the_store(pairs: SealedPairs, keys: Keys) -> Self {
+        XChaChaKvStore {
+            place: Place::Ceg(Box::new(pairs)),
+            keys,
         }
     }
 
@@ -654,87 +714,69 @@ impl XChaChaKvStore {
         )
         .map_err(|e| KVError::Backend(format!("create table: {e}")))?;
 
-        let store = XChaChaKvStore {
-            conn: Arc::new(Mutex::new(conn)),
+        Self::verify_passphrase(&conn, &keys)?;
+        Ok(XChaChaKvStore {
+            place: Place::Sqlite(Arc::new(Mutex::new(conn))),
             keys,
-        };
-
-        store.verify_passphrase()?;
-        Ok(store)
+        })
     }
 
     /// Write-once-then-check the `__verifier__` row. Returns
     /// [`KVError::WrongPassphrase`] if the verifier exists but does not
     /// open to the expected constant under the derived key.
-    fn verify_passphrase(&self) -> Result<(), KVError> {
-        let ns_bytes = VERIFIER_NS.as_bytes();
+    fn verify_passphrase(conn: &Connection, keys: &Keys) -> Result<(), KVError> {
         // Fixed, passphrase-independent blinds so every passphrase addresses
         // the same row — the AEAD open under the derived key is what detects
         // a wrong passphrase. (See VERIFIER_NS_BLIND docs.)
-        let ns_blind = VERIFIER_NS_BLIND.to_vec();
-        let key_blind = VERIFIER_KEY_BLIND.to_vec();
-        let k_value = self.keys.k_value(ns_bytes)?;
-
-        let existing: Option<(Vec<u8>, Vec<u8>)> = {
-            let conn = self.conn.lock();
-            conn.query_row(
+        let existing = conn
+            .query_row(
                 "SELECT nonce, value_ct FROM encrypted_kv \
                      WHERE ns_blind = ?1 AND key_blind = ?2",
-                rusqlite::params![ns_blind, key_blind],
+                rusqlite::params![VERIFIER_NS_BLIND.to_vec(), VERIFIER_KEY_BLIND.to_vec()],
                 |row| {
-                    let nonce: Vec<u8> = row.get("nonce")?;
-                    let value_ct: Vec<u8> = row.get("value_ct")?;
-                    Ok((nonce, value_ct))
+                    Ok(Sealed {
+                        ns_blind: VERIFIER_NS_BLIND.to_vec(),
+                        key_blind: VERIFIER_KEY_BLIND.to_vec(),
+                        nonce: row.get("nonce")?,
+                        value_ct: row.get("value_ct")?,
+                        key_nonce: vec![],
+                        key_ct: vec![],
+                    })
                 },
             )
-            .optional()?
-        };
-
+            .optional()?;
         match existing {
             None => {
                 // First open ever — write-once seal the verifier constant.
-                let (nonce, value_ct) = seal(&k_value, VERIFIER_PLAINTEXT)?;
-                let (key_nonce, key_ct) = seal(&k_value, VERIFIER_KEY)?;
-                let conn = self.conn.lock();
+                let v = keys.verifier()?;
                 conn.execute(
                     "INSERT INTO encrypted_kv \
                          (ns_blind, key_blind, nonce, value_ct, key_nonce, key_ct) \
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     rusqlite::params![
-                        ns_blind,
-                        key_blind,
-                        nonce.to_vec(),
-                        value_ct,
-                        key_nonce.to_vec(),
-                        key_ct
+                        v.ns_blind,
+                        v.key_blind,
+                        v.nonce,
+                        v.value_ct,
+                        v.key_nonce,
+                        v.key_ct
                     ],
                 )?;
                 Ok(())
             }
-            Some((nonce, value_ct)) => {
-                let nonce_arr = to_nonce(&nonce)?;
-                let opened = ciris_crypto::xchacha::open(&k_value, &nonce_arr, &value_ct)
-                    // A verifier open failure means the derived key is
-                    // wrong ⇒ wrong passphrase. Fail-fast, refuse to start.
-                    .map_err(|_| KVError::WrongPassphrase)?;
-                if opened.as_slice() == VERIFIER_PLAINTEXT {
-                    Ok(())
-                } else {
-                    Err(KVError::WrongPassphrase)
-                }
-            }
+            Some(verifier) => keys.check(&verifier),
         }
     }
 
     /// Run a blocking rusqlite closure on the tokio blocking pool, keeping
     /// the synchronous `Connection` off the async runtime threads. Mirrors
     /// [`crate::store::sqlite::SqliteBackend`]'s spawn-blocking adapter.
-    async fn blocking<T, F>(&self, f: F) -> Result<T, KVError>
+    async fn blocking<T, F>(conn: &Arc<Mutex<Connection>>, f: F) -> Result<T, KVError>
     where
         T: Send + 'static,
         F: FnOnce(&Connection) -> Result<T, KVError> + Send + 'static,
     {
-        let conn = self.conn.clone();
+        let conn = Arc::clone(conn);
         crate::host::rt::try_dispatch_blocking(move || {
             let guard = conn.lock();
             f(&guard)
@@ -759,6 +801,649 @@ impl XChaChaKvStore {
     }
 }
 
+/// What [`Engine::delete_mls_state`](crate::Engine::delete_mls_state) did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct MlsStateDeleted {
+    /// There was something of this path, and it is gone: its store, its file, or a word that its store was deleted by another path. **Never another path's.** False is no
+    /// fault: nothing that is known to be this path's was there, and the path begins anew all the same.
+    pub was_there: bool,
+    /// **So many stores were left of which nobody can say whose they are**, for their records are lost: this path's old one may be among them. Their
+    /// keys stay, sealed, and only for whoever has the master. [`Engine::delete_unnamed_mls_states`](crate::Engine::delete_unnamed_mls_states) takes them away. Always 0 but on
+    /// the CEG store.
+    pub without_record: usize,
+}
+
+/// What [`Engine::delete_unnamed_mls_states`](crate::Engine::delete_unnamed_mls_states) did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct UnnamedMlsStatesDeleted {
+    /// So many stores are gone that nobody could name.
+    pub stores: u64,
+    /// So many sealed pairs were in them. Each store has one that is not the host's: it tells the right key from a wrong one.
+    pub pairs: u64,
+}
+
+/// The head of every file of SQLite's.
+const HEAD: &[u8] = b"SQLite format 3\0";
+/// The first page of a file of ours, which has the names of its tables. It is the last that goes.
+const FIRST: u64 = 4096;
+/// The columns of a table of sealed pairs.
+const PAIR: [&str; 6] = [
+    "ns_blind",
+    "key_blind",
+    "nonce",
+    "value_ct",
+    "key_nonce",
+    "key_ct",
+];
+/// The table of the mark, which only a move makes.
+const MARK: &str = "moved_to_the_ceg_store";
+/// The tables in a file of sealed pairs, before and behind its move, with what each has to have: a name alone can be anybody's.
+const OURS: [(&str, &[&str]); 4] = [
+    ("encrypted_kv", &PAIR),
+    ("moved_pairs", &PAIR),
+    (MARK, &["store", "number", "stage"]),
+    ("moved_zeros", &["z"]),
+];
+
+/// So long a look waits for who has the file, where a host asks for this file.
+pub(crate) const WAIT: Duration = Duration::from_secs(2);
+
+/// Where the sign of a deletion stands in a file that is being wiped ([`ItsFile::wipe`]). It lies over the head's numbers, so no SQLite opens the file from then on.
+const SIGN: std::ops::Range<u64> = 16..48;
+
+/// **The file of a store that is to be deleted.** It is looked at first, and that changes no byte of it.
+pub(crate) struct ItsFile {
+    /// Behind every link.
+    file: PathBuf,
+    /// The link that led to it.
+    pub(crate) link: Option<PathBuf>,
+    what: What,
+    /// So long it waits for who has the file.
+    waits: Duration,
+    /// The store that its mark names, and the number of its move.
+    pub(crate) mark: Option<TheMark>,
+}
+
+/// What a file's mark says: the store, and the number of the move.
+pub(crate) type TheMark = ([u8; 32], [u8; 32]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum What {
+    /// There is none.
+    NotThere,
+    /// It is there, and nothing is in it.
+    Empty,
+    /// It has our tables.
+    Ours,
+    /// Zeros, or the head of a file of SQLite's and zeros behind it: a deletion that was cut off leaves that, and so does somebody else.
+    Zeros,
+    /// Nothing in it says that it is ours.
+    Unknown,
+}
+
+impl ItsFile {
+    /// An error where it is surely not to be deleted: somebody else has it open, it has tables that are not this store's, or it cannot be looked at.
+    pub(crate) fn look(path: &Path, waits: Duration) -> Result<Self, KVError> {
+        use std::io::ErrorKind::NotFound;
+        #[cfg(feature = "ceg")]
+        let file = crate::store::moving::sealed::file_at(path);
+        #[cfg(not(feature = "ceg"))]
+        let file = path.to_owned();
+        let mut its = Self {
+            file,
+            link: path.is_symlink().then(|| path.to_owned()),
+            what: What::NotThere,
+            waits,
+            mark: None,
+        };
+        match std::fs::metadata(&its.file) {
+            Ok(m) if m.is_file() => its.file = its.file.canonicalize().map_err(unread)?,
+            Ok(_) => return Err(unread("at its path is something else than a file")),
+            Err(e) if e.kind() == NotFound => return Ok(its),
+            Err(e) => return Err(unread(e)),
+        }
+        (its.what, _) = looks_like(&its.file).map_err(unread)?;
+        if its.what == What::Empty {
+            return Ok(its);
+        }
+        match tables_as_they_lie(&its.file) {
+            Ok(Tables { others, .. }) if others > 0 => return Err(is_shared()),
+            Ok(Tables { ours, mark, .. }) => {
+                its.mark = mark;
+                if ours == 0 && its.what == What::Ours {
+                    its.what = What::Unknown;
+                }
+            }
+            Err(e) => is_damage(e)?,
+        }
+        if its.what == What::Ours {
+            its.mark = its.is_free()?.or(its.mark);
+        }
+        Ok(its)
+    }
+
+    /// **Only of a file that is ours, or whose path has a store**: an error if somebody else has it open, or if it has tables of somebody else in its write-ahead file. What the
+    /// mark says there.
+    ///
+    /// Behind a process that was killed in a write this does not play its journal back. SQLite says of such a file that it would have to, and that alone says that nobody
+    /// is writing.
+    fn is_free(&self) -> Result<Option<TheMark>, KVError> {
+        use rusqlite::ErrorCode as Code;
+        let looked = match is_played_back(&self.file).map_err(unread)? {
+            true => is_being_written(&self.file, self.waits).map(|is| (!is).then(Tables::default)),
+            false => tables_in(&self.file, self.waits).map(Some),
+        };
+        let in_use = || {
+            let why = "somebody else has this file open. It was not touched";
+            says("sealed_file_in_use", why)
+        };
+        match looked {
+            Ok(None) => Err(in_use()),
+            Ok(Some(tables)) if tables.others > 0 => Err(is_shared()),
+            Ok(Some(tables)) => Ok(tables.mark),
+            Err(e) => match e.sqlite_error_code() {
+                Some(Code::DatabaseBusy | Code::DatabaseLocked) => Err(in_use()),
+                _ => is_damage(e).map(|()| None),
+            },
+        }
+    }
+
+    /// **Whether the host's word takes this file away.** `is_known`: a store is known for its path. Else it goes only if it says itself that it is ours, and what is not there,
+    /// or has nothing in it, is let be with all that is beside it.
+    pub(crate) fn goes(&self, is_known: bool) -> Result<bool, KVError> {
+        match self.what {
+            What::NotThere if !is_known && self.link.is_some() => {
+                Err(unread("its path is a link to a file that is not there"))
+            }
+            What::NotThere | What::Empty => Ok(is_known),
+            What::Ours => Ok(true),
+            What::Zeros | What::Unknown if !is_known => {
+                let why = "no store is known for this path, and nothing in the file says that it is one. It was not touched";
+                Err(unread(why))
+            }
+            // it was not asked for yet
+            What::Zeros | What::Unknown => self.is_free().map(|_| true),
+        }
+    }
+
+    #[cfg(feature = "ceg")]
+    pub(crate) fn is_there(&self) -> bool {
+        self.what != What::NotThere
+    }
+
+    /// The hash of all that is in the file itself. None: it is not there.
+    #[cfg(feature = "ceg")]
+    pub(crate) fn hash(&self) -> Result<Option<String>, KVError> {
+        let hash = self.is_there().then(|| hash_of(&self.file));
+        hash.transpose().map_err(unread)
+    }
+
+    /// The four files that SQLite can have of it. **The file itself last**: as long as it is there, the same call goes on.
+    fn all(&self) -> [PathBuf; 4] {
+        ["-journal", "-wal", "-shm", ""].map(|end| {
+            let mut name = self.file.as_os_str().to_owned();
+            name.push(end);
+            name.into()
+        })
+    }
+
+    /// Whether there is anything that [`Self::wipe`] would take away, or a link.
+    #[cfg(feature = "ceg")]
+    pub(crate) fn has_something(&self) -> bool {
+        self.link.is_some() || self.all().iter().any(|f| f.symlink_metadata().is_ok())
+    }
+
+    /// **Delete it, and what SQLite has beside it**, where it [`goes`](Self::goes). Whether there was anything. Zeros are written over each first; on a disk that writes
+    /// elsewhere they can miss the old bytes, which are sealed.
+    ///
+    /// `sign`: a random number that is written down for this deletion. **It is in the file and synced before anything else goes**, and stays in it to the end: by it the file is known
+    /// again when its bytes are not those that it had ([`is_the_one`]).
+    pub(crate) fn wipe(&self, sign: Option<&[u8; 32]>) -> Result<bool, KVError> {
+        if let Some(sign) = sign {
+            signed(&self.file, sign).map_err(not_deleted)?;
+        }
+        let mut some = false;
+        for file in self.all() {
+            let keeps = sign.is_some() && file == self.file;
+            some |= wiped(&file, keeps).map_err(not_deleted)?;
+        }
+        folder_synced(&self.file);
+        Ok(some)
+    }
+
+    /// Whether the file at `path` has this mark too, and is another one. **Nothing is changed by it.**
+    #[cfg(feature = "ceg")]
+    pub(crate) fn is_a_copy_of(&self, path: &Path) -> Result<bool, KVError> {
+        match std::fs::metadata(path) {
+            Ok(_) if same_database_file(path, &self.file) => return Ok(false),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(unread(e)),
+        }
+        match tables_as_they_lie(path) {
+            Ok(there) => Ok(there.mark.is_some() && there.mark == self.mark),
+            Err(e) => is_damage(e).map(|()| false),
+        }
+    }
+}
+
+#[cfg(feature = "ceg")]
+fn hash_of(file: &Path) -> std::io::Result<String> {
+    use sha2::{Digest as _, Sha256};
+    let mut hash = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(file)?, &mut hash)?;
+    Ok(hex::encode(hash.finalize()))
+}
+
+/// **Whether this is the file that was to be deleted**: all its bytes are those that it had then (`hash`), or it has the sign of that deletion. Nothing less says it: the heads of two
+/// files of SQLite's are the same, and often their lengths.
+#[cfg(feature = "ceg")]
+pub(crate) fn is_the_one(
+    file: &Path,
+    hash: Option<&str>,
+    sign: &[u8; 32],
+) -> Result<bool, KVError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    match std::fs::metadata(file) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(unread(e)),
+    }
+    let has_sign = || -> std::io::Result<bool> {
+        let (mut file, mut there) = (std::fs::File::open(file)?, vec![]);
+        file.seek(SeekFrom::Start(SIGN.start))?;
+        file.take(SIGN.end - SIGN.start).read_to_end(&mut there)?;
+        Ok(there == sign)
+    };
+    Ok(has_sign().map_err(unread)? || hash == Some(&hash_of(file).map_err(unread)?))
+}
+
+/// Take the link away whose file is gone. Whether it was there. One that leads to something stays.
+pub(crate) fn delete_link(link: &Path) -> Result<bool, KVError> {
+    if !link.is_symlink() || link.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(link).map_err(not_deleted)?;
+    folder_synced(link);
+    Ok(true)
+}
+
+/// So that a power cut does not bring a name back. Windows gives no folder to sync.
+fn folder_synced(of: &Path) {
+    if let Some(Ok(folder)) = of.parent().map(std::fs::File::open) {
+        _ = folder.sync_all();
+        step("a folder is synced");
+    }
+}
+
+/// **Whether nothing says that this file is one of sealed pairs.** An open leaves such a one alone. Nothing is changed by the look: SQLite would play back the journal of somebody
+/// whose process was killed, and write into a file of one zero byte.
+///
+/// A file of ours whose tables are only in its write-ahead file looks the same. Where there is such a file this says no, and who opens it has to look once more ([`Tables::of`]).
+#[cfg(feature = "ceg")]
+pub(crate) fn is_somebodys(file: &Path) -> std::io::Result<bool> {
+    let (what, has_head) = looks_like(file)?;
+    let others = match (what, tables_as_they_lie(file)) {
+        // with a head SQLite can tell: a database without a table can look so
+        (What::Zeros, _) if !has_head => return Ok(true),
+        (_, Ok(tables)) if tables.ours > 0 => return Ok(false),
+        // it is damaged, or in the middle of a write, and its first page has our names
+        (What::Ours, Err(_)) => return Ok(false),
+        (_, tables) => tables.map_or(0, |t| t.others),
+    };
+    Ok(is_played_back(file)? || others > 0 && !crate::store::moving::look::has_wal(file)?)
+}
+
+fn says(name: &str, why: impl std::fmt::Display) -> KVError {
+    KVError::Backend(format!("{name}: {why}"))
+}
+
+fn unread(why: impl std::fmt::Display) -> KVError {
+    says("sealed_file_unread", why)
+}
+
+fn not_deleted(why: impl std::fmt::Display) -> KVError {
+    says("sealed_file_not_deleted", why)
+}
+
+/// Delete the file of a store of SQLite, where nothing but the file knows of it.
+pub(crate) fn delete_its_file(path: &Path) -> Result<MlsStateDeleted, KVError> {
+    let file = ItsFile::look(path, WAIT)?;
+    let mut was_there = false;
+    if file.goes(false)? {
+        was_there = file.wipe(None)?;
+        if let Some(link) = &file.link {
+            was_there |= delete_link(link)?;
+        }
+    }
+    Ok(MlsStateDeleted {
+        was_there,
+        without_record: 0,
+    })
+}
+
+/// What the bytes say, without SQLite, which could change them; and whether the head is SQLite's.
+fn looks_like(file: &Path) -> std::io::Result<(What, bool)> {
+    use std::io::Read as _;
+    let mut open = std::fs::File::open(file)?;
+    let mut first = vec![];
+    (&mut open).take(FIRST).read_to_end(&mut first)?;
+    if first.is_empty() {
+        return Ok((What::Empty, false));
+    }
+    let has_head = first.starts_with(HEAD);
+    let has = |name: &str| first.windows(name.len()).any(|w| w == name.as_bytes());
+    // the words that made the table have its columns
+    if has_head && (has(MARK) || has(OURS[0].0) && PAIR.iter().all(|column| has(column))) {
+        return Ok((What::Ours, has_head));
+    }
+    // what [`wiped`] leaves where it is cut off: zeros, with the first page or its head as the last that is there
+    let mut is_cut_off = if has_head {
+        first.len() as u64 == FIRST
+    } else {
+        first.iter().all(|b| *b == 0)
+    };
+    let (mut part, mut behind) = (vec![0; 1 << 16], 0);
+    while is_cut_off {
+        let n = open.read(&mut part)?;
+        if n == 0 {
+            break;
+        }
+        behind += n;
+        is_cut_off = part[..n].iter().all(|b| *b == 0);
+    }
+    let what = match is_cut_off && (behind > 0 || !has_head) {
+        true => What::Zeros,
+        false => What::Unknown,
+    };
+    Ok((what, has_head))
+}
+
+/// These two alone say that a file is damaged. Any other error says that it was not looked at.
+fn is_damage(e: rusqlite::Error) -> Result<(), KVError> {
+    use rusqlite::ErrorCode as Code;
+    match e.sqlite_error_code() {
+        Some(Code::NotADatabase | Code::DatabaseCorrupt) => Ok(()),
+        _ => Err(unread(e)),
+    }
+}
+
+fn is_shared() -> KVError {
+    let why = "this file has tables that are not of sealed pairs. It was not touched";
+    says("sealed_file_shared", why)
+}
+
+/// The tables of a file: how many are of sealed pairs and how many are not, and the store that its mark names.
+#[derive(Default)]
+pub(crate) struct Tables {
+    pub(crate) ours: usize,
+    pub(crate) others: usize,
+    mark: Option<TheMark>,
+}
+
+impl Tables {
+    pub(crate) fn of(c: &Connection) -> rusqlite::Result<Self> {
+        // of a table of somebody else only the name is asked for: one can need a module that is not here
+        let tables = format!(
+            "SELECT name, CASE WHEN name IN ('{}') THEN (SELECT group_concat(name, ' ') FROM pragma_table_info(t.name)) END FROM sqlite_master t \
+             WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
+            OURS.map(|(name, _)| name).join("', '")
+        );
+        let mut tables = c.prepare(&tables)?;
+        let tables = tables.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let tables = tables.collect::<rusqlite::Result<Vec<(String, Option<String>)>>>()?;
+        let is = |(name, has): &(String, Option<String>)| {
+            let has: Vec<_> = has.iter().flat_map(|has| has.split(' ')).collect();
+            let ours = OURS.iter().find(|ours| ours.0 == name);
+            ours.filter(|ours| ours.1.iter().all(|column| has.contains(column)))
+        };
+        let ours: Vec<_> = tables.iter().filter_map(is).map(|ours| ours.0).collect();
+        // the zeros are of a file that is being emptied, and that one has its mark
+        let zeros_alone = ours.contains(&"moved_zeros") && !ours.contains(&MARK);
+        let ours = ours.len() - usize::from(zeros_alone);
+        let others = tables.len() - ours;
+        let mark = "SELECT store, number FROM moved_to_the_ceg_store";
+        let mark = c.query_row(mark, [], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+        Ok(Self { ours, others, mark })
+    }
+}
+
+/// **What the file itself has, and nothing is changed by it, whoever's it is**: no lock is taken, nothing is written, no journal is played back, and no file is made beside it. So it says
+/// nothing of what is only in a write-ahead file, and behind a write that was cut off it tells of the middle of it.
+fn tables_as_they_lie(file: &Path) -> rusqlite::Result<Tables> {
+    use rusqlite::OpenFlags;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let address = format!("{}?mode=ro&immutable=1", address_of(file));
+    Tables::of(&Connection::open_with_flags(address, flags)?)
+}
+
+/// The address by which SQLite opens this file, whose path is a whole one.
+fn address_of(file: &Path) -> String {
+    let mut path = file.as_os_str().as_encoded_bytes().to_vec();
+    if std::path::MAIN_SEPARATOR == '\\' {
+        // `\\?\C:\a` and `\\?\UNC\server\a` are how that system says it
+        if path.starts_with(br"\\?\UNC\") {
+            path.drain(..7);
+        } else if path.starts_with(br"\\?\") {
+            path.drain(..4);
+        }
+        path.iter_mut()
+            .filter(|b| **b == b'\\')
+            .for_each(|b| *b = b'/');
+        path.insert(0, b'/');
+    }
+    let mut address = String::from("file://");
+    for b in path {
+        if b.is_ascii_alphanumeric() || b"/:._-".contains(&b) {
+            address.push(char::from(b));
+        } else {
+            address.push_str(&format!("%{b:02X}"));
+        }
+    }
+    address
+}
+
+/// Whether a rollback journal is beside the file that SQLite would take for one of a write that was cut off, if nobody is writing. It goes by the first byte too.
+fn is_played_back(file: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    let mut name = file.as_os_str().to_owned();
+    name.push("-journal");
+    let mut first = [0];
+    match std::fs::File::open(name) {
+        Ok(mut journal) => Ok(journal.read(&mut first)? == 1 && first != [0]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// So long this connection waits for who has the file. It reads nothing for that.
+fn waits_for(c: &Connection, time: Duration) -> rusqlite::Result<()> {
+    c.execute_batch(&format!("PRAGMA busy_timeout = {}", time.as_millis()))
+}
+
+/// Whether somebody is writing this file, which has a journal beside it. For who may only read, SQLite does not play one back: it says so.
+fn is_being_written(file: &Path, waits: Duration) -> rusqlite::Result<bool> {
+    use rusqlite::{ffi::SQLITE_READONLY_ROLLBACK, OpenFlags};
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let c = Connection::open_with_flags(file, flags)?;
+    waits_for(&c, waits)?;
+    match c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())) {
+        // it found a lock of somebody who writes, and left the journal to them
+        Ok(()) => Ok(true),
+        Err(e) if e.sqlite_error().map(|e| e.extended_code) == Some(SQLITE_READONLY_ROLLBACK) => {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The same with what is in the write-ahead file, for a file that is ours. It holds the file alone while it looks.
+fn tables_in(file: &Path, waits: Duration) -> rusqlite::Result<Tables> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let c = Connection::open_with_flags(file, flags)?;
+    waits_for(&c, waits)?;
+    // or its end would bring the write-ahead file into it, and delete that as it is
+    c.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
+    c.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT")?;
+    Tables::of(&c)
+}
+
+/// A place where a test can end the process.
+fn step(_name: &'static str) {
+    #[cfg(feature = "ceg")]
+    crate::store::moving::sealed::step(_name);
+}
+
+/// Write the sign of a deletion into this file, if it is there.
+fn signed(file: &Path, sign: &[u8; 32]) -> std::io::Result<()> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let mut open = match std::fs::OpenOptions::new().write(true).open(file) {
+        Ok(open) => open,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    open.seek(SeekFrom::Start(SIGN.start))?;
+    open.write_all(sign)?;
+    step("a file has its sign");
+    synced(&open)
+}
+
+/// Write zeros over this file and delete it. Whether it was there. What says that it is ours goes last, so that a file which is half done is known ([`looks_like`]); `keeps_sign`: and
+/// the sign of the deletion not at all.
+fn wiped(file: &Path, keeps_sign: bool) -> std::io::Result<bool> {
+    let mut open = match std::fs::OpenOptions::new().write(true).open(file) {
+        Ok(open) => open,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let len = open.metadata()?.len();
+    let (first, head) = (FIRST.min(len), (HEAD.len() as u64).min(len));
+    let behind = if keeps_sign { SIGN.end } else { head };
+    for (from, to) in [(first, len), (behind, first), (0, head)] {
+        if from < to {
+            zeros(&mut open, from, to)?;
+            synced(&open)?;
+        }
+    }
+    drop(open);
+    std::fs::remove_file(file)?;
+    step("a file is gone");
+    Ok(true)
+}
+
+// Each of these says that it was done: a test has the order of them from that.
+
+fn zeros(file: &mut std::fs::File, from: u64, to: u64) -> std::io::Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    file.seek(SeekFrom::Start(from))?;
+    std::io::copy(&mut std::io::repeat(0).take(to - from), file)?;
+    step("a part of a file is zeros");
+    Ok(())
+}
+
+fn synced(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_all()?;
+    step("a file is synced");
+    Ok(())
+}
+
+/// The arms of [`XChaChaKvStore::open_mls_state_from_row`], which has the words
+/// for them, over whatever holds the pairs: `open` is called with the key that
+/// the row names, and where it answers [`KVError::WrongPassphrase`] under a
+/// software row, with v49's.
+pub(crate) fn with_key_of_row<T>(
+    key_kind: &str,
+    master_key_b64: Option<&str>,
+    row_descriptor: &str,
+    hardware: impl FnOnce(bool) -> HardwareRootResult,
+    open: impl Fn(Zeroizing<Vec<u8>>) -> Result<T, KVError>,
+) -> Result<(T, MlsStateCustody), KVError> {
+    // Every arm resolves its root BEFORE `open`, so a refusal leaves nothing
+    // behind.
+    match key_kind {
+        "hardware" => {
+            let (key, seed_descriptor) = hardware(false).map_err(|e| {
+                KVError::HardwareCustodyUnavailable(format!(
+                    "the content master row says hardware; {e}; none is minted in its \
+                     place (context={MLS_STATE_CONTEXT})"
+                ))
+            })?;
+            let store = open(key)?;
+            Ok((
+                store,
+                MlsStateCustody {
+                    kind: MlsStateCustodyKind::Hardware,
+                    descriptor: format!(
+                        "hardware root ({seed_descriptor}); content master row: {row_descriptor}"
+                    ),
+                },
+            ))
+        }
+        "software" => {
+            let key = software_mls_state_key(master_key_b64)?;
+            match open(key) {
+                Ok(store) => Ok((
+                    store,
+                    MlsStateCustody {
+                        kind: MlsStateCustodyKind::Software,
+                        descriptor: format!(
+                            "software root: the persisted software content master, \
+                             HKDF context={MLS_STATE_CONTEXT}; content master row: \
+                             {row_descriptor}"
+                        ),
+                    },
+                )),
+                // The verifier refused: a store in use under another key.
+                // The one other key it may legitimately hold is v49's.
+                // Its seed unreachable keeps the reason (§11.7 wording);
+                // `WrongPassphrase` means BOTH keys were tried.
+                Err(KVError::WrongPassphrase) => {
+                    let (legacy, seed_descriptor) = match hardware(false) {
+                        Ok(v) => v,
+                        // No hardware backing: v49 refused here, so no
+                        // v49-keyed store can exist — it is wrong-keyed.
+                        Err(HardwareRootError::NotHardwareBacked(_)) => {
+                            return Err(KVError::WrongPassphrase)
+                        }
+                        Err(HardwareRootError::Unreachable(reason)) => {
+                            return Err(KVError::HardwareCustodyUnavailable(format!(
+                                "the store refuses the software-root key, and the only other \
+                                 key it may hold (v49's, from the hardware-sealed seed) is \
+                                 unreachable: {reason}"
+                            )))
+                        }
+                    };
+                    let store = open(legacy)?;
+                    Ok((
+                        store,
+                        MlsStateCustody {
+                            kind: MlsStateCustodyKind::Hardware,
+                            descriptor: format!(
+                                "legacy-v49-hardware-keyed-under-software-row: hardware root \
+                                 ({seed_descriptor}), not re-keyed; content master row: \
+                                 {row_descriptor}"
+                            ),
+                        },
+                    ))
+                }
+                Err(other) => Err(other),
+            }
+        }
+        other => Err(KVError::InvalidArgument(format!(
+            "content master row has unknown key_kind {other:?}"
+        ))),
+    }
+}
+
 /// v62.0.0 (slice D, P11) — do `a` and `b` name one database file? Compared
 /// canonically where both resolve (an existing file, a native host); by the
 /// literal path otherwise (a file not created yet, or a host with no
@@ -769,6 +1454,13 @@ pub fn same_database_file(a: &Path, b: &Path) -> bool {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => a == b,
     }
+}
+
+/// Open what [`seal`] sealed. A failure is the row's: the verifier has shown
+/// that the key is right.
+pub(crate) fn unseal(key: &[u8; KEY_LEN], nonce: &[u8], sealed: &[u8]) -> Result<Vec<u8>, KVError> {
+    ciris_crypto::xchacha::open(key, &to_nonce(nonce)?, sealed)
+        .map_err(|e| KVError::AuthFailure(e.to_string()))
 }
 
 /// Coerce a stored nonce blob to the fixed 24-byte array, rejecting a
@@ -785,6 +1477,8 @@ fn to_nonce(b: &[u8]) -> Result<[u8; NONCE_LEN], KVError> {
     Ok(n)
 }
 
+// without the CEG store there is one place alone
+#[cfg_attr(not(feature = "ceg"), allow(clippy::infallible_destructuring_match))]
 impl EncryptedKVStore for XChaChaKvStore {
     fn get(
         &self,
@@ -799,33 +1493,38 @@ impl EncryptedKVStore for XChaChaKvStore {
             let k_value = self.keys.k_value(&ns_bytes)?;
             Ok::<_, KVError>((ns_blind, key_blind, k_value))
         })();
+        #[cfg(feature = "ceg")]
+        let ns_bytes = ns.as_bytes().to_vec();
         async move {
             let (ns_blind, key_blind, k_value) = res?;
-            let row: Option<(Vec<u8>, Vec<u8>)> = self
-                .blocking(move |conn| {
-                    conn.query_row(
-                        "SELECT nonce, value_ct FROM encrypted_kv \
-                             WHERE ns_blind = ?1 AND key_blind = ?2",
-                        rusqlite::params![ns_blind, key_blind],
-                        |row| {
-                            let nonce: Vec<u8> = row.get("nonce")?;
-                            let value_ct: Vec<u8> = row.get("value_ct")?;
-                            Ok((nonce, value_ct))
-                        },
-                    )
-                    .optional()
-                    .map_err(KVError::from)
-                })
-                .await?;
-            match row {
-                None => Ok(None),
-                Some((nonce, value_ct)) => {
-                    let nonce_arr = to_nonce(&nonce)?;
-                    let pt = ciris_crypto::xchacha::open(&k_value, &nonce_arr, &value_ct)
-                        .map_err(|e| KVError::AuthFailure(e.to_string()))?;
-                    Ok(Some(pt))
+            let conn = match &self.place {
+                Place::Sqlite(conn) => conn,
+                #[cfg(feature = "ceg")]
+                Place::Ceg(pairs) => {
+                    let Some(pair) = pairs.get(&ns_blind, &key_blind).await? else {
+                        return Ok(None);
+                    };
+                    self.keys.is_in_its_place(&ns_bytes, &k_value, &pair)?;
+                    return unseal(&k_value, &pair.nonce, &pair.value_ct).map(Some);
                 }
-            }
+            };
+            let row: Option<(Vec<u8>, Vec<u8>)> = Self::blocking(conn, move |conn| {
+                conn.query_row(
+                    "SELECT nonce, value_ct FROM encrypted_kv \
+                             WHERE ns_blind = ?1 AND key_blind = ?2",
+                    rusqlite::params![ns_blind, key_blind],
+                    |row| {
+                        let nonce: Vec<u8> = row.get("nonce")?;
+                        let value_ct: Vec<u8> = row.get("value_ct")?;
+                        Ok((nonce, value_ct))
+                    },
+                )
+                .optional()
+                .map_err(KVError::from)
+            })
+            .await?;
+            row.map(|(nonce, value_ct)| unseal(&k_value, &nonce, &value_ct))
+                .transpose()
         }
     }
 
@@ -843,18 +1542,23 @@ impl EncryptedKVStore for XChaChaKvStore {
             let k_value = self.keys.k_value(&ns_bytes)?;
             let (nonce, value_ct) = seal(&k_value, value)?;
             let (key_nonce, key_ct) = seal(&k_value, key)?;
-            Ok::<_, KVError>((
+            Ok::<_, KVError>(Sealed {
                 ns_blind,
                 key_blind,
-                nonce.to_vec(),
+                nonce: nonce.to_vec(),
                 value_ct,
-                key_nonce.to_vec(),
+                key_nonce: key_nonce.to_vec(),
                 key_ct,
-            ))
+            })
         })();
         async move {
-            let (ns_blind, key_blind, nonce, value_ct, key_nonce, key_ct) = res?;
-            self.blocking(move |conn| {
+            let pair = res?;
+            let conn = match &self.place {
+                Place::Sqlite(conn) => conn,
+                #[cfg(feature = "ceg")]
+                Place::Ceg(pairs) => return pairs.put(pair).await,
+            };
+            Self::blocking(conn, move |conn| {
                 // First-write-wins is NOT the policy here (unlike scope
                 // blobs) — a KV store overwrites. UPSERT on the PK.
                 conn.execute(
@@ -866,7 +1570,14 @@ impl EncryptedKVStore for XChaChaKvStore {
                              value_ct = excluded.value_ct, \
                              key_nonce = excluded.key_nonce, \
                              key_ct = excluded.key_ct",
-                    rusqlite::params![ns_blind, key_blind, nonce, value_ct, key_nonce, key_ct],
+                    rusqlite::params![
+                        pair.ns_blind,
+                        pair.key_blind,
+                        pair.nonce,
+                        pair.value_ct,
+                        pair.key_nonce,
+                        pair.key_ct
+                    ],
                 )
                 .map(|_| ())
                 .map_err(KVError::from)
@@ -885,7 +1596,12 @@ impl EncryptedKVStore for XChaChaKvStore {
         })();
         async move {
             let (ns_blind, key_blind) = res?;
-            self.blocking(move |conn| {
+            let conn = match &self.place {
+                Place::Sqlite(conn) => conn,
+                #[cfg(feature = "ceg")]
+                Place::Ceg(pairs) => return pairs.delete(&ns_blind, &key_blind).await,
+            };
+            Self::blocking(conn, move |conn| {
                 conn.execute(
                     "DELETE FROM encrypted_kv WHERE ns_blind = ?1 AND key_blind = ?2",
                     rusqlite::params![ns_blind, key_blind],
@@ -902,9 +1618,6 @@ impl EncryptedKVStore for XChaChaKvStore {
         ns: &str,
         prefix: &[u8],
     ) -> impl Future<Output = Result<Vec<KvPair>, KVError>> + Send {
-        // Sealed-row tuple fetched for each namespace member:
-        // `(nonce, value_ct, key_nonce, key_ct)`.
-        type ScanRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
         let res = (|| {
             Self::check_ns(ns)?;
             let ns_bytes = ns.as_bytes().to_vec();
@@ -913,42 +1626,50 @@ impl EncryptedKVStore for XChaChaKvStore {
             Ok::<_, KVError>((ns_blind, k_value))
         })();
         let prefix = prefix.to_vec();
+        #[cfg(feature = "ceg")]
+        let ns_bytes = ns.as_bytes().to_vec();
         async move {
             let (ns_blind, k_value) = res?;
             // Pull every row in the namespace (exact ns_blind match), then
             // open + filter in this task. O(namespace size).
-            let rows: Vec<ScanRow> = self
-                .blocking(move |conn| {
-                    let mut stmt = conn.prepare(
-                        "SELECT nonce, value_ct, key_nonce, key_ct FROM encrypted_kv \
-                             WHERE ns_blind = ?1",
-                    )?;
-                    let mapped = stmt.query_map(rusqlite::params![ns_blind], |row| {
-                        let nonce: Vec<u8> = row.get("nonce")?;
-                        let value_ct: Vec<u8> = row.get("value_ct")?;
-                        let key_nonce: Vec<u8> = row.get("key_nonce")?;
-                        let key_ct: Vec<u8> = row.get("key_ct")?;
-                        Ok((nonce, value_ct, key_nonce, key_ct))
-                    })?;
-                    let mut out = Vec::new();
-                    for r in mapped {
-                        out.push(r?);
+            let rows: Vec<Sealed> = match &self.place {
+                #[cfg(feature = "ceg")]
+                Place::Ceg(pairs) => {
+                    let all = pairs.all(&ns_blind).await?;
+                    for pair in &all {
+                        self.keys.is_in_its_place(&ns_bytes, &k_value, pair)?;
                     }
-                    Ok(out)
-                })
-                .await?;
+                    all
+                }
+                Place::Sqlite(conn) => {
+                    Self::blocking(conn, move |conn| {
+                        let mut stmt = conn.prepare(
+                            "SELECT ns_blind, key_blind, nonce, value_ct, key_nonce, key_ct \
+                                 FROM encrypted_kv WHERE ns_blind = ?1",
+                        )?;
+                        let mapped = stmt.query_map(rusqlite::params![ns_blind], |row| {
+                            Ok(Sealed {
+                                ns_blind: row.get("ns_blind")?,
+                                key_blind: row.get("key_blind")?,
+                                nonce: row.get("nonce")?,
+                                value_ct: row.get("value_ct")?,
+                                key_nonce: row.get("key_nonce")?,
+                                key_ct: row.get("key_ct")?,
+                            })
+                        })?;
+                        Ok(mapped.collect::<Result<_, _>>()?)
+                    })
+                    .await?
+                }
+            };
 
             let mut result = Vec::new();
-            for (nonce, value_ct, key_nonce, key_ct) in rows {
-                let key_nonce_arr = to_nonce(&key_nonce)?;
-                let plain_key = ciris_crypto::xchacha::open(&k_value, &key_nonce_arr, &key_ct)
-                    .map_err(|e| KVError::AuthFailure(e.to_string()))?;
+            for row in rows {
+                let plain_key = unseal(&k_value, &row.key_nonce, &row.key_ct)?;
                 if !plain_key.starts_with(&prefix) {
                     continue;
                 }
-                let nonce_arr = to_nonce(&nonce)?;
-                let plain_value = ciris_crypto::xchacha::open(&k_value, &nonce_arr, &value_ct)
-                    .map_err(|e| KVError::AuthFailure(e.to_string()))?;
+                let plain_value = unseal(&k_value, &row.nonce, &row.value_ct)?;
                 result.push((plain_key, plain_value));
             }
             Ok(result)
