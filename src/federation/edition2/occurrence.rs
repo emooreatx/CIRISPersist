@@ -30,7 +30,7 @@
 //! When the bind lands it is written to the typed table the JSON door
 //! writes (`federation_identity_occurrences`, its V161 history, and the
 //! `transport_destinations` route it projects) by
-//! [`crate::federation::FederationDirectory::put_identity_occurrence_edition2`].
+//! `crate::federation::FederationDirectory::put_identity_occurrence_edition2`.
 //!
 //! **The occurrence arm** (the rc21 rule, CC 3.1.3): a key admitted as a
 //! live, unevicted `identity:occurrence` of `iss` is a key of `iss`. Without
@@ -517,7 +517,7 @@ where
 // ─────────────────────────────────────────────────────────────────────────
 
 /// An admitted occurrence bind, ready for the typed table
-/// ([`crate::federation::FederationDirectory::put_identity_occurrence_edition2`]).
+/// (`crate::federation::FederationDirectory::put_identity_occurrence_edition2`).
 #[derive(Clone, Debug)]
 pub struct OccurrenceBind {
     /// The typed row (`persist_row_hash` is computed by the write).
@@ -1107,6 +1107,11 @@ where
 /// head is a renewal concludes nothing. The least first record is the
 /// presentation's handle where no bind stands on any. `None` when neither
 /// is held. For producers (Server) and the fixtures.
+///
+/// Since v62.0.0 the statement door settles no proposal, so this answers the
+/// identity's first key record however long its list is. A device's or a
+/// node's own rows about itself name that; a CHANGE OF A PERSON'S LIST takes
+/// [`crate::ask::seats::next_list_change`], which reads the list.
 ///
 /// # Errors
 /// Directory read failures.
