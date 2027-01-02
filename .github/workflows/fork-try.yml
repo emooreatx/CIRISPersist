@@ -1,0 +1,23 @@
+name: old file
+on:
+  push:
+    branches: ['try/tables-rev-sealed-old*']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+jobs:
+  named:
+    name: "the new store"
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal --no-self-update || true
+      - name: the named tests
+        run: cargo test --features encrypted-kv --test rev_old_file -- --nocapture
