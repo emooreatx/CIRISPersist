@@ -1,0 +1,2 @@
+--test tables_audit --test tables_traces --lib
+all()
