@@ -150,17 +150,6 @@ impl Report {
     }
 }
 
-#[cfg(feature = "postgres")]
-impl MigrationError {
-    /// The postgres SQLSTATE of a failed apply, when the server sent one.
-    pub(crate) fn sqlstate(&self) -> Option<&str> {
-        match self {
-            Self::Apply { sqlstate, .. } => sqlstate.as_deref(),
-            _ => None,
-        }
-    }
-}
-
 /// refinery's checksum (`Migration::unapplied`): SipHash-1-3, keys (0, 0),
 /// over `name`, `version`, `sql` through `Hash`.
 pub(crate) fn checksum(name: &str, version: i32, sql: &str) -> u64 {
@@ -241,13 +230,9 @@ pub(crate) fn applied_query(table: &str) -> String {
 /// The history row insert: refinery's column order, bound.
 pub(crate) fn insert_query(table: &str, dialect: Dialect) -> String {
     match dialect {
-        #[cfg(feature = "sqlite")]
+        #[cfg(any(feature = "sqlite", feature = "ceg"))]
         Dialect::Sqlite => format!(
             "INSERT INTO {table} (version, name, applied_on, checksum) VALUES (?1, ?2, ?3, ?4)"
-        ),
-        #[cfg(feature = "postgres")]
-        Dialect::Postgres => format!(
-            "INSERT INTO {table} (version, name, applied_on, checksum) VALUES ($1, $2, $3, $4)"
         ),
     }
 }
@@ -255,10 +240,8 @@ pub(crate) fn insert_query(table: &str, dialect: Dialect) -> String {
 /// Which bind syntax [`insert_query`] speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dialect {
-    #[cfg(feature = "sqlite")]
+    #[cfg(any(feature = "sqlite", feature = "ceg"))]
     Sqlite,
-    #[cfg(feature = "postgres")]
-    Postgres,
 }
 
 /// A history row's checksum column, which refinery wrote as a decimal `u64`.
@@ -333,7 +316,7 @@ pub(crate) fn plan<'m>(
 /// Migrate `conn` to `target` (every migration when `None`), stamping each
 /// applied row with `now()`. Each migration's SQL and its history row commit
 /// in one IMMEDIATE transaction (CIRISPersist#1238).
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "ceg"))]
 pub(crate) fn run_sqlite(
     conn: &mut rusqlite::Connection,
     migrations: &[Migration],
@@ -376,7 +359,7 @@ pub(crate) fn run_sqlite(
             detail: e.to_string(),
             sqlstate: None,
         };
-        let tx = crate::store::sqlite_conn_model::write_tx(conn).map_err(fail)?;
+        let tx = crate::store::old_sqlite::write_tx(conn).map_err(fail)?;
         tx.execute_batch(m.sql).map_err(fail)?;
         tx.execute(
             &insert_query(TABLE, Dialect::Sqlite),
@@ -390,91 +373,18 @@ pub(crate) fn run_sqlite(
 }
 
 /// The SQLite migrations, parsed once per call.
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "ceg"))]
 pub(crate) fn sqlite_migrations() -> Vec<Migration> {
     embedded(SQLITE_MIGRATIONS)
 }
 
 // ── Postgres ──────────────────────────────────────────────────────────────
 
-/// The postgres history table: persist's name, not refinery's default.
-#[cfg(feature = "postgres")]
-pub(crate) const POSTGRES_HISTORY_TABLE: &str = "ciris_persist_schema_history";
-
-/// Migrate `client` to `target`, as [`run_sqlite`]; each migration's SQL
-/// and its history row in one transaction (refinery's postgres shape).
-#[cfg(feature = "postgres")]
-pub(crate) async fn run_postgres(
-    client: &mut tokio_postgres::Client,
-    migrations: &[Migration],
-    target: Option<i32>,
-    now: &(dyn Fn() -> DateTime<Utc> + Sync),
-) -> Result<Report, MigrationError> {
-    let table = POSTGRES_HISTORY_TABLE;
-    let hist = |e: tokio_postgres::Error| MigrationError::History(e.to_string());
-    client
-        .batch_execute(&history_table_ddl(table))
-        .await
-        .map_err(hist)?;
-    let rows = client
-        .query(&applied_query(table), &[])
-        .await
-        .map_err(hist)?;
-    let applied = rows
-        .iter()
-        .map(|r| {
-            let version: i32 = r.try_get(0).map_err(hist)?;
-            let name: String = r.try_get(1).map_err(hist)?;
-            let raw: String = r.try_get(3).map_err(hist)?;
-            Ok(Applied {
-                version,
-                checksum: parse_checksum(version, &raw)?,
-                name,
-            })
-        })
-        .collect::<Result<Vec<_>, MigrationError>>()?;
-    let mut report = Report::default();
-    for m in plan(&applied, migrations, target)? {
-        let applied_on = format_applied_on(now())?;
-        let fail = |e: tokio_postgres::Error| MigrationError::Apply {
-            version: m.version,
-            name: m.name.clone(),
-            sqlstate: e.code().map(|c| c.code().to_owned()),
-            detail: match e.as_db_error() {
-                Some(db) => db.to_string(),
-                None => e.to_string(),
-            },
-        };
-        let tx = client.transaction().await.map_err(fail)?;
-        tx.batch_execute(m.sql).await.map_err(fail)?;
-        tx.execute(
-            &insert_query(table, Dialect::Postgres),
-            &[&m.version, &m.name, &applied_on, &m.checksum.to_string()],
-        )
-        .await
-        .map_err(fail)?;
-        tx.commit().await.map_err(fail)?;
-        report.applied.push((m.version, m.name.clone()));
-    }
-    Ok(report)
-}
-
-/// The postgres migrations, parsed once per call.
-#[cfg(feature = "postgres")]
-pub(crate) fn postgres_migrations() -> Vec<Migration> {
-    embedded(POSTGRES_MIGRATIONS)
-}
-
 // ── witnesses: refinery (a dev-dependency) is the oracle ──────────────────
 
 #[cfg(all(test, feature = "sqlite"))]
 mod refinery_sqlite {
     refinery::embed_migrations!("migrations/sqlite/lens");
-}
-
-#[cfg(all(test, feature = "postgres"))]
-mod refinery_postgres {
-    refinery::embed_migrations!("migrations/postgres/lens");
 }
 
 #[cfg(test)]
@@ -524,19 +434,11 @@ mod tests {
     fn i1818_checksums_names_and_the_instant_are_refinerys() {
         #[allow(unused_mut)]
         let mut lists: Vec<(&str, Vec<Migration>, Vec<refinery::Migration>)> = Vec::new();
-        #[cfg(feature = "sqlite")]
+        #[cfg(any(feature = "sqlite", feature = "ceg"))]
         lists.push((
             "sqlite",
             sqlite_migrations(),
             refinery_sqlite::migrations::runner()
-                .get_migrations()
-                .clone(),
-        ));
-        #[cfg(feature = "postgres")]
-        lists.push((
-            "postgres",
-            postgres_migrations(),
-            refinery_postgres::migrations::runner()
                 .get_migrations()
                 .clone(),
         ));
@@ -887,155 +789,5 @@ mod sqlite_witnesses {
                 assert_eq!(err.to_string(), theirs.to_string(), "I1821 {tag}: refinery's text");
             }
         }
-    }
-}
-
-#[cfg(all(test, feature = "postgres"))]
-mod postgres_witnesses {
-    use super::*;
-
-    type Row = (i32, String, String, String);
-
-    async fn history(c: &tokio_postgres::Client) -> Vec<Row> {
-        c.query(
-            "SELECT version, name, applied_on, checksum FROM ciris_persist_schema_history \
-             ORDER BY version",
-            &[],
-        )
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
-        .collect()
-    }
-
-    async fn column_types(c: &tokio_postgres::Client) -> Vec<(String, String)> {
-        c.query(
-            "SELECT column_name::text, data_type::text FROM information_schema.columns \
-             WHERE table_name = 'ciris_persist_schema_history' ORDER BY ordinal_position",
-            &[],
-        )
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect()
-    }
-
-    /// **I1822 (postgres) — refinery's rows, and the refusals.** refinery
-    /// and persist's runner each migrate an empty database: the same rows
-    /// (version, name, checksum), the same column types, the injected
-    /// instants. An edited checksum then refuses as divergent and a row with
-    /// no file as missing, with refinery's text, writing nothing. **I1951
-    /// (postgres):** a database carrying edition 1's history refuses with
-    /// `EditionOneHistory`, applying nothing.
-    #[tokio::test]
-    async fn i1822_refinerys_rows_and_refusals_postgres() {
-        let (Some(a), Some(b), Some(e1)) = (
-            crate::test_pg::empty_dsn(),
-            crate::test_pg::empty_dsn(),
-            crate::test_pg::empty_dsn(),
-        ) else {
-            eprintln!("skipping: no test postgres");
-            return;
-        };
-        let migs = postgres_migrations();
-        let mut ca = crate::store::postgres::dedicated_connect_to(&a)
-            .await
-            .unwrap();
-        let mut r = refinery_postgres::migrations::runner();
-        r.set_migration_table_name(POSTGRES_HISTORY_TABLE);
-        r.run_async(&mut ca).await.unwrap();
-        let theirs = history(&ca).await;
-
-        let mut cb = crate::store::postgres::dedicated_connect_to(&b)
-            .await
-            .unwrap();
-        let (now_b, at_b) = test_clock();
-        run_postgres(&mut cb, &migs, None, &now_b).await.unwrap();
-        let ours = history(&cb).await;
-        let key = |r: &Row| (r.0, r.1.clone(), r.3.clone());
-        assert_eq!(
-            ours.iter().map(key).collect::<Vec<_>>(),
-            theirs.iter().map(key).collect::<Vec<_>>(),
-            "I1822: refinery's version, name and checksum on every row"
-        );
-        for (i, r) in ours.iter().enumerate() {
-            assert_eq!(
-                r.2,
-                format_applied_on(at_b(i)).unwrap(),
-                "I1822: V{} applied_on",
-                r.0
-            );
-        }
-        assert_eq!(
-            column_types(&cb).await,
-            column_types(&ca).await,
-            "I1822: column types"
-        );
-        assert!(run_postgres(&mut cb, &migs, None, &now_b)
-            .await
-            .unwrap()
-            .applied
-            .is_empty());
-
-        let v = migs[0].version;
-        for (tag, tamper, c) in [
-            ("edited checksum", format!("UPDATE ciris_persist_schema_history SET checksum = '1' WHERE version = {v}"), &mut cb),
-            ("row with no file", "INSERT INTO ciris_persist_schema_history VALUES (9999, 'ghost', '2026-01-01T00:00:00Z', '1')".to_owned(), &mut ca),
-        ] {
-            c.batch_execute(&tamper).await.unwrap();
-            let rows = history(c).await;
-            let err = run_postgres(c, &migs, None, &now_b).await.unwrap_err();
-            let mut theirs = refinery_postgres::migrations::runner();
-            theirs.set_migration_table_name(POSTGRES_HISTORY_TABLE);
-            let theirs = theirs.run_async(c).await.unwrap_err();
-            eprintln!("I1822 {tag}: ours {err}; refinery {theirs}");
-            let ok = match tag {
-                "edited checksum" => matches!(&err, MigrationError::Divergent { applied, .. } if applied.0 == v),
-                _ => matches!(&err, MigrationError::Missing { version: 9999, .. }),
-            };
-            assert!(ok, "I1822 {tag}: {err:?}");
-            assert_eq!(err.to_string(), theirs.to_string(), "I1822 {tag}: refinery's text");
-            assert_eq!(history(c).await, rows, "I1822 {tag}: no row written");
-        }
-
-        let mut c1 = crate::store::postgres::dedicated_connect_to(&e1)
-            .await
-            .unwrap();
-        c1.batch_execute(&history_table_ddl(POSTGRES_HISTORY_TABLE))
-            .await
-            .unwrap();
-        for (ver, n, sum) in super::edition_one_history("postgres") {
-            c1.execute(
-                "INSERT INTO ciris_persist_schema_history VALUES ($1, $2, '2026-01-01T00:00:00Z', $3)",
-                &[&ver, &n, &sum],
-            )
-            .await
-            .unwrap();
-        }
-        let before = history(&c1).await;
-        let err = run_postgres(&mut c1, &migs, None, &now_b)
-            .await
-            .unwrap_err();
-        assert_eq!(
-            err,
-            MigrationError::EditionOneHistory { head: 216 },
-            "I1951 (postgres)"
-        );
-        assert_eq!(
-            history(&c1).await,
-            before,
-            "I1951 (postgres): no row written"
-        );
-        let n: i64 = c1
-            .query_one(
-                "SELECT count(*) FROM pg_namespace WHERE nspname = 'cirislens'",
-                &[],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        assert_eq!(n, 0, "I1951 (postgres): nothing applied");
     }
 }

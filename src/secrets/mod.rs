@@ -62,15 +62,18 @@ pub mod crypto;
 // `-D warnings`. (Surfaced by the v17.4.0 bench-attribution hardening — the
 // `| tee` mask had hidden this compile break.)
 #[cfg(feature = "secrets")]
-#[cfg_attr(not(any(feature = "postgres", feature = "sqlite")), allow(dead_code))]
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) mod hardware;
 
 #[cfg(feature = "secrets")]
-#[cfg_attr(not(any(feature = "postgres", feature = "sqlite")), allow(dead_code))]
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) mod key_cache;
 
-#[cfg(all(feature = "secrets", feature = "postgres"))]
-pub mod postgres;
+#[cfg(all(test, feature = "secrets"))]
+pub(crate) mod restart_tests;
+
+#[cfg(all(feature = "secrets", feature = "sqlite"))]
+pub(crate) mod sealing;
 
 #[cfg(feature = "secrets")]
 pub mod service;
@@ -92,14 +95,15 @@ pub use service::SecretsService;
 /// 64 keeps each locked window short while amortizing transaction
 /// overhead.
 #[cfg(feature = "secrets")]
-#[cfg_attr(not(any(feature = "postgres", feature = "sqlite")), allow(dead_code))]
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) const REENCRYPT_CHUNK_SIZE: usize = 64;
 
 #[cfg(feature = "secrets")]
 pub use types::{
     AccessLogEntry, AccessOp, DecapsulationContext, DetectedSecret, EncryptedSecretRecord,
-    FilterConfig, FilterUpdateRequest, FilterUpdateResult, MasterKeyRef, RotationResult,
-    SecretRecallResult, SecretRecord, SecretReference, SecretsListFilter, SecretsServiceStats,
+    FilterConfig, FilterUpdateRequest, FilterUpdateResult, MasterKeyRef, MasterKeyState,
+    RotationResult, SecretRecallResult, SecretRecord, SecretReference, SecretsListFilter,
+    SecretsServiceStats,
 };
 
 /// SecretsService-layer errors.

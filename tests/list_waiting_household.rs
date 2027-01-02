@@ -7,10 +7,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::list_owed::list_waiting;
 use ciris_persist::ask::produce::{
@@ -258,17 +254,4 @@ where
 #[test]
 fn a_member_without_the_add_sqlite() {
     big(|| a_household_member_holding_the_planned_row_but_not_the_add("sqlite::memory:"));
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-fn a_member_without_the_add_postgres() {
-    big(|| async {
-        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        a_household_member_holding_the_planned_row_but_not_the_add(&dsn).await;
-        fresh_pg::drop_pg(&base, &name).await;
-    });
 }

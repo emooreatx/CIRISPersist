@@ -5,10 +5,6 @@
 //! report says so. Android defaults: 64 MiB mmap, 4 readers.
 #![cfg(feature = "sqlite")]
 
-#[cfg(all(feature = "postgres", feature = "test-anchor"))]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_persist::maintenance::sqlite::{
     statistics_plan, SqliteMaintenanceBackend, StatisticsPlan,
 };
@@ -192,24 +188,4 @@ fn android_defaults_are_small_and_env_still_wins() {
     assert_eq!(readers_for(8, false), 8);
     assert_eq!(readers_for(1, false), 2);
     assert_eq!(resolve_tuning(Some("0"), None, None).unwrap().mmap_bytes, 0);
-}
-
-#[cfg(all(feature = "postgres", feature = "test-anchor"))]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_maintain_is_unchanged_and_says_so() {
-    use ciris_persist::maintenance::postgres::PostgresMaintenanceBackend;
-    use ciris_persist::store::Backend;
-    use ciris_persist::store::PostgresBackend;
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let backend = PostgresBackend::connect(&dsn).await.unwrap();
-    backend.run_migrations().await.unwrap();
-    let svc = PostgresMaintenanceBackend::new(std::sync::Arc::new(backend));
-    let r = svc.maintain().await.unwrap();
-    assert!(r.vacuum.vacuumed, "postgres still runs VACUUM ANALYZE");
-    assert!(!r.vacuum.optimized, "postgres has no PRAGMA optimize");
-    assert_eq!(r.vacuum.statistics, "vacuum_analyze");
-    fresh_pg::drop_pg(&base, &name).await;
 }

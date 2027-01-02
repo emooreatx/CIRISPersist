@@ -5,11 +5,7 @@
 //! V312 and before wrote) is slimmed by V313 on a reopen, and every reader
 //! answers as before: the edition, the key halves, the hashes, the row id.
 //! Both backends.
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
-
-#[cfg(all(feature = "postgres", feature = "test-anchor"))]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(feature = "sqlite")]
 
 use chrono::{TimeZone, Utc};
 use ciris_persist::federation::edition2::projection::{
@@ -170,7 +166,13 @@ async fn v313_slims_a_fat_row_sqlite() {
                 // Every later migration is undone too, so refinery sees no
                 // later version over the forgotten V313.
                 sql.execute_batch(
-                    "DROP INDEX ceg_statements_typ; DROP TABLE local_voice_proofs; \
+                    "DELETE FROM refinery_schema_history WHERE version = 320; \
+             DROP TABLE local_agent_records; DROP TABLE local_agent_record_views; \
+             DROP TABLE local_agent_record_origins; DROP TABLE local_agent_record_feed; \
+             DELETE FROM refinery_schema_history WHERE version = 319; \
+             DROP TABLE ceg_room_rows; \
+             DELETE FROM refinery_schema_history WHERE version = 318; \
+             DROP INDEX ceg_statements_typ; DROP TABLE local_voice_proofs; \
              DELETE FROM refinery_schema_history WHERE version = 317; \
              DROP TABLE local_blob_received; \
              DELETE FROM refinery_schema_history WHERE version = 316; \
@@ -184,74 +186,4 @@ async fn v313_slims_a_fat_row_sqlite() {
         }
     };
     witness(open, make_fat).await;
-}
-
-#[cfg(all(feature = "postgres", feature = "test-anchor"))]
-#[tokio::test(flavor = "multi_thread")]
-async fn v313_slims_a_fat_row_postgres() {
-    use ciris_persist::store::{Backend, PostgresBackend};
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let open = {
-        let dsn = dsn.clone();
-        move || -> std::pin::Pin<Box<dyn std::future::Future<Output = PostgresBackend>>> {
-            let dsn = dsn.clone();
-            Box::pin(async move {
-                let b = PostgresBackend::connect(&dsn).await.unwrap();
-                // The DDL runs once per process per database; a restarted
-                // node would not remember it did.
-                b.forget_migration_guard_for_tests();
-                b.run_migrations().await.unwrap();
-                b
-            })
-        }
-    };
-    let make_fat = {
-        let dsn = dsn.clone();
-        move || -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
-            let dsn = dsn.clone();
-            Box::pin(async move {
-                let (client, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-                    .await
-                    .unwrap();
-                tokio::spawn(conn);
-                let env = serde_json::to_string(&projection().registration_envelope).unwrap();
-                let sig = "S".repeat(6000);
-                let n = client
-                    .execute(
-                        "UPDATE cirislens.federation_keys SET registration_envelope = $1, \
-                         scrub_signature_classical = $2 WHERE edition = 2",
-                        &[&env, &sig],
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(n, 1);
-                let gone = client
-                    .execute(
-                        "DELETE FROM ciris_persist_schema_history WHERE version = 313",
-                        &[],
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(gone, 1, "V313 was recorded");
-                client
-                    .batch_execute(
-                        "DROP INDEX cirislens.ceg_statements_typ; DROP TABLE cirislens.local_voice_proofs; \
-             DELETE FROM ciris_persist_schema_history WHERE version = 317; \
-             DROP TABLE cirislens.local_blob_received; \
-             DELETE FROM ciris_persist_schema_history WHERE version = 316; \
-             DROP TABLE cirislens.local_root_edges_carried; \
-                         DELETE FROM ciris_persist_schema_history WHERE version = 315; \
-                         DROP TABLE cirislens.local_removal_acks; \
-                         DELETE FROM ciris_persist_schema_history WHERE version = 314",
-                    )
-                    .await
-                    .unwrap();
-            })
-        }
-    };
-    witness(open, make_fat).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

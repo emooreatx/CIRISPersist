@@ -7,10 +7,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::counters;
 use ciris_persist::ask::key_grants::{grantable, grantable_all, unreached, GrantSigner};
@@ -203,6 +199,7 @@ async fn grows(dsn: &str) {
                 &row(&prop).0,
                 None,
                 &RoomVoice::Private(&heads[i].0),
+                &[],
                 at + 10,
             )
             .expect("acceptance");
@@ -214,6 +211,7 @@ async fn grows(dsn: &str) {
                     group: &group,
                     member: &m.pen.iss,
                     head: &head.0,
+                    further_heads: &[],
                     effective_at_ms: at + 20,
                     asserted_at_ms: at + 20,
                     voice: RoomVoice::Private(&heads[0].0),
@@ -297,6 +295,7 @@ async fn grows(dsn: &str) {
                         kind: GroupKind::Community,
                         id: &group,
                         head: &head.0,
+                        further_heads: &[],
                         voice: &heads[j].0,
                     },
                     "x25519_mlkem768_aes256_gcm_hkdf_sha256",
@@ -362,15 +361,4 @@ async fn grows(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_room_grows() {
     grows("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_room_grows() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    grows(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

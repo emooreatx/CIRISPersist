@@ -5,10 +5,7 @@
 //! the second bundle, at that bundle after.
 //!
 //! On sqlite, and on postgres when `CIRIS_PERSIST_TEST_PG_URL` is set.
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::hello::route_admission_set;
@@ -165,15 +162,4 @@ async fn world(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_node_reads_its_own_route_at_one_bundle_and_at_two() {
     world("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_node_reads_its_own_route_at_one_bundle_and_at_two() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    world(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

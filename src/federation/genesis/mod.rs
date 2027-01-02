@@ -50,13 +50,13 @@ pub(crate) fn test_anchor_override_active() -> bool {
 
 /// The fixed founding instant of a test-built accord family (deterministic
 /// `persist_row_hash` across backends).
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 const ACCORD_FAMILY_FOUNDED_AT: &str = "2026-05-01T00:00:00Z";
 
 /// A HUMANITY_ACCORD-shaped family record over a given founder set — a test
 /// builder (v62.0.0, C5-fix1: the baked accord family it once seeded is
 /// deleted). A genesis version names no predecessor.
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) fn accord_family_genesis_record_for<'a>(
     family_key_id: &str,
     consensus_protocol: &str,
@@ -94,7 +94,7 @@ pub(crate) fn accord_family_genesis_record_for<'a>(
 ///
 /// Shared by the squat witness and by the injected-squat legs, so the row the
 /// door refuses and the row a backend smuggles past the door are the SAME row.
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) fn ordinary_scores_row(id: &str, attester: &str) -> super::Attestation {
     use crate::federation::types::{attestation_tier, attestation_type, cohort_scope};
     let now = chrono::Utc::now();
@@ -190,24 +190,6 @@ mod tests {
     async fn i2660_the_test_ceremony_roots_through_the_door_sqlite() {
         let d = crate::store::test_backend::test_backend();
         i2660_the_test_ceremony_roots_through_the_door(&d).await;
-    }
-
-    /// **I2660** (postgres twin).
-    #[cfg(feature = "postgres")]
-    #[tokio::test]
-    #[serial_test::serial(postgres)]
-    async fn i2660_the_test_ceremony_roots_through_the_door_postgres() {
-        use crate::store::backend::Backend as _;
-        let Some(dsn) = crate::test_pg::dsn() else {
-            eprintln!("skipping: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        let d = crate::store::postgres::PostgresBackend::connect(&dsn)
-            .await
-            .expect("connect");
-        d.run_migrations().await.expect("migrate");
-        i2660_the_test_ceremony_roots_through_the_door(&d).await;
-        eprintln!("i2660_the_test_ceremony_roots_through_the_door_postgres: RAN");
     }
 
     /// **I2661**: a fresh node holds no genesis. Nothing is seeded at boot

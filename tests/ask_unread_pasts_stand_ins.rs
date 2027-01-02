@@ -117,14 +117,14 @@ async fn ack_over_two_acts_body(dsn: &str) {
 
 async fn member_ack_over_two_acts_body(dsn: &str) {
     let w = world(dsn).await;
-    assert_eq!(w.room().await.expect("step 1: the room reads").len(), 3);
     let st = ack_over(&w, &w.rb, &[w.head.0, w.p.d1_add.0]).await;
-    w.put(&st, "step 2: a member's receipt over two acts").await;
-    let room = w.room().await;
-    assert!(
-        stops_on_a_row(&room),
-        "a receipt over two acts by a seated key keeps the reading undecided: {room:?}"
-    );
+    reads_as_before(
+        &w,
+        &st,
+        "step 1: a member's receipt over two acts",
+        "a receipt over two acts by a seated key is a row of no kind",
+    )
+    .await;
 }
 
 async fn key_record_naming_a_room_row_body(dsn: &str) {
@@ -175,15 +175,14 @@ async fn withdrawal_of_a_window_row_body(dsn: &str) {
 
 async fn member_two_scope_delegation_body(dsn: &str) {
     let w = world(dsn).await;
-    assert_eq!(w.room().await.expect("step 1: the room reads").len(), 3);
     let st = two_scope_delegation(&w, &w.rb).await;
-    w.put(&st, "step 2: a member's delegation of two scopes")
-        .await;
-    let room = w.room().await;
-    assert!(
-        stops_on_a_row(&room),
-        "a delegation of two scopes by a seated key keeps the reading undecided: {room:?}"
-    );
+    reads_as_before(
+        &w,
+        &st,
+        "step 1: a member's delegation of two scopes",
+        "a delegation of two scopes by a seated key is a row of no kind",
+    )
+    .await;
 }
 
 async fn member_headless_occurrence_body(dsn: &str) {
@@ -230,51 +229,41 @@ async fn eviction_of_a_never_seated_key_body(dsn: &str) {
 
 both!(
     sqlite_an_occurrence_naming_no_head_cannot_be_drafted,
-    postgres_an_occurrence_naming_no_head_cannot_be_drafted,
     headless_occurrence_body
 );
 both!(
     sqlite_an_occurrence_revocation_naming_no_head_cannot_be_drafted,
-    postgres_an_occurrence_revocation_naming_no_head_cannot_be_drafted,
     headless_revocation_body
 );
 both!(
     sqlite_a_delegation_of_two_scopes_by_a_key_outside_the_roster_is_a_row_of_no_kind,
-    postgres_a_delegation_of_two_scopes_by_a_key_outside_the_roster_is_a_row_of_no_kind,
     two_scope_delegation_body
 );
 both!(
     sqlite_a_receipt_over_two_acts_by_a_key_outside_the_roster_is_a_row_of_no_kind,
-    postgres_a_receipt_over_two_acts_by_a_key_outside_the_roster_is_a_row_of_no_kind,
     ack_over_two_acts_body
 );
 both!(
-    sqlite_a_receipt_over_two_acts_by_a_seated_key_keeps_the_reading_undecided,
-    postgres_a_receipt_over_two_acts_by_a_seated_key_keeps_the_reading_undecided,
+    sqlite_a_receipt_over_two_acts_by_a_seated_key_is_a_row_of_no_kind,
     member_ack_over_two_acts_body
 );
 both!(
     sqlite_a_key_record_whose_target_is_no_key_record_is_a_row_of_no_kind,
-    postgres_a_key_record_whose_target_is_no_key_record_is_a_row_of_no_kind,
     key_record_naming_a_room_row_body
 );
 both!(
     sqlite_a_window_row_naming_a_row_that_is_nowhere_changes_nothing,
-    postgres_a_window_row_naming_a_row_that_is_nowhere_changes_nothing,
     withdrawal_of_a_window_row_body
 );
 both!(
-    sqlite_a_delegation_of_two_scopes_by_a_seated_key_keeps_the_reading_undecided,
-    postgres_a_delegation_of_two_scopes_by_a_seated_key_keeps_the_reading_undecided,
+    sqlite_a_delegation_of_two_scopes_by_a_seated_key_is_a_row_of_no_kind,
     member_two_scope_delegation_body
 );
 both!(
     sqlite_an_occurrence_naming_no_head_cannot_be_drafted_whoever_signs_it,
-    postgres_an_occurrence_naming_no_head_cannot_be_drafted_whoever_signs_it,
     member_headless_occurrence_body
 );
 both!(
     sqlite_an_eviction_of_a_key_from_a_roster_that_never_seated_it_is_no_part_of_the_reading,
-    postgres_an_eviction_of_a_key_from_a_roster_that_never_seated_it_is_no_part_of_the_reading,
     eviction_of_a_never_seated_key_body
 );

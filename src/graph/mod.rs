@@ -41,8 +41,8 @@
 //!   plus TSDBConsolidationService (depend on the cirisgraph schema
 //!   for SUMMARIZES / TEMPORAL_NEXT edges).
 
-#[cfg(feature = "postgres")]
-pub mod postgres;
+#[cfg(feature = "sqlite")]
+pub(crate) mod records;
 pub mod service;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

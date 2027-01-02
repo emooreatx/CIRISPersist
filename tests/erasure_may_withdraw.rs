@@ -3,7 +3,7 @@
 //! held, which reads as a stranger); one admitted withdrawal cuts the copy.
 //! SQLite and PostgreSQL.
 
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
 
 #[path = "common/erase_scene.rs"]
 mod erase_scene;
@@ -122,64 +122,4 @@ async fn a_stranger_holds_nothing_an_unreadable_key_waits_one_admitted_is_enough
         Scan::Disk(home.path().to_path_buf()),
     )
     .await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stranger_holds_nothing_an_unreadable_key_waits_one_admitted_is_enough_on_postgres() {
-    let Some((admin, names, d)) = pg_dbs(3).await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let out = tokio::task::LocalSet::new()
-        .run_until({
-            let d = d.clone();
-            async move {
-                tokio::task::spawn_local(async move {
-                    body(
-                        &d[0],
-                        &d[1],
-                        &d[2],
-                        Scan::Tables(d[1].clone(), d[2].clone()),
-                    )
-                    .await
-                })
-                .await
-            }
-        })
-        .await;
-    drop_dbs(&admin, names).await;
-    out.expect("the postgres leg ran");
-}
-
-/// The same case twenty times with a new scene each, to see how often a
-/// deletion that is slower than the admission shows.
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_admission_deletes_at_once_twenty_times_on_postgres() {
-    for _ in 0..20 {
-        let Some((admin, names, d)) = pg_dbs(3).await else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        let out = tokio::task::LocalSet::new()
-            .run_until({
-                let d = d.clone();
-                async move {
-                    tokio::task::spawn_local(async move {
-                        body(
-                            &d[0],
-                            &d[1],
-                            &d[2],
-                            Scan::Tables(d[1].clone(), d[2].clone()),
-                        )
-                        .await
-                    })
-                    .await
-                }
-            })
-            .await;
-        drop_dbs(&admin, names).await;
-        out.expect("the postgres leg ran");
-    }
 }

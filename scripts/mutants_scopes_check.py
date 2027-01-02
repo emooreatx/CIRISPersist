@@ -217,7 +217,7 @@ def disk_identifiers() -> set[str]:
         for p in root.rglob("*.rs"):
             out.update(m[1] for m in IDENT.findall(p.read_text(encoding="utf-8", errors="replace")))
     # `mod name;` file modules and the macro-generated backend modules.
-    out.update({"memory", "sqlite", "postgres", "tests"})
+    out.update({"memory", "sqlite", "tests"})
     return out
 
 

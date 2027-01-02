@@ -335,11 +335,6 @@ mod sqlite {
     use crate::store::Backend as _;
 }
 
-#[cfg(feature = "postgres")]
-mod postgres {
-    use crate::store::Backend as _;
-}
-
 // ── v62.8: what the snapshot adds up, and what a refusal says ────────────
 
 #[test]

@@ -736,7 +736,6 @@ pub(crate) fn lifecycle_predicate(
     let list = (first_placeholder..first_placeholder + hide.len())
         .map(|n| match dialect {
             Dialect::Sqlite => format!("?{n}"),
-            Dialect::Postgres => format!("${n}"),
         })
         .collect::<Vec<_>>()
         .join(",");
@@ -762,12 +761,6 @@ pub(crate) fn lifecycle_predicate(
             format!("json_extract(c.attestation_envelope, '$.{path}')"),
             format!("+{outer}.attestation_id"),
         ),
-        Dialect::Postgres => (
-            "cirislens.federation_attestations",
-            "",
-            format!("c.attestation_envelope::jsonb->>'{path}'"),
-            format!("{outer}.attestation_id::text"),
-        ),
     };
     // v61 (CIRISPersist#1157 / #1155, CC rc14 3.1.9.4) — **the convergent
     // rank, read-time.** A distinct composer of the same type from the same
@@ -786,17 +779,6 @@ pub(crate) fn lifecycle_predicate(
                 "(r.asserted_at > {outer}.asserted_at \
                   OR (r.asserted_at = {outer}.asserted_at \
                       AND r.attestation_id < {outer}.attestation_id))"
-            ),
-        ),
-        Dialect::Postgres => (
-            format!("r.attestation_envelope::jsonb->>'{path}'"),
-            format!("{outer}.attestation_envelope::jsonb->>'{path}'"),
-            format!("r.cohort_target IS NOT DISTINCT FROM {outer}.cohort_target"),
-            format!(
-                "(r.asserted_at > {outer}.asserted_at \
-                  OR (r.asserted_at = {outer}.asserted_at \
-                      AND r.attestation_id::text COLLATE \"C\" \
-                          < {outer}.attestation_id::text COLLATE \"C\"))"
             ),
         ),
     };
@@ -826,11 +808,6 @@ pub(crate) fn lifecycle_predicate(
             format!("json_extract(c2.attestation_envelope, '$.{path}')"),
             "+a.alias_attestation_id",
         ),
-        Dialect::Postgres => (
-            "cirislens.federation_cosign_aliases",
-            format!("c2.attestation_envelope::jsonb->>'{path}'"),
-            "a.alias_attestation_id",
-        ),
     };
     // v62.0.0 (v62 P8-fix14; lead ruling (a)) — **a restatement hides its
     // prior.** An edition-2 widening restates the claim as a new row (no
@@ -854,16 +831,9 @@ pub(crate) fn lifecycle_predicate(
                 format!("{outer}.attestation_id"),
                 " INDEXED BY federation_attestations_restatement",
             ),
-            Dialect::Postgres => (
-                format!("cw.attestation_envelope::jsonb->>'{path}'"),
-                "w.attestation_id::text".to_owned(),
-                format!("{outer}.attestation_id::text"),
-                "",
-            ),
         };
         let w_attestation_id = match dialect {
             Dialect::Sqlite => "w.attestation_id".to_owned(),
-            Dialect::Postgres => "w.attestation_id::text".to_owned(),
         };
         format!(
             " AND NOT EXISTS (SELECT 1 FROM {table} w{w_pin} \
@@ -959,11 +929,6 @@ pub(crate) fn subject_withdraws_carved_out_sql(dialect: Dialect, t: &str) -> Str
                WHERE json_extract(sc.value, '$.cosigned_at') IS NULL \
                  AND json_extract(sc.value, '$.scrub_key_id') <> {t}.attesting_key_id)"
         ),
-        Dialect::Postgres => format!(
-            "EXISTS (SELECT 1 FROM jsonb_array_elements({t}.additional_scrubs::jsonb) sc(v) \
-               WHERE sc.v->>'cosigned_at' IS NULL \
-                 AND sc.v->>'scrub_key_id' <> {t}.attesting_key_id)"
-        ),
     };
     let own_plane: Vec<String> = super::group_plane::GroupPlaneFamily::ALL
         .iter()
@@ -986,9 +951,6 @@ pub(crate) fn subject_withdraws_carved_out_sql(dialect: Dialect, t: &str) -> Str
 pub enum Dialect {
     /// `?N` placeholders; TEXT `asserted_at` (RFC 3339, byte-ordered).
     Sqlite,
-    /// `$N` placeholders; `timestamptz` `asserted_at`, `uuid` ids compared
-    /// as `text COLLATE "C"`.
-    Postgres,
 }
 
 /// v61.1.0 — the `federation_attestations` columns the attestation row
@@ -1001,24 +963,13 @@ pub(crate) const SQLITE_FA_COLUMNS: &str = "fa.attestation_id, fa.attesting_key_
      fa.persist_row_hash, fa.subject_key_ids, fa.withdraws_admission_rule, fa.cohort_scope, \
      fa.tier, fa.promoted_at, fa.additional_scrubs";
 
-/// v61.1.0 — [`SQLITE_FA_COLUMNS`], postgres's spelling (the id as text, the
-/// `NUMERIC` weight as `float8`).
-pub(crate) const POSTGRES_FA_COLUMNS: &str = "fa.attestation_id::text AS attestation_id, \
-     fa.attesting_key_id, fa.attested_key_id, fa.attestation_type, \
-     fa.weight::float8 AS weight, fa.asserted_at, fa.expires_at, fa.attestation_envelope, \
-     fa.original_content_hash, fa.scrub_signature_classical, fa.scrub_signature_pqc, \
-     fa.scrub_key_id, fa.scrub_timestamp, fa.pqc_completed_at, fa.persist_row_hash, \
-     fa.subject_key_ids, fa.withdraws_admission_rule, fa.cohort_scope, fa.tier, \
-     fa.promoted_at, fa.additional_scrubs";
-
 impl Dialect {
     /// The collation suffix a byte-ordered text comparison needs: none on
-    /// sqlite (BINARY is its default), `COLLATE "C"` on postgres.
+    /// sqlite (BINARY is its default).
     #[must_use]
     pub(crate) const fn byte_collate(self) -> &'static str {
         match self {
             Dialect::Sqlite => "",
-            Dialect::Postgres => " COLLATE \"C\"",
         }
     }
 
@@ -1027,7 +978,6 @@ impl Dialect {
     pub(crate) const fn row_type(self) -> super::row_type::SqlDialect {
         match self {
             Dialect::Sqlite => super::row_type::SqlDialect::Sqlite,
-            Dialect::Postgres => super::row_type::SqlDialect::Postgres,
         }
     }
 }
@@ -1038,7 +988,6 @@ impl Dialect {
 pub(crate) fn placeholder(dialect: Dialect, binds: &[Bind]) -> String {
     match dialect {
         Dialect::Sqlite => format!("?{}", binds.len()),
-        Dialect::Postgres => format!("${}", binds.len()),
     }
 }
 
@@ -1108,11 +1057,9 @@ pub fn render_sql(q: &AttestationQuery, dialect: Dialect, table: &str, columns: 
     let ph = |binds: &Vec<Bind>| placeholder(dialect, binds);
     let dim = match dialect {
         Dialect::Sqlite => "dimension",
-        Dialect::Postgres => "dimension COLLATE \"C\"",
     };
     let id = match dialect {
         Dialect::Sqlite => "attestation_id",
-        Dialect::Postgres => "attestation_id::text COLLATE \"C\"",
     };
     // On sqlite a narrowed query must seek its narrow index; any term on a
     // bare `asserted_at` (the order, the as-of bound, the cursor) is a range

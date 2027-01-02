@@ -18,8 +18,8 @@ impl Engine {
         match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => claim_build::build_of_claim(b.as_ref(), claim).await,
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(b) => claim_build::build_of_claim(b.as_ref(), claim).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => claim_build::build_of_claim(b.as_ref(), claim).await,
         }
     }
 
@@ -32,8 +32,8 @@ impl Engine {
         match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => claim_build::read_from_claim(b.as_ref(), claim).await,
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(b) => claim_build::read_from_claim(b.as_ref(), claim).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => claim_build::read_from_claim(b.as_ref(), claim).await,
         }
     }
 }

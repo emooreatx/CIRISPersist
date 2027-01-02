@@ -7,7 +7,7 @@
 //! store-level write the door ends in; no door is run and no signature check is
 //! faked. Signing is done in plain functions so no signer is held across an
 //! await (the ML-DSA key is large for a 2 MiB test-thread stack).
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
 
 use ciris_persist::ask::reads::{
     feed_class_of, feed_item, node_at, node_route, node_routes, node_routes_changed_since,
@@ -778,6 +778,7 @@ fn the_class_is_an_exact_match_on_the_family() {
     assert_eq!(feed_class_of("key"), FeedClass::Rest);
     assert_eq!(feed_class_of("xkey:record"), FeedClass::Rest);
     assert_eq!(feed_class_of("consent"), FeedClass::Rest);
+    assert_eq!(feed_class_of("mls:commit"), FeedClass::Membership);
     assert_eq!(feed_class_of(""), FeedClass::Rest);
     assert!(FeedClass::Identity < FeedClass::Accord && FeedClass::Accord < FeedClass::Membership);
     assert!(FeedClass::Membership < FeedClass::Chat && FeedClass::Chat < FeedClass::Rest);

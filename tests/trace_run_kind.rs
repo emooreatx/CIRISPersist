@@ -12,12 +12,7 @@
 //!
 //! Postgres runs when `CIRIS_PERSIST_TEST_PG_URL` is set.
 
-#![cfg(all(
-    feature = "sqlite",
-    feature = "postgres",
-    feature = "scrub",
-    feature = "test-anchor"
-))]
+#![cfg(all(feature = "sqlite", feature = "scrub", feature = "test-anchor"))]
 
 use std::sync::Arc;
 
@@ -39,47 +34,11 @@ use ed25519_dalek::SigningKey;
 
 struct Store {
     dsn: String,
-    drop: Option<(String, String)>,
 }
 
 fn sqlite() -> Store {
     Store {
         dsn: "sqlite::memory:".into(),
-        drop: None,
-    }
-}
-
-async fn postgres(test: &str) -> Option<Store> {
-    let Ok(base) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("{test}: postgres half skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return None;
-    };
-    let name = format!("people_{}", uuid::Uuid::new_v4().simple());
-    let (client, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    client
-        .batch_execute(&format!("CREATE DATABASE {name}"))
-        .await
-        .expect("create db");
-    let (head, _) = base.rsplit_once('/').expect("a DSN with a database");
-    Some(Store {
-        dsn: format!("{head}/{name}"),
-        drop: Some((base.clone(), name)),
-    })
-}
-
-async fn drop_store(s: Store) {
-    if let Some((base, name)) = s.drop {
-        let (client, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-            .await
-            .expect("connect base");
-        tokio::spawn(conn);
-        client
-            .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-            .await
-            .expect("drop db");
     }
 }
 
@@ -234,6 +193,7 @@ async fn derives(store: &Store) {
 
     // refusals, all the one token
     let token = "trace_field_shape_violation";
+    let keeps = k.engine.keeps_tables().trace_rows;
     for (what, kinds) in [
         (
             "two different non-mock values",
@@ -249,26 +209,27 @@ async fn derives(store: &Store) {
             Err(e) => assert_eq!(e.kind(), token, "{what}"),
             Ok(_) => panic!("{what}: sealed"),
         }
-        // `keep_trace_local` reads the same rule
+        // `keep_trace_local` reads the same rule, and a store without trace rows refuses it first
         match k
             .engine
             .keep_trace_local(&trace_of("t-bad-local", 1_500_000, &kinds))
             .await
         {
+            Err(_) if !keeps => {}
             Err(e) => assert_eq!(e.kind(), token, "{what} (keep_trace_local)"),
             Ok(_) => panic!("{what}: kept"),
         }
     }
     // a uniform trace is kept
-    k.engine
-        .keep_trace_local(&trace_of("t-kept", 1_500_000, &[Some("production")]))
-        .await
-        .expect("kept");
+    let kept = trace_of("t-kept", 1_500_000, &[Some("production")]);
+    let kept = k.engine.keep_trace_local(&kept).await;
+    assert_eq!(kept.is_ok(), keeps, "{kept:?}");
 
     // the sealed row is admitted by the door (Verify's reader checks the shape)
     let held = match k.engine.backend() {
         BackendDispatch::Sqlite(b) => admit_trace_row(b.as_ref(), &uniform).await,
-        BackendDispatch::Postgres(b) => admit_trace_row(b.as_ref(), &uniform).await,
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(b) => admit_trace_row(b.as_ref(), &uniform).await,
     }
     .expect("admitted");
     assert!(!held);
@@ -307,7 +268,8 @@ async fn signer_kind_is_verifys(store: &Store) {
         .expect("sealed");
         let out = match engine.backend() {
             BackendDispatch::Sqlite(b) => admit_trace_row(b.as_ref(), &row).await,
-            BackendDispatch::Postgres(b) => admit_trace_row(b.as_ref(), &row).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => admit_trace_row(b.as_ref(), &row).await,
         };
         match (ok, out) {
             (true, Ok(_)) => {}
@@ -325,7 +287,8 @@ async fn signer_kind_is_verifys(store: &Store) {
             BackendDispatch::Sqlite(b) => {
                 ciris_persist::federation::BlobStorage::has_blob(b.as_ref(), &digest).await
             }
-            BackendDispatch::Postgres(b) => {
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
                 ciris_persist::federation::BlobStorage::has_blob(b.as_ref(), &digest).await
             }
         }
@@ -373,7 +336,8 @@ async fn a_refusal_takes_only_what_it_brought(store: &Store) {
         ($b:ident => $e:expr) => {
             match agent.engine.backend() {
                 BackendDispatch::Sqlite($b) => $e,
-                BackendDispatch::Postgres($b) => $e,
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg($b) => $e,
             }
         };
     }
@@ -477,14 +441,6 @@ macro_rules! both {
             #[tokio::test(flavor = "multi_thread")]
             async fn sqlite() {
                 $f(&super::sqlite()).await;
-            }
-            #[tokio::test(flavor = "multi_thread")]
-            async fn postgres() {
-                let Some(s) = super::postgres(stringify!($name)).await else {
-                    return;
-                };
-                $f(&s).await;
-                drop_store(s).await;
             }
         }
     };

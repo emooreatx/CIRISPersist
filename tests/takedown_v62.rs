@@ -14,6 +14,12 @@
 
 #![cfg(feature = "sqlite")]
 
+#[path = "common/on_disk.rs"]
+mod on_disk;
+
+#[path = "common/lose_a_purge.rs"]
+mod lose_a_purge;
+
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
     file_row, found_room, further_voice, reconsideration, takedown_notice, ContentFacts,
@@ -157,8 +163,8 @@ async fn holds(e: &Engine, sha: &[u8; 32]) -> bool {
     if let Some(b) = e.sqlite_backend() {
         return has(b.as_ref(), &[*sha]).await.unwrap()[0];
     }
-    #[cfg(feature = "postgres")]
-    if let Some(b) = e.postgres_backend() {
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(b) = e.backend() {
         return has(b.as_ref(), &[*sha]).await.unwrap()[0];
     }
     panic!("no backend")
@@ -210,14 +216,16 @@ fn on_disk(seed: u8, mark: &[u8]) -> Vec<String> {
     let Some(home) = HOME.get() else {
         return Vec::new();
     };
+    // the store, its -wal and -shm; on the CEG store the folder `node-..db.ceg`
     let prefix = format!("node-{seed:02x}.db");
-    std::fs::read_dir(home)
+    let of_node: Vec<_> = std::fs::read_dir(home)
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-        .filter(|e| std::fs::read(e.path()).is_ok_and(|b| b.windows(mark.len()).any(|w| w == mark)))
-        .map(|e| e.path().display().to_string())
-        .collect()
+        .map(|e| e.path())
+        .collect();
+    let hits = on_disk::search(&of_node, &[mark.to_vec()]).hits;
+    hits.into_iter().map(|(file, _)| file).collect()
 }
 
 // ------------------------------------------------------------------ the scenario
@@ -363,6 +371,15 @@ async fn scenario(nodes: NodeMaker) {
     let notice =
         |by: &Person, row: &RowId, bytes: &[u8], at: u64| notice_of(by, row, &sha(bytes), at);
 
+    let big_sha = sha(&big);
+    let dir = node.federation_directory();
+    assert_eq!(
+        ciris_persist::ask::blobs::may_serve(dir.as_ref(), &b.pen.iss, &big_row, &big_sha)
+            .await
+            .unwrap(),
+        ciris_persist::ask::blobs::MayServe::Yes,
+        "served before the takedown"
+    );
     // (1) A NON-HOLDER's notice passes Verify and does not count.
     let bad_st = sign(&b, &notice(&b, &big_row, &big, 3000)).await;
     let bad = RowId(verdict("a non-holder's notice", &bad_st, &kd));
@@ -377,6 +394,13 @@ async fn scenario(nodes: NodeMaker) {
     );
     let e = node.takedown_tombstone(&bad).await.expect_err("refused");
     assert_eq!(token_of(&e), "takedown_unauthorised");
+    assert_eq!(
+        ciris_persist::ask::blobs::may_serve(dir.as_ref(), &b.pen.iss, &big_row, &big_sha)
+            .await
+            .unwrap(),
+        ciris_persist::ask::blobs::MayServe::Yes,
+        "a notice that does not count withholds nothing"
+    );
 
     // (2) The moderator's notice passes Verify and counts.
     let n1_st = sign(&a, &notice(&a, &big_row, &big, 3100)).await;
@@ -418,16 +442,14 @@ async fn scenario(nodes: NodeMaker) {
         .expect("reading");
     assert_eq!(r.of, None, "a digest the row does not name names no row");
     assert!(!r.concluded, "{r:?}");
-    let big_sha = sha(&big);
-    let dir = node.federation_directory();
     assert_eq!(
         ciris_persist::ask::blobs::may_serve(dir.as_ref(), &b.pen.iss, &big_row, &big_sha)
             .await
             .unwrap(),
-        ciris_persist::ask::blobs::MayServe::Yes,
-        "served before the takedown"
+        ciris_persist::ask::blobs::MayServe::No,
+        "withheld once a notice that counts is held (CC 4.5.3), executed or not"
     );
-    // Executing it withholds the blob (kept until the window closes).
+    // Executing it marks the blob (kept until the window closes).
     let rep = node.takedown_tombstone(&n1).await.expect("executed");
     assert!(rep.tombstoned);
     assert_eq!(rep.notice_id, hex::encode(n1.0));
@@ -458,10 +480,6 @@ async fn scenario(nodes: NodeMaker) {
     }
 
     // (3) The small file: its row is withheld whole and its re-offer refused.
-    let n2_st = sign(&a, &notice(&a, &small_row, &small, 3200)).await;
-    let n2 = RowId(verdict("the small file's notice", &n2_st, &kd));
-    put(&node, &n2_st).await;
-    replicated.push(n2_st.clone());
     use ciris_persist::ask::audience::{may_receive, MayReceive};
     assert_eq!(
         may_receive(dir.as_ref(), &small_row, &b.pen.iss)
@@ -469,6 +487,10 @@ async fn scenario(nodes: NodeMaker) {
             .unwrap(),
         MayReceive::Yes
     );
+    let n2_st = sign(&a, &notice(&a, &small_row, &small, 3200)).await;
+    let n2 = RowId(verdict("the small file's notice", &n2_st, &kd));
+    put(&node, &n2_st).await;
+    replicated.push(n2_st.clone());
     node.takedown_tombstone(&n2).await.expect("executed");
     assert_eq!(
         may_receive(dir.as_ref(), &small_row, &b.pen.iss)
@@ -484,13 +506,14 @@ async fn scenario(nodes: NodeMaker) {
     assert_eq!(token_of(&e), "purge_tombstoned");
 
     // (4) Another member's node applies the replicated notices (the sweep).
+    // The bytes come before the notice: after it they are refused.
     for s in &replicated {
         put(&node2, s).await;
+        if *s == big_row_st {
+            let kept = node2.put_file_bytes(&big_row, &big).await;
+            kept.expect("node2 holds the bytes");
+        }
     }
-    node2
-        .put_file_bytes(&big_row, &big)
-        .await
-        .expect("node2 holds the bytes");
     let sw = node2.takedown_sweep().await.expect("sweep");
     let mut executed: Vec<String> = sw.executed.iter().map(|r| r.notice_id.clone()).collect();
     executed.sort();
@@ -769,6 +792,61 @@ async fn scenario(nodes: NodeMaker) {
         !holds(&node3, &big_sha).await,
         "finalize: the bytes are gone"
     );
+
+    // (8) The records of a takedown are lost after it was carried out to its end (CIRISPersist#1389). The notice is
+    // still held, and since v63.9.0 that is enough: nothing of the file is taken in or given. The next sweep writes the
+    // records again. If the header is still there, no sweep does.
+    if on_files() {
+        let (big_id, small_id) = (hex::encode(n1.0), hex::encode(n2.0));
+        for id in [&big_id, &small_id] {
+            node2.purge_finalize(id).await.expect("finalized");
+        }
+        let room = b.pen.iss.clone();
+        let (row, digest) = (big_row, big_sha);
+        let served = || ciris_persist::ask::blobs::may_serve(dir2.as_ref(), &room, &row, &digest);
+        use ciris_persist::ask::blobs::MayServe;
+        let sweep = || async {
+            let done = node2.takedown_sweep().await.expect("sweep").executed;
+            done.into_iter().map(|r| r.notice_id).collect::<Vec<_>>()
+        };
+        assert!(node2.put_file_bytes(&big_row, &big).await.is_err());
+        assert!(node2
+            .put_edition2_statement(&small_row_st, None)
+            .await
+            .is_err());
+
+        lose_a_purge::lose_a_purge(&node2, &big_id, true).await;
+        lose_a_purge::lose_a_purge(&node2, &small_id, false).await;
+        assert!(node2.put_file_bytes(&big_row, &big).await.is_err());
+        put(&node2, &small_row_st).await;
+        assert_eq!(served().await.unwrap(), MayServe::No);
+        assert_eq!(
+            may_receive(dir2.as_ref(), &small_row, &room).await.unwrap(),
+            MayReceive::No
+        );
+        let no_header = "NoHeader, RunTheTakedownSweep, community_standards";
+        lose_a_purge::trouble_is(&node2, &big_id, no_header).await;
+        let missing = "TombstonesMissing { said: 2, held: 0 }, NoDoorToday, community_standards";
+        lose_a_purge::trouble_is(&node2, &small_id, missing).await;
+        assert_eq!(
+            sweep().await,
+            std::slice::from_ref(&big_id),
+            "the one without a header"
+        );
+        lose_a_purge::trouble_is(&node2, &big_id, "none").await;
+        assert_eq!(served().await.unwrap(), MayServe::No);
+        assert_eq!(
+            may_receive(dir2.as_ref(), &small_row, &room).await.unwrap(),
+            MayReceive::No,
+            "the header keeps the sweep from it, and the held notice holds"
+        );
+        set_days(62);
+        let f = node2.purge_finalize(&big_id).await.expect("again");
+        assert_eq!((f.blobs_evicted, f.voided), (0, false), "none came back");
+        assert!(!holds(&node2, &big_sha).await);
+        assert!(node2.put_file_bytes(&big_row, &big).await.is_err());
+        assert!(sweep().await.is_empty());
+    }
     set_days(0);
 }
 
@@ -802,57 +880,5 @@ fn takedown_on_sqlite() {
         let _g = SERIAL.lock().await;
         ON_FILES.store(true, Ordering::SeqCst);
         scenario(sqlite_nodes()).await;
-    });
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-fn takedown_on_postgres() {
-    big(|| async {
-        let Some(base) = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok() else {
-            eprintln!("takedown_on_postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        let _g = SERIAL.lock().await;
-        ON_FILES.store(false, Ordering::SeqCst);
-        let (admin, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-            .await
-            .expect("connect to the base test database");
-        tokio::spawn(conn);
-        let cut = base.rfind('/').expect("dsn has a database");
-        let mut names = Vec::new();
-        let mut dsns = Vec::new();
-        for _ in 0..3 {
-            let name = format!("ciris_takedown_{}", uuid::Uuid::new_v4().simple());
-            admin
-                .batch_execute(&format!(r#"CREATE DATABASE "{name}""#))
-                .await
-                .expect("create");
-            dsns.push(format!("{}/{name}", &base[..cut]));
-            names.push(name);
-        }
-        let dsns = Arc::new(dsns);
-        let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let nodes: NodeMaker = Box::new(move |seed| {
-            let dsns = dsns.clone();
-            let made = made.clone();
-            Box::pin(async move {
-                let i = made.fetch_add(1, Ordering::SeqCst);
-                Engine::with_signer_pre_genesis(signer(seed), &dsns[i])
-                    .await
-                    .expect("postgres node")
-            })
-        });
-        let outcome = tokio::task::LocalSet::new()
-            .run_until(async move { tokio::task::spawn_local(scenario(nodes)).await })
-            .await;
-        for name in names {
-            let _ = admin
-                .batch_execute(&format!(r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#))
-                .await;
-        }
-        if let Err(e) = outcome {
-            std::panic::resume_unwind(e.into_panic());
-        }
     });
 }

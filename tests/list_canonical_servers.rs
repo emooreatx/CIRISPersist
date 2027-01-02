@@ -4,11 +4,7 @@
 //! stable-sorted by key, and a node key record that is not seated is not
 //! listed. A postgres leg without `CIRIS_PERSIST_TEST_PG_URL` panics, so a
 //! pass means it ran.
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
-
-#[path = "common/fresh_pg.rs"]
-#[cfg(feature = "postgres")]
-mod fresh_pg;
+#![cfg(feature = "sqlite")]
 
 use ciris_persist::signing::LocalSigner;
 use ciris_persist::Engine;
@@ -101,14 +97,4 @@ async fn body(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_the_canonical_servers_are_the_seats_in_force() {
     body("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_the_canonical_servers_are_the_seats_in_force() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        panic!("CIRIS_PERSIST_TEST_PG_URL unset, the postgres leg did not run");
-    };
-    body(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

@@ -87,7 +87,7 @@ builds. All of its logic is in `scripts/build_manifest.sh`, which
 | step | command | when |
 |---|---|---|
 | install the signer | `build_manifest.sh install` (refuses a binary that does not report `TOOL_VERSION`) | every run |
-| emit `PersistExtras` | `cargo run --bin emit_persist_extras` (`supported_schema_versions`, `migration_set_sha256`, `dep_tree_sha256`, computed from the source tree) | every run |
+| emit `PersistExtras` | `cargo run --bin emit_persist_extras` (`supported_schema_versions`, `migration_set_sha256`, `dep_tree_sha256`, computed from the source tree; from 64.0.0 `migration_set_sha256` is over `migrations/sqlite/lens`, the old schema this build can read at a move, so its value is not that of 63.x) | every run |
 | sign | `build_manifest.sh sign`: `scripts/bits_changed.sh` checks 1–4 on each wheel, then `ciris-build-sign`, which itself refuses a wheel whose version or platform tag does not match | every run |
 | pre-flight | `build_manifest.sh preflight`: the registry trust-root gate (`scripts/preflight_trust_root.py`) | every run, before register |
 | register | `build_manifest.sh register`: per target a `builds` row (`POST /v1/builds`) and a build-manifest row (`POST /v1/verify/build-manifest`) | tag runs only |
