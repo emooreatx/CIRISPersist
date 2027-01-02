@@ -2231,6 +2231,41 @@ mod in_the_store {
         );
     }
 
+    /// On SQLite nothing but the file says that a deletion has begun, so what is beside it goes before it.
+    #[test]
+    fn the_file_itself_goes_last() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("rooms.db");
+        let engine = rt.block_on(async {
+            let engine = on_sqlite(&a_master()).await;
+            drop(open(&engine, &path).await);
+            engine
+        });
+        for end in ["-wal", "-shm", "-journal"] {
+            std::fs::write(format!("{}{end}", path.display()), [0; 40]).unwrap();
+        }
+        let left = Arc::new(Mutex::new(vec![]));
+        let (to, folder) = (left.clone(), home.path().to_owned());
+        at_each_point(move |at| {
+            if at == "a file is gone" {
+                to.lock()
+                    .unwrap()
+                    .push(bytes_in(&folder).into_keys().collect::<Vec<_>>());
+            }
+        });
+        let done = here(engine.delete_mls_state(&path));
+        at_each_point(|_| ());
+        assert!(done.unwrap().was_there);
+        let left = left.lock().unwrap();
+        assert_eq!(left.len(), 4, "{left:?}");
+        assert_eq!(left[2], ["rooms.db"]);
+        assert!(left[3].is_empty());
+    }
+
     /// What holds a deletion up is in the news and in the open of that path. Another path opens, and when the cause is gone the next call goes on.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_deletion_that_cannot_go_on_is_told() {
@@ -2799,8 +2834,19 @@ mod in_the_store {
             let (store, path) = (home.path().join("store"), home.path().join("rooms.db"));
             let engine = on_ceg(&store).await;
             let kv = open(&engine, &path).await;
-            kv.put("one", b"a", b"1").await.unwrap();
             let t = ceg(&engine).for_tests();
+            // a copy's key is the store's name and 0 or 1, and `lose_fact` loses all that begins so: one pair in 128 does
+            let mut ns = String::new();
+            for n in 0.. {
+                ns = format!("one {n}");
+                let before = t.fact_keys("SEALED_PAIRS").await.unwrap();
+                kv.put(&ns, b"a", b"1").await.unwrap();
+                let mut new = t.fact_keys("SEALED_PAIRS").await.unwrap();
+                new.retain(|key| !before.contains(key));
+                if new[0][32] > 1 {
+                    break;
+                }
+            }
             let at = t.fact_keys("SEALED_PAIRS_LISTED").await.unwrap();
             assert_eq!(at.len(), 2);
             let whole = t.fact("SEALED_PAIRS_LISTED", &at[which]).await;
@@ -2825,7 +2871,7 @@ mod in_the_store {
             }
             let engine = on_ceg(&store).await;
             let kv = open(&engine, &path).await;
-            assert_eq!(kv.get("one", b"a").await.unwrap().unwrap(), b"1");
+            assert_eq!(kv.get(&ns, b"a").await.unwrap().unwrap(), b"1");
             let t = ceg(&engine).for_tests();
             for at in &at {
                 let now = t.fact("SEALED_PAIRS_LISTED", at).await.unwrap();
