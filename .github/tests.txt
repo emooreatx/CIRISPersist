@@ -1,0 +1,2 @@
+--lib --test rev_talk --success-output final
+test(rev_talk_sequence) | test(p11_) | test(cost_of_making)
