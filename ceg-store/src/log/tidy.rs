@@ -1,15 +1,16 @@
 //! Tidying: getting back the room of what is overwritten.
 use super::{
-    chain::{self, Chain, Found, Header, Kind, New, HEADER},
-    record::{self, Body, Bytes, Head, Seal, Target, What},
-    scan::{Item, Scanner},
+    chain::{self, nothing_in, Chain, Found, Header, Kind, New, HEADER},
+    record::{self, Body, Bytes, Head, Seal, Target, What, FIXED},
+    reserve::with_room,
+    scan::{Hole, Item, Scanner},
     shared::{name, Shared},
-    Current, Damage, Log,
+    Current, Damage, Harm, Log,
 };
 use crate::{
     files::{Durability, File, Files},
     index::{Commit, Fact},
-    types::{At, Id, Number, Position},
+    types::{At, Number, Position, Rule},
     Error, Result,
 };
 use std::{
@@ -110,8 +111,15 @@ pub(super) struct Held<'a, F: Files> {
 
 impl<F: Files> Held<'_, F> {
     /// Overwrite what is copied of these statements, and sync.
+    ///
+    /// A copy that a step failed on is given up, and is only still there. It goes as a whole: a record that did not arrive has no
+    /// room to be overwritten in, and an erasure asks for none.
     pub fn wipe(&self, chain: &Chain<F>, targets: &[Target]) -> Result<()> {
         let Some(file) = &self.state.file else { return Ok(()) };
+        if self.state.stage == Stage::Broken {
+            file.truncate(0)?;
+            return file.sync();
+        }
         let mut some = false;
         for t in targets.iter().filter(|t| t.at.segment == self.copy.segment) {
             let i = self.state.moved.binary_search_by_key(&t.at.offset, |m| m.from);
@@ -251,9 +259,15 @@ fn part<F: Files>(chain: &Shared<F>, segment: u32, at: &mut Cursor, most: usize)
         let damaged = |at: u32| Error::Damaged { file: s.name.clone(), at: at.into() };
         let (h, body) = match item {
             Item::Record(h, body) => (h, body),
-            // a record without a sound head that was erased
-            Item::Garbage { zero: true, to, .. } => {
+            // the log keeps saying that something was here, with the head alone
+            Item::Garbage { hole: Hole::Blank, from, to } => {
+                let blank = record::encode_blank(seal, at.to, FIXED as u32).ok_or_else(|| damaged(from))?;
+                b.extend(&blank);
+                at.to = at.to.checked_add(blank.len() as u32).ok_or_else(|| damaged(from))?;
                 at.from = to;
+                if at.records == 0 {
+                    at.start = at.to;
+                }
                 continue;
             }
             Item::Garbage { from, .. } => return Err(damaged(from)),
@@ -261,7 +275,7 @@ fn part<F: Files>(chain: &Shared<F>, segment: u32, at: &mut Cursor, most: usize)
         at.from = h.at.offset + h.at.len;
         let was = b.len();
         match (&h.what, body) {
-            (_, Body::Damaged) | (_, Body::Erased(None)) => return Err(damaged(h.at.offset)),
+            (What::Other(_), _) | (_, Body::Damaged) | (_, Body::Erased(None)) => return Err(damaged(h.at.offset)),
             (What::Statement { number, .. }, body) => {
                 let to = match body {
                     Body::Erased(Some(kept)) => record::encode_erased(b, seal, at.to, &h.what, &kept),
@@ -272,9 +286,14 @@ fn part<F: Files>(chain: &Shared<F>, segment: u32, at: &mut Cursor, most: usize)
                 part.moved.push(Moved { number: *number, from: h.at.offset, head: h.head_len, to });
                 at.records += 1;
             }
-            (What::Erase { .. }, _) => {
+            (What::Erase { .. } | What::EraseVoice { .. }, _) => {
                 // the index needs to know of it; what it overwrote is long done
                 record::encode(b, seal, at.to, &h.what, &record::encode_targets(&[]), 0);
+                at.records += 1;
+            }
+            // an index from before this word may come back, and has the places that the segment had then
+            (What::TidyDone { .. }, _) => {
+                record::encode(b, seal, at.to, &h.what, &[], 0);
                 at.records += 1;
             }
             (What::End { next, .. }, _) if at.records > 0 => {
@@ -328,6 +347,17 @@ pub(super) struct Last {
     pub damage: Vec<Damage>,
 }
 
+impl Last {
+    /// The log begins here. What was tidied before that is of a lost log, whose files nobody touches.
+    pub fn only_from(&mut self, first: u32) {
+        self.others.retain(|o| o.0 >= first);
+        if self.copy.is_some_and(|c| c.0 < first) {
+            self.copy = None;
+            self.damage.retain(|d| d.file != NOTE);
+        }
+    }
+}
+
 /// Read the note. Without a sound copy of it the segments themselves are asked, up to a gap after `hint`.
 pub(super) fn read_last<F: Files>(files: &F, hint: u32) -> Result<Last> {
     let (mut sound, mut size, mut something) = (vec![], 0, false);
@@ -377,7 +407,7 @@ pub(super) fn read_last<F: Files>(files: &F, hint: u32) -> Result<Last> {
     // is made after the note is safe, so two files without one are damage. With one file each nothing is
     // missing, and the note is written again.
     let (mend, told) = (something || tidied.is_some() || !two.is_empty(), !two.is_empty());
-    let damage = Damage::of(NOTE.into(), 0, size);
+    let damage = Damage::of(Harm::Note, NOTE.into(), 0, size);
     let copy = two.first().copied().or(tidied);
     let others = two.into_iter().skip(1).map(|(n, generation)| (n, generation, false)).collect();
     Ok(Last { copy, others, loose, mend, damage: told.then_some(damage).into_iter().collect() })
@@ -414,18 +444,27 @@ fn two_files<F: Files>(files: &F, segment: u32) -> Result<(bool, Option<u32>, Op
 impl<F: Files> Log<F> {
     /// Leave every segment with one file, as the log and the files say. `last_commit` is what the index may
     /// not have seen. False: the index has places that are no more, and has to be made again.
-    pub(super) fn settle(&mut self, last: &mut Last, last_commit: &[(Head, Body)]) -> Result<bool> {
+    /// The others, segment and generation, have two files still, for [`Log::finish_again`] once all is done that the last commit asks for.
+    pub(super) fn settle(
+        &mut self,
+        last: &mut Last,
+        last_commit: &[(Head, Body)],
+        rule: &dyn Rule,
+        say: &mut dyn FnMut(&[Damage]) -> Result<()>,
+    ) -> Result<(bool, Vec<(u32, u32)>)> {
         let (mut fits, mut again) = (true, vec![]);
         let copy = last.copy.map(|(segment, generation)| (segment, generation, false));
-        for (segment, generation, finished) in copy.into_iter().chain(last.others.iter().copied()) {
-            let mut done = finished
-                || last_commit.iter().any(|(h, _)| {
-                    // a generation without a header is known only by its name
-                    matches!(h.what, What::TidyDone { segment: s, generation: g }
-                        if s == segment && g % 2 == generation % 2)
-                });
+        let all: Vec<_> = copy.into_iter().chain(last.others.iter().copied()).collect();
+        for (segment, generation, finished) in all {
             let old = self.there(segment, generation.wrapping_sub(1))?.is_some();
             let new = self.there(segment, generation)?;
+            let mut done = finished
+                || last_commit.iter().any(|(h, _)| {
+                    // A generation without a header is known only by its name, and every second one has the same. A word of
+                    // an earlier one stays in the log (`part`), and it says nothing of a file that is not whole.
+                    matches!(h.what, What::TidyDone { segment: s, generation: g }
+                        if s == segment && (g == generation || g % 2 == generation % 2 && new == Some(true)))
+                });
             if !done && old && new == Some(true) {
                 // It is whole, so it may have been finished long ago and the old file is back. Where that cannot
                 // be told it counts: it has all the old one has, and what was erased since is overwritten in it,
@@ -433,8 +472,13 @@ impl<F: Files> Log<F> {
                 let (word, sure) = self.word_of(segment, generation, last.damage.is_empty())?;
                 done = word.is_some() || !sure;
                 if word.is_none() && !sure {
-                    self.erase_in_the_new(segment, generation, last_commit)?;
+                    self.erase_in_the_new(segment, generation, last_commit, rule, &mut |lost| {
+                        say(std::slice::from_ref(&lost))?;
+                        last.damage.push(lost);
+                        Ok(())
+                    })?;
                     again.push((segment, generation));
+                    continue;
                 }
             } else if last.loose && old && new.is_none() && Some((segment, generation)) == last.copy {
                 match self.word_of(segment, generation, true)?.0 {
@@ -442,7 +486,9 @@ impl<F: Files> Log<F> {
                     Some(word) => {
                         fits = false;
                         let file = name(Kind::Statements, segment, generation);
-                        last.damage.push(Damage::of(file, 0, 0));
+                        let lost = Damage::of(Harm::Segment, file, 0, 0);
+                        say(std::slice::from_ref(&lost))?;
+                        last.damage.push(lost);
                         self.erase_again(segment, word)?;
                     }
                     // it was given up: the note says nothing that has to be looked at each time
@@ -453,20 +499,34 @@ impl<F: Files> Log<F> {
         }
         if last.mend {
             match last.copy {
-                Some((segment, generation)) => write_note(&*self.files, segment, generation)?,
+                Some((segment, generation)) => {
+                    with_room(&*self.files, &mut || write_note(&*self.files, segment, generation))?
+                }
                 None => chain::remove(&*self.files, NOTE)?,
             }
         }
-        for (segment, generation) in again {
-            self.say_tidied_again(segment, generation)?;
-        }
-        Ok(fits)
+        Ok((fits, again))
     }
 
-    /// Whether a segment has this file; `true`: with a sound header, so it is whole.
+    /// A tidying was finished, and the word of that cannot be read any more: it is said once more, and only then the old file
+    /// goes. That it was there beside a whole new one is all that told of it.
+    pub(super) fn finish_again(&mut self, segment: u32, generation: u32) -> Result<()> {
+        self.say_tidied(segment, generation)?;
+        self.settle_copy(segment, generation, true)
+    }
+
+    fn say_tidied(&mut self, segment: u32, generation: u32) -> Result<()> {
+        let what = What::TidyDone { segment, generation };
+        let files = self.files.clone();
+        with_room(&*files, &mut || {
+            self.statements.append(&[New { what: what.clone(), body: &[], reserve: 0 }]).map(drop)
+        })
+    }
+
+    /// Whether a segment has this file; `true`: with a sound header of this log, so it is whole.
     fn there(&self, segment: u32, generation: u32) -> Result<Option<bool>> {
         let Some(f) = self.files.open(&name(Kind::Statements, segment, generation), false)? else { return Ok(None) };
-        let header = Header::read(&f)?.is_some();
+        let header = Header::read(&f)?.is_some_and(|h| h.salt == self.statements.salt);
         Ok((header || f.size()? > HEADER.into()).then_some(header))
     }
 
@@ -500,28 +560,56 @@ impl<F: Files> Log<F> {
         Ok((None, sure))
     }
 
-    /// Carry out in the new file the erasures of the last commit, whose places are in the old one.
-    fn erase_in_the_new(&self, segment: u32, generation: u32, last_commit: &[(Head, Body)]) -> Result<()> {
-        let mut kept: Vec<(Number, Vec<u8>)> = vec![];
-        for (h, body) in last_commit {
-            let (What::Erase { row }, Body::Whole(b)) = (&h.what, body) else { continue };
-            for t in record::decode_targets(b).unwrap_or_default().into_iter().filter(|t| t.at.segment == segment) {
-                let is = |w: &What| matches!(w, What::Statement { row: r, .. } if r == row);
-                if let Found::It(Head { what: What::Statement { number, .. }, .. }) = self.statements.look(t.at, &is)? {
-                    kept.push((number, t.kept));
+    /// Carry out in the new file the erasures of the last commit. Whatever has no sound head there goes too, for that may be of the row, and nobody can read it: `say` is
+    /// told of each such place before.
+    fn erase_in_the_new(
+        &self,
+        segment: u32,
+        generation: u32,
+        last_commit: &[(Head, Body)],
+        rule: &dyn Rule,
+        say: &mut dyn FnMut(Damage) -> Result<()>,
+    ) -> Result<()> {
+        let name = name(Kind::Statements, segment, generation);
+        let Some(file) = self.files.open(&name, false)? else { return Ok(()) };
+        let (seal, size) = (self.statements.seal(segment), u32::try_from(file.size()?).unwrap_or(u32::MAX));
+        for (by, list) in last_commit.iter().filter(|(h, _)| h.what.is_erasure()) {
+            let (mut there, mut scan) = (vec![], Scanner::new(&file, seal, HEADER, size));
+            while let Some(item) = scan.next()? {
+                match item {
+                    Item::Record(h, body) if by.what.erases(&h.what) => there.push((h, body)),
+                    Item::Garbage { from, to, hole: Hole::Text } => {
+                        nothing_in(&mut Scanner::new(&file, seal, from, size), &name, to)?;
+                        say(Damage::of(Harm::Hole, name.clone(), from.into(), (to - from).into()))?;
+                        let blank = record::encode_blank(seal, from, to - from);
+                        file.write_at(&blank.unwrap_or_else(|| vec![0; (to - from) as usize]), from.into())?;
+                    }
+                    _ => {}
                 }
             }
-        }
-        let name = name(Kind::Statements, segment, generation);
-        let (false, Some(file)) = (kept.is_empty(), self.files.open(&name, false)?) else { return Ok(()) };
-        let (seal, size) = (self.statements.seal(segment), u32::try_from(file.size()?).unwrap_or(u32::MAX));
-        let mut scan = Scanner::new(&file, seal, HEADER, size);
-        while let Some(item) = scan.next()? {
-            let Item::Record(Head { what: What::Statement { number, .. }, at, head_len, .. }, _) = item else {
-                continue;
+            let list = match list {
+                Body::Whole(b) => record::decode_targets(b).unwrap_or_default(),
+                _ => vec![],
             };
-            if let Some((_, kept)) = kept.iter().find(|k| k.0 == number) {
-                overwrite::<F>(&file, seal, at, head_len, kept)?;
+            let list: Vec<_> = list.into_iter().filter(|t| t.at.segment == segment).collect();
+            // the erasure came after the tidying, so its places are those of this file, or it came before that
+            let is_of_this = list.iter().all(|t| there.iter().any(|(h, _)| h.at == t.at));
+            for (h, body) in &there {
+                // Read from the text. Where that is hurt, or a kill came between its zeros and its mark, the list has it.
+                let mut kept = body.kept(h.area(), rule);
+                for t in list.iter().filter(|_| body.kept(0, rule).is_none()) {
+                    let is_it = match is_of_this {
+                        true => t.at == h.at,
+                        false => match self.statements.look(t.at, &|w| by.what.erases(w))? {
+                            Found::It(old) => old.what.number() == h.what.number(),
+                            _ => false,
+                        },
+                    };
+                    if is_it {
+                        kept = Some(t.kept.clone());
+                    }
+                }
+                overwrite::<F>(&file, seal, h.at, h.head_len, kept.as_deref().unwrap_or(record::NOT_KNOWN))?;
             }
         }
         file.sync()
@@ -529,7 +617,7 @@ impl<F: Files> Log<F> {
 
     /// A segment has a file from before `from` again: overwrite in it what was erased since.
     fn erase_again(&self, segment: u32, from: Position) -> Result<()> {
-        let mut rows = HashSet::new();
+        let (mut rows, mut voices) = (HashSet::new(), HashSet::new());
         for n in from.segment..=self.statements.last {
             let s = match self.statements.segment(n) {
                 Err(Error::Damaged { .. }) => continue,
@@ -537,8 +625,10 @@ impl<F: Files> Log<F> {
             };
             let mut scan = self.statements.scan(&s, if n == from.segment { from.offset } else { HEADER })?;
             while let Some(item) = scan.next()? {
-                if let Item::Record(Head { what: What::Erase { row }, .. }, _) = item {
-                    rows.insert(row);
+                match item {
+                    Item::Record(Head { what: What::Erase { row }, .. }, _) => _ = rows.insert(row),
+                    Item::Record(Head { what: What::EraseVoice { number, .. }, .. }, _) => _ = voices.insert(number),
+                    _ => {}
                 }
             }
         }
@@ -546,10 +636,11 @@ impl<F: Files> Log<F> {
         let mut scan = self.statements.scan(&s, HEADER)?;
         while let Some(item) = scan.next()? {
             let Item::Record(h, body) = item else { continue };
-            if let (What::Statement { row, .. }, false) = (&h.what, matches!(body, Body::Erased(_))) {
-                if rows.contains(row) {
+            if let (What::Statement { row, number, .. }, false) = (&h.what, matches!(body, Body::Erased(_))) {
+                if rows.contains(row) || voices.contains(number) {
                     // what the rule read from it is not known here
-                    self.wipe_statements(row, &[Target { at: h.at, kept: vec![] }])?;
+                    let by = What::EraseVoice { number: *number, row: *row };
+                    self.wipe_statements(&by, &[Target { at: h.at, kept: vec![] }])?;
                 }
             }
         }
@@ -569,17 +660,16 @@ impl<F: Files> Log<F> {
             s => s?.name == new,
         };
         if is_new {
-            let what = What::TidyDone { segment, generation };
-            self.statements.append(&[New { what, body: &[], reserve: 0 }])?;
+            self.say_tidied(segment, generation)?;
         }
         Ok(())
     }
 
-    /// Where what is left of a row may be in a segment that was tidied, if it is not where the index says: the
+    /// Where what is left of what this erases may be in a segment that was tidied, if it is not where the index says: the
     /// index can have the place from before, when the record's head was damaged after that and nobody could say
-    /// where it went. The statements of the row, and whatever has no sound head, for that may be it.
+    /// where it went. The statements of it, and whatever has no sound head, for that may be it.
     /// `None`: it is not there and was not, so the place is wrong.
-    pub(super) fn strayed(&self, segment: u32, row: &Id) -> Result<Option<Vec<At>>> {
+    pub(super) fn strayed(&self, segment: u32, by: &What) -> Result<Option<Vec<At>>> {
         if segment == 0 || segment > self.statements.last {
             return Ok(None);
         }
@@ -594,9 +684,9 @@ impl<F: Files> Log<F> {
         let (mut found, mut gone) = (vec![], false);
         while let Some(item) = scan.next()? {
             match item {
-                Item::Record(h, _) if matches!(&h.what, What::Statement { row: r, .. } if r == row) => found.push(h.at),
-                // overwritten already, and maybe for this row
-                Item::Garbage { zero: true, .. } => gone = true,
+                Item::Record(h, _) if by.erases(&h.what) => found.push(h.at),
+                // nothing is left there, and it may have been this one
+                Item::Garbage { hole: Hole::Blank | Hole::Zeros, .. } => gone = true,
                 Item::Garbage { from, to, .. } => {
                     found.push(At { segment, offset: from, len: to.saturating_sub(from) });
                 }
@@ -615,6 +705,10 @@ impl<F: Files> Log<F> {
 
     /// How much of a segment of statements is needed. This reads the segment.
     pub fn usage(&self, segment: u32) -> Result<Usage> {
+        if segment < self.statements.first {
+            // of a log that was lost
+            return Ok(Usage::default());
+        }
         let mut at = BEGIN;
         while !at_end(&self.statements, segment, &at)? {
             part(&self.statements, segment, &mut at, CHUNK)?;
@@ -627,7 +721,9 @@ impl<F: Files> Log<F> {
     /// The commit says what moved. `None`: there is nothing to gain.
     ///
     /// This is [`Log::begin_tidy`], all steps and [`Log::finish_tidy`] in one call, for whoever has the log for
-    /// himself. A segment with damage in it is left as it is (`Error::Damaged`).
+    /// himself. A segment with damage in it is left as it is (`Error::Damaged`): stop, and tell an operator. That holds for
+    /// zeros too, which the log did not write. Once an index was made from the log and told of the damage, [`Log::walk`]
+    /// has written over it, and the segment can be tidied; it goes on saying that something is missing there.
     pub fn tidy(&mut self, segment: u32, safe: Position) -> Result<Option<Commit>> {
         let mut t = self.begin_tidy(segment, safe)?;
         let done = loop {
@@ -650,7 +746,10 @@ impl<F: Files> Log<F> {
     /// begin after a power cut in the middle of a segment that is no longer the same.
     pub fn begin_tidy(&mut self, segment: u32, safe: Position) -> Result<Tidying<F>> {
         self.ready()?;
-        if segment == 0 || segment >= self.statements.last || segment >= safe.segment {
+        if segment < self.statements.first {
+            return Err(Error::Invalid("tidying a segment that is not of this log"));
+        }
+        if segment >= self.statements.last || segment >= safe.segment {
             return Err(Error::Invalid("tidying a segment that is still in use"));
         }
         if self.tidying.as_ref().is_some_and(|c| Arc::strong_count(c) > 1) {
@@ -704,8 +803,16 @@ impl<F: Files> Log<F> {
         let moved = std::mem::take(&mut held.state.moved);
         drop(held);
         let done = done.and_then(|_| self.settle_copy(segment, generation, true));
-        self.or_stop(done)?;
+        if let Err(e) = self.or_stop(done) {
+            if !self.stopped {
+                // There was no room for the commit. The new file is whole, and what is erased from now on is not overwritten in
+                // it, so it goes now. If it does not, that stops the log.
+                _ = self.drop_copy();
+            }
+            return Err(e);
+        }
         self.tidying = None;
+        self.fill_reserve();
         Ok(Some(Commit { moved: moved.into_iter().map(|m| (m.number, m.to)).collect(), ..self.commit() }))
     }
 
@@ -737,8 +844,12 @@ impl<F: Files> Log<F> {
         if is_old && is_new {
             let gone = if done { old } else { generation };
             if done {
-                // a process that was killed may have written the new one and not synced it
+                // Its header was written last, once all else was safe. The process that wrote it may have ended before
+                // the header was synced, or that sync failed, and a sync alone does not mend that.
                 if let Some(f) = self.files.open(&name(Kind::Statements, segment, generation), false)? {
+                    if let Some(h) = Header::read(&f)? {
+                        f.write_at(&h.encode(), 0)?;
+                    }
                     f.sync()?;
                 }
             }
@@ -769,11 +880,15 @@ impl<F: Files> Log<F> {
         Ok(places)
     }
 
-    /// How much of the own facts is needed. This reads all of them.
+    /// How much of the own facts is needed. This reads all of them. A segment that is gone takes no
+    /// room and has nothing.
     pub fn usage_facts(&self) -> Result<Usage> {
         let mut u = Usage::default();
         for n in self.own.first..=self.own.last {
-            let s = self.own.segment(n)?;
+            let s = match self.own.segment(n) {
+                Err(Error::Damaged { .. }) => continue,
+                s => s?,
+            };
             u.whole += u64::from(self.own.end_of(&s)?);
             let mut scan = self.own.scan(&s, HEADER)?;
             while let Some(item) = scan.next()? {
@@ -796,10 +911,22 @@ impl<F: Files> Log<F> {
     /// Each step writes a segment's facts again also if all are needed, so ask [`Log::usage_facts`] first,
     /// and go on until enough is gained.
     ///
-    /// A damaged record stops this with `Error::Damaged`, for it may have been a fact that is needed. With
+    /// A damaged record stops this with `Error::Damaged`, for it may have been a fact that is needed. That means stop, and
+    /// tell an operator: no program goes on with `give_up_damaged` by itself. With
     /// `give_up_damaged` it is deleted with its segment.
+    ///
+    /// A segment that is gone is damage too. With `give_up_damaged` it is given up like the rest, and from then on the
+    /// log has no trace that it was ever there: whoever makes an index from the log is not told that facts are missing.
+    /// So whoever calls this writes that down before. An index that is kept still names those facts, and reading
+    /// them says "damaged" until they are written anew or deleted.
     pub fn tidy_facts(&mut self, safe: Position, current: Current, give_up_damaged: bool) -> Result<Option<Commit>> {
         self.ready()?;
+        let done = self.tidy_facts_now(safe, current, give_up_damaged);
+        self.fill_reserve();
+        done
+    }
+
+    fn tidy_facts_now(&mut self, safe: Position, current: Current, give_up_damaged: bool) -> Result<Option<Commit>> {
         let mut first = self.own.first;
         let mut live = vec![];
         while first < self.own.last {
@@ -810,7 +937,11 @@ impl<F: Files> Log<F> {
             first += 1;
         }
         if first > self.own.first {
-            let dropped = self.own.drop_before(first);
+            let mut dropped = self.own.drop_before(first);
+            // the note is some hundred bytes, and what it lets go is at least a segment
+            if matches!(dropped, Err(Error::Full)) && self.own.intact && self.give_room() {
+                dropped = self.own.drop_before(first);
+            }
             self.or_stop(dropped)?;
         }
         if live.is_empty() {
@@ -833,7 +964,9 @@ impl<F: Files> Log<F> {
                 _ => None,
             })
             .collect();
-        let at = self.own.append(&new).and_then(|at| self.wipe_facts(&old).map(|()| at));
+        let at = self
+            .append(super::Which::Facts, &new, super::Use::Neither)
+            .and_then(|at| self.wipe_facts(&old).map(|()| at));
         let at = self.or_stop(at)?;
         let facts = old.iter().zip(at).map(|((space, key, _), at)| Fact::Put(*space, key.to_vec(), at));
         Ok(Some(Commit { facts: facts.collect(), ..self.commit() }))
@@ -841,19 +974,27 @@ impl<F: Files> Log<F> {
 
     /// The facts of a segment that are needed.
     fn live(&self, segment: u32, current: Current, give_up_damaged: bool) -> Result<Vec<(What, At, Vec<u8>)>> {
-        let s = self.own.segment(segment)?;
+        let s = match self.own.segment(segment) {
+            Err(Error::Damaged { .. }) if give_up_damaged => return Ok(vec![]),
+            s => s?,
+        };
         let mut scan = self.own.scan(&s, HEADER)?;
         let mut live = vec![];
         while let Some(item) = scan.next()? {
             let bad = match item {
-                Item::Garbage { zero: true, .. } => continue,
+                // of a value that was to go, or of a fact that nobody knew any more when this was written over it
+                Item::Garbage { hole: Hole::Blank, .. } => continue,
                 Item::Garbage { from, .. } => from,
                 Item::Record(h, body) => {
+                    if matches!(h.what, What::Other(_)) {
+                        // whoever wrote it needs it
+                        return Err(Error::Damaged { file: s.name.clone(), at: h.at.offset.into() });
+                    }
                     let What::Put { space, key, .. } = &h.what else { continue };
                     let now = current(*space, key)?;
                     match body {
                         Body::Erased(_) => continue,
-                        // its mark is damaged, not the fact
+                        // something newer is known, so nobody reads this one
                         Body::Damaged if now != Some(h.at) => continue,
                         Body::Damaged => h.at.offset,
                         Body::Whole(_) if now != Some(h.at) => {

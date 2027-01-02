@@ -1,0 +1,42 @@
+name: the move, planted mistakes
+on:
+  push:
+    branches: ['try/smove**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  mutants:
+    name: planted mistakes
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: build
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"
+          cargo nextest run --no-run --features "$F" --lib --test move_work
+      - name: each planted mistake, and none
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"
+          run() {
+            name=$1; shift
+            if env "$name=1" cargo nextest run --no-fail-fast --features "$F" "$@" > /tmp/out.txt 2>&1; then echo "RESULT GREEN $name $*"; else echo "RESULT RED $name $*"; grep -E "^ +(FAIL|SIGABRT|TIMEOUT)" /tmp/out.txt | sort -u | head -8; fi
+          }
+          run NONE --lib --test move_work -E 'test(/tables::work::/) | test(/a_damaged_line_of_work/) | test(/a_store_with_something_in_every_table_is_moved/) | test(/a_stopped_move_of_work/)'
+          run MUT_NO_READS --lib -E 'test(/a_damaged_line_of_work/) | test(/work::every_column_counts/)'
+          run MUT_DROP_COLUMN --lib -E 'test(/work::every_column_counts/) | test(/work::tasks_thoughts_and_tickets_answer_as_before/) | test(/a_store_with_something_in_every_table_is_moved/)'
+          run MUT_WRONG_VALUE --lib --test move_work -E 'test(/work::tasks_thoughts_and_tickets_answer_as_before/) | test(/a_store_with_something_in_every_table_is_moved/) | test(/a_stopped_move_of_work/)'
+          run MUT_KEEP_PLACE --lib -E 'test(/a_damaged_line_of_work/)'
