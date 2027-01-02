@@ -1,0 +1,2 @@
+--lib --test tables_tasks --test tables_thoughts --test tables_tickets --test ceg_keys --test move_over
+(kind(lib) and (test(/review_|no_answer_without_looking|a_refusal_names_no_row|every_table_of_facts|moving::|not_kept|silo_read/))) or not kind(lib)
