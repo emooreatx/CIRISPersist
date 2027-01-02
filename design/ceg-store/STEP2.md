@@ -99,8 +99,8 @@ leaves between two closures of one call where no test of cuts reaches it.
 For the second commit:
 
 1. Done on `ceg-store/s2-on-6310` (31 December): step 1's `b42591d82` is in, and the five tests that asked for less than it gives, or for something else, ask for what it does now: the store
-   goes on after a full disk by itself (three tests), an open on a full disk takes away the bytes that have to go, no erasure is refused for want of room. One limit is new and pinned as KNOWN
-   (`a_node_starts_though_a_whole_log_is_lost`): a host that judges the loss of a log and writes nothing is told of it once more; the mend is step 1's `later/judged-is-heard.patch`.
+   goes on after a full disk by itself (three tests), an open on a full disk takes away the bytes that have to go, no erasure is refused for want of room. A host that judges the loss of a log
+   hears no more of it, also if it writes nothing (`a_node_starts_though_a_whole_log_is_lost`).
    `no_loss_is_unseen` misses no loss on a full disk (`a_loss_on_a_full_disk_holds_a_delete_back`, 200 sizes of free room). **It did miss one that came while the node runs**: the index
    broke, was made again, and the id of a damaged statement went with it; the news said so, and a delete went on until the next start. Mended, with `a_loss_that_comes_while_the_node_runs_holds_a_delete_back`.
 2. Done on `30ca76e7b` and on `3c30d50a5`: everything in "What is checked before a commit is named", on one commit, with `SHIFT` 0 to 15 and all planted mistakes again.
@@ -383,7 +383,7 @@ damaged is `KVError::AuthFailure`, and this store's news names it. Where facts w
 Where nobody can tell whether a path had a store (its record is lost or cannot be read, or both folders have moved), the open is the error `sealed_store_unsure` and not an
 empty store, and it is counted as `sealed_store`. **A store ends only by the host's word**, `Engine::delete_mls_state(path)`, which needs no key: the pairs in one commit, and the
 SQLite file with what is beside it, if it is one of ours. It takes only what is proven to be that path's; what nobody can name has a door of its own, `Engine::delete_unnamed_mls_states()`. A deletion
-is written down first, so one that was cut off goes on at the next start. What a host does with each error of it and of the open is in `SEALED.md`. The hardware's seed is run with a stand-in, not with hardware.
+is written down first, so one that was cut off goes on at the next start, with the same file and no other: it is known by all its bytes, or by a number that the deletion wrote into it. Where that is not certain it waits for the host. What a host does with each error of it and of the open is in `SEALED.md`. The hardware's seed is run with a stand-in, not with hardware.
 
 **A node starts also where a whole log is lost** (`begin_lost_anew` is on). The store sets the files of that log aside in its folder and begins it anew.
 `Signal::LogLost` and `News::logs_lost` say which log, which files, and what it means: with the statements every erasure is forgotten, so an erased

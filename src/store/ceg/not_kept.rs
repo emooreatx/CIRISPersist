@@ -39,12 +39,17 @@ const SAYS_WITHOUT_LOOKING: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "it looks at a folder that is no store in use, and refuses where that is no copy",
+        &["check_store_copy"],
+    ),
+    (
         "as on SQLite, where nothing writes one either",
         &[
             "execute_attestation_query", "list_canonical_withdrawals", "list_signed_transport_destinations_for",
             "put_signed_transport_destination",
         ],
     ),
+    ("no store does it yet, and it says so", &["decapsulate_secrets_in_parameters"]),
     ("it opens the store", &["open_in_memory", "open_with"]),
 ];
 

@@ -100,6 +100,7 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[cfg(feature = "ceg")]
 use crate::store::ceg::SealedPairs;
@@ -827,13 +828,30 @@ pub struct UnnamedMlsStatesDeleted {
 const HEAD: &[u8] = b"SQLite format 3\0";
 /// The first page of a file of ours, which has the names of its tables. It is the last that goes.
 const FIRST: u64 = 4096;
-/// The tables in a file of sealed pairs, before and behind its move.
-const OURS: [&str; 4] = [
-    "encrypted_kv",
-    "moved_pairs",
-    "moved_to_the_ceg_store",
-    "moved_zeros",
+/// The columns of a table of sealed pairs.
+const PAIR: [&str; 6] = [
+    "ns_blind",
+    "key_blind",
+    "nonce",
+    "value_ct",
+    "key_nonce",
+    "key_ct",
 ];
+/// The table of the mark, which only a move makes.
+const MARK: &str = "moved_to_the_ceg_store";
+/// The tables in a file of sealed pairs, before and behind its move, with what each has to have: a name alone can be anybody's.
+const OURS: [(&str, &[&str]); 4] = [
+    ("encrypted_kv", &PAIR),
+    ("moved_pairs", &PAIR),
+    (MARK, &["store", "number", "stage"]),
+    ("moved_zeros", &["z"]),
+];
+
+/// So long a look waits for who has the file, where a host asks for this file.
+pub(crate) const WAIT: Duration = Duration::from_secs(2);
+
+/// Where the sign of a deletion stands in a file that is being wiped ([`ItsFile::wipe`]). It lies over the head's numbers, so no SQLite opens the file from then on.
+const SIGN: std::ops::Range<u64> = 16..48;
 
 /// **The file of a store that is to be deleted.** It is looked at first, and that changes no byte of it.
 pub(crate) struct ItsFile {
@@ -842,9 +860,8 @@ pub(crate) struct ItsFile {
     /// The link that led to it.
     pub(crate) link: Option<PathBuf>,
     what: What,
-    /// Its length and its first bytes. Both stay as they are until the last step of [`Self::wipe`].
-    #[cfg_attr(not(feature = "ceg"), allow(dead_code))]
-    begins: (u64, Vec<u8>),
+    /// So long it waits for who has the file.
+    waits: Duration,
     /// The store that its mark names, and the number of its move.
     pub(crate) mark: Option<TheMark>,
 }
@@ -868,7 +885,7 @@ enum What {
 
 impl ItsFile {
     /// An error where it is surely not to be deleted: somebody else has it open, it has tables that are not this store's, or it cannot be looked at.
-    pub(crate) fn look(path: &Path) -> Result<Self, KVError> {
+    pub(crate) fn look(path: &Path, waits: Duration) -> Result<Self, KVError> {
         use std::io::ErrorKind::NotFound;
         #[cfg(feature = "ceg")]
         let file = crate::store::moving::sealed::file_at(path);
@@ -878,7 +895,7 @@ impl ItsFile {
             file,
             link: path.is_symlink().then(|| path.to_owned()),
             what: What::NotThere,
-            begins: (0, vec![]),
+            waits,
             mark: None,
         };
         match std::fs::metadata(&its.file) {
@@ -887,7 +904,7 @@ impl ItsFile {
             Err(e) if e.kind() == NotFound => return Ok(its),
             Err(e) => return Err(unread(e)),
         }
-        (its.what, its.begins) = looks_like(&its.file).map_err(unread)?;
+        (its.what, _) = looks_like(&its.file).map_err(unread)?;
         if its.what == What::Empty {
             return Ok(its);
         }
@@ -915,8 +932,8 @@ impl ItsFile {
     fn is_free(&self) -> Result<Option<TheMark>, KVError> {
         use rusqlite::ErrorCode as Code;
         let looked = match is_played_back(&self.file).map_err(unread)? {
-            true => is_being_written(&self.file).map(|is| (!is).then(Tables::default)),
-            false => tables_in(&self.file).map(Some),
+            true => is_being_written(&self.file, self.waits).map(|is| (!is).then(Tables::default)),
+            false => tables_in(&self.file, self.waits).map(Some),
         };
         let in_use = || {
             let why = "somebody else has this file open. It was not touched";
@@ -951,27 +968,16 @@ impl ItsFile {
         }
     }
 
-    /// The same where a deletion of this path was cut off, and `began` is what [`Self::begins_with`] said then. False: another file is there since, and it stays.
     #[cfg(feature = "ceg")]
-    pub(crate) fn goes_on(&self, began: &str) -> Result<bool, KVError> {
-        match self.what {
-            What::Unknown if !self.is_the_one(began) => Ok(false),
-            _ => self.goes(true),
-        }
+    pub(crate) fn is_there(&self) -> bool {
+        self.what != What::NotThere
     }
 
-    /// Whether it is the file that began so, as it was or wiped in part.
+    /// The hash of all that is in the file itself. None: it is not there.
     #[cfg(feature = "ceg")]
-    pub(crate) fn is_the_one(&self, began: &str) -> bool {
-        let len = self.begins.0.to_string();
-        self.begins_with() == began
-            || self.what == What::Zeros && began.split(' ').next() == Some(&len)
-    }
-
-    /// By what a file that does not say it is ours is known again while it is being wiped.
-    #[cfg(feature = "ceg")]
-    pub(crate) fn begins_with(&self) -> String {
-        format!("{} {}", self.begins.0, hex::encode(&self.begins.1))
+    pub(crate) fn hash(&self) -> Result<Option<String>, KVError> {
+        let hash = self.is_there().then(|| hash_of(&self.file));
+        hash.transpose().map_err(unread)
     }
 
     /// The four files that SQLite can have of it. **The file itself last**: as long as it is there, the same call goes on.
@@ -991,10 +997,17 @@ impl ItsFile {
 
     /// **Delete it, and what SQLite has beside it**, where it [`goes`](Self::goes). Whether there was anything. Zeros are written over each first; on a disk that writes
     /// elsewhere they can miss the old bytes, which are sealed.
-    pub(crate) fn wipe(&self) -> Result<bool, KVError> {
+    ///
+    /// `sign`: a random number that is written down for this deletion. **It is in the file and synced before anything else goes**, and stays in it to the end: by it the file is known
+    /// again when its bytes are not those that it had ([`is_the_one`]).
+    pub(crate) fn wipe(&self, sign: Option<&[u8; 32]>) -> Result<bool, KVError> {
+        if let Some(sign) = sign {
+            signed(&self.file, sign).map_err(not_deleted)?;
+        }
         let mut some = false;
         for file in self.all() {
-            some |= wiped(&file).map_err(not_deleted)?;
+            let keeps = sign.is_some() && file == self.file;
+            some |= wiped(&file, keeps).map_err(not_deleted)?;
         }
         folder_synced(&self.file);
         Ok(some)
@@ -1014,6 +1027,38 @@ impl ItsFile {
             Err(e) => is_damage(e).map(|()| false),
         }
     }
+}
+
+#[cfg(feature = "ceg")]
+fn hash_of(file: &Path) -> std::io::Result<String> {
+    use sha2::{Digest as _, Sha256};
+    let mut hash = Sha256::new();
+    std::io::copy(&mut std::fs::File::open(file)?, &mut hash)?;
+    Ok(hex::encode(hash.finalize()))
+}
+
+/// **Whether this is the file that was to be deleted**: all its bytes are those that it had then (`hash`), or it has the sign of that deletion. Nothing less says it: the heads of two
+/// files of SQLite's are the same, and often their lengths.
+#[cfg(feature = "ceg")]
+pub(crate) fn is_the_one(
+    file: &Path,
+    hash: Option<&str>,
+    sign: &[u8; 32],
+) -> Result<bool, KVError> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    match std::fs::metadata(file) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(unread(e)),
+    }
+    let has_sign = || -> std::io::Result<bool> {
+        let (mut file, mut there) = (std::fs::File::open(file)?, vec![]);
+        file.seek(SeekFrom::Start(SIGN.start))?;
+        file.take(SIGN.end - SIGN.start).read_to_end(&mut there)?;
+        Ok(there == sign)
+    };
+    Ok(has_sign().map_err(unread)? || hash == Some(&hash_of(file).map_err(unread)?))
 }
 
 /// Take the link away whose file is gone. Whether it was there. One that leads to something stays.
@@ -1040,10 +1085,10 @@ fn folder_synced(of: &Path) {
 /// A file of ours whose tables are only in its write-ahead file looks the same. Where there is such a file this says no, and who opens it has to look once more ([`Tables::of`]).
 #[cfg(feature = "ceg")]
 pub(crate) fn is_somebodys(file: &Path) -> std::io::Result<bool> {
-    let (what, (_, begins)) = looks_like(file)?;
+    let (what, has_head) = looks_like(file)?;
     let others = match (what, tables_as_they_lie(file)) {
         // with a head SQLite can tell: a database without a table can look so
-        (What::Zeros, _) if begins != HEAD => return Ok(true),
+        (What::Zeros, _) if !has_head => return Ok(true),
         (_, Ok(tables)) if tables.ours > 0 => return Ok(false),
         // it is damaged, or in the middle of a write, and its first page has our names
         (What::Ours, Err(_)) => return Ok(false),
@@ -1066,10 +1111,10 @@ fn not_deleted(why: impl std::fmt::Display) -> KVError {
 
 /// Delete the file of a store of SQLite, where nothing but the file knows of it.
 pub(crate) fn delete_its_file(path: &Path) -> Result<MlsStateDeleted, KVError> {
-    let file = ItsFile::look(path)?;
+    let file = ItsFile::look(path, WAIT)?;
     let mut was_there = false;
     if file.goes(false)? {
-        was_there = file.wipe()?;
+        was_there = file.wipe(None)?;
         if let Some(link) = &file.link {
             was_there |= delete_link(link)?;
         }
@@ -1080,21 +1125,20 @@ pub(crate) fn delete_its_file(path: &Path) -> Result<MlsStateDeleted, KVError> {
     })
 }
 
-/// What the bytes say, without SQLite, which could change them; and the file's length and its first bytes.
-fn looks_like(file: &Path) -> std::io::Result<(What, (u64, Vec<u8>))> {
+/// What the bytes say, without SQLite, which could change them; and whether the head is SQLite's.
+fn looks_like(file: &Path) -> std::io::Result<(What, bool)> {
     use std::io::Read as _;
     let mut open = std::fs::File::open(file)?;
-    let len = open.metadata()?.len();
     let mut first = vec![];
     (&mut open).take(FIRST).read_to_end(&mut first)?;
-    let begins = (len, first[..first.len().min(HEAD.len())].to_vec());
     if first.is_empty() {
-        return Ok((What::Empty, begins));
+        return Ok((What::Empty, false));
     }
     let has_head = first.starts_with(HEAD);
     let has = |name: &str| first.windows(name.len()).any(|w| w == name.as_bytes());
-    if has_head && OURS.iter().any(|name| has(name)) {
-        return Ok((What::Ours, begins));
+    // the words that made the table have its columns
+    if has_head && (has(MARK) || has(OURS[0].0) && PAIR.iter().all(|column| has(column))) {
+        return Ok((What::Ours, has_head));
     }
     // what [`wiped`] leaves where it is cut off: zeros, with the first page or its head as the last that is there
     let mut is_cut_off = if has_head {
@@ -1115,7 +1159,7 @@ fn looks_like(file: &Path) -> std::io::Result<(What, (u64, Vec<u8>))> {
         true => What::Zeros,
         false => What::Unknown,
     };
-    Ok((what, begins))
+    Ok((what, has_head))
 }
 
 /// These two alone say that a file is damaged. Any other error says that it was not looked at.
@@ -1135,19 +1179,32 @@ fn is_shared() -> KVError {
 /// The tables of a file: how many are of sealed pairs and how many are not, and the store that its mark names.
 #[derive(Default)]
 pub(crate) struct Tables {
-    pub(crate) ours: i64,
-    pub(crate) others: i64,
+    pub(crate) ours: usize,
+    pub(crate) others: usize,
     mark: Option<TheMark>,
 }
 
 impl Tables {
     pub(crate) fn of(c: &Connection) -> rusqlite::Result<Self> {
-        let count = format!(
-            "SELECT count(*) FILTER (WHERE name IN ('{0}')), count(*) FILTER (WHERE name NOT IN ('{0}')) FROM sqlite_master \
+        // of a table of somebody else only the name is asked for: one can need a module that is not here
+        let tables = format!(
+            "SELECT name, CASE WHEN name IN ('{}') THEN (SELECT group_concat(name, ' ') FROM pragma_table_info(t.name)) END FROM sqlite_master t \
              WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
-            OURS.join("', '")
+            OURS.map(|(name, _)| name).join("', '")
         );
-        let (ours, others) = c.query_row(&count, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut tables = c.prepare(&tables)?;
+        let tables = tables.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let tables = tables.collect::<rusqlite::Result<Vec<(String, Option<String>)>>>()?;
+        let is = |(name, has): &(String, Option<String>)| {
+            let has: Vec<_> = has.iter().flat_map(|has| has.split(' ')).collect();
+            let ours = OURS.iter().find(|ours| ours.0 == name);
+            ours.filter(|ours| ours.1.iter().all(|column| has.contains(column)))
+        };
+        let ours: Vec<_> = tables.iter().filter_map(is).map(|ours| ours.0).collect();
+        // the zeros are of a file that is being emptied, and that one has its mark
+        let zeros_alone = ours.contains(&"moved_zeros") && !ours.contains(&MARK);
+        let ours = ours.len() - usize::from(zeros_alone);
+        let others = tables.len() - ours;
         let mark = "SELECT store, number FROM moved_to_the_ceg_store";
         let mark = c.query_row(mark, [], |r| Ok((r.get(0)?, r.get(1)?))).ok();
         Ok(Self { ours, others, mark })
@@ -1205,10 +1262,11 @@ fn is_played_back(file: &Path) -> std::io::Result<bool> {
 }
 
 /// Whether somebody is writing this file, which has a journal beside it. For who may only read, SQLite does not play one back: it says so.
-fn is_being_written(file: &Path) -> rusqlite::Result<bool> {
+fn is_being_written(file: &Path, waits: Duration) -> rusqlite::Result<bool> {
     use rusqlite::{ffi::SQLITE_READONLY_ROLLBACK, OpenFlags};
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let c = Connection::open_with_flags(file, flags)?;
+    c.busy_timeout(waits)?;
     match c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())) {
         // it found a lock of somebody who writes, and left the journal to them
         Ok(()) => Ok(true),
@@ -1220,18 +1278,17 @@ fn is_being_written(file: &Path) -> rusqlite::Result<bool> {
 }
 
 /// The same with what is in the write-ahead file, for a file that is ours. It holds the file alone while it looks.
-fn tables_in(file: &Path) -> rusqlite::Result<Tables> {
+fn tables_in(file: &Path, waits: Duration) -> rusqlite::Result<Tables> {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let c = Connection::open_with_flags(file, flags)?;
+    c.busy_timeout(waits)?;
     // or its end would bring the write-ahead file into it, and delete that as it is
     c.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
         true,
     )?;
-    c.execute_batch(
-        "PRAGMA locking_mode = EXCLUSIVE; PRAGMA busy_timeout = 2000; BEGIN EXCLUSIVE; COMMIT",
-    )?;
+    c.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; COMMIT")?;
     Tables::of(&c)
 }
 
@@ -1241,8 +1298,23 @@ fn step(_name: &'static str) {
     crate::store::moving::sealed::step(_name);
 }
 
-/// Write zeros over this file and delete it. Whether it was there. What says that it is ours goes last, so that a file which is half done is known ([`looks_like`]).
-fn wiped(file: &Path) -> std::io::Result<bool> {
+/// Write the sign of a deletion into this file, if it is there.
+fn signed(file: &Path, sign: &[u8; 32]) -> std::io::Result<()> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    let mut open = match std::fs::OpenOptions::new().write(true).open(file) {
+        Ok(open) => open,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    open.seek(SeekFrom::Start(SIGN.start))?;
+    open.write_all(sign)?;
+    step("a file has its sign");
+    synced(&open)
+}
+
+/// Write zeros over this file and delete it. Whether it was there. What says that it is ours goes last, so that a file which is half done is known ([`looks_like`]); `keeps_sign`: and
+/// the sign of the deletion not at all.
+fn wiped(file: &Path, keeps_sign: bool) -> std::io::Result<bool> {
     let mut open = match std::fs::OpenOptions::new().write(true).open(file) {
         Ok(open) => open,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -1250,7 +1322,8 @@ fn wiped(file: &Path) -> std::io::Result<bool> {
     };
     let len = open.metadata()?.len();
     let (first, head) = (FIRST.min(len), (HEAD.len() as u64).min(len));
-    for (from, to) in [(first, len), (head, first), (0, head)] {
+    let behind = if keeps_sign { SIGN.end } else { head };
+    for (from, to) in [(first, len), (behind, first), (0, head)] {
         if from < to {
             zeros(&mut open, from, to)?;
             synced(&open)?;
