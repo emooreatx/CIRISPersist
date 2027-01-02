@@ -2341,7 +2341,10 @@ impl Engine {
     /// `sealed_store_deleted_elsewhere` (the host has deleted it by another
     /// path, after its folder had moved), `sealed_store_not_begun`
     /// (the store could not be written), `sealed_move_full`, and
-    /// `sealed_move_differs` (what was copied is not what the file has). Never
+    /// `sealed_move_differs` (what was copied is not what the file has). Where
+    /// the host has ordered a deletion of this path and it was cut off, this
+    /// call goes on with it first, and can give its errors
+    /// (`sealed_file_not_deleted`, `sealed_file_shared`). Never
     /// an empty store in the place of one that was there, or may have been. A
     /// host that wants to begin anew says so:
     /// [`delete_mls_state`](Self::delete_mls_state). Deleting the file does
@@ -2372,16 +2375,23 @@ impl Engine {
             .await
     }
 
-    /// **Delete the store that an [`open_mls_state`](Self::open_mls_state) of
-    /// `path` would open. Its keys are gone for good**: the device is out of
-    /// the rooms that they were for until it is added again, and nothing brings
-    /// them back. The next open begins an empty store there.
+    /// **Delete the store of `path`. Its keys are gone for good**: the device is
+    /// out of the rooms that they were for until it is added again, and nothing
+    /// brings them back. The next open begins an empty store there.
     ///
-    /// It deletes the pairs, in one commit, and the SQLite file at `path` with
-    /// what SQLite has beside it, and a link at `path` last. It needs no key, so
-    /// it is the way on where the content master is lost, the store is damaged,
-    /// or nobody can tell whether there was one (`sealed_store_unsure`). Nothing
-    /// in Persist calls it by itself.
+    /// It deletes the SQLite file at `path` with what SQLite has beside it, and a
+    /// link at `path`, and then the pairs, in one commit. It needs no key, so it
+    /// is the way on where the content master is lost, the store is damaged, or
+    /// nobody can tell whether there was one (`sealed_store_unsure`). Nothing in
+    /// Persist calls it by itself.
+    ///
+    /// **It deletes only what is known to be this path's**: by the store's
+    /// record, or by the mark in the file at `path`. Where nothing is known it
+    /// deletes nothing and writes down that the host has said it, so the path
+    /// opens. Stores whose records are lost stay, and the answer says how many
+    /// ([`MlsStateDeleted::without_record`](crate::encrypted_kv::MlsStateDeleted::without_record)),
+    /// as `News::unfinished` does. They have a door of their own:
+    /// [`delete_unnamed_mls_states`](Self::delete_unnamed_mls_states).
     ///
     /// **The store can be one that was opened by another path**: where the
     /// folder has moved, it is found by the way from the engine's store to it.
@@ -2389,21 +2399,21 @@ impl Engine {
     /// (`sealed_store_deleted_elsewhere`) and never empty, until this is called
     /// for that path too.
     ///
-    /// **Stores whose records are lost**: nobody can say whose they are. If
-    /// there is one, and none is known for `path`, it is deleted with this call.
-    /// If there are several they stay, and the answer says how many
-    /// ([`MlsStateDeleted::without_record`](crate::encrypted_kv::MlsStateDeleted::without_record)),
-    /// as `News::unfinished` does.
-    ///
     /// Nothing is changed where the file is open elsewhere
     /// (`sealed_file_in_use`), where it has tables that are not this store's
     /// (`sealed_file_shared`), where it cannot be looked at, or nothing says
-    /// that it is a store (`sealed_file_unread`), and where it is the engine's
-    /// own (`KVError::InvalidArgument`). A call that was cut off or could not
-    /// delete the file (`sealed_file_not_deleted`) is made again. A store that
-    /// is open at the time answers `sealed_store_deleted` from then on, on the
-    /// CEG store; on the others its calls are errors of SQLite, for the file is
-    /// zeros under it.
+    /// that it is a store (`sealed_file_unread`), where it is a copy of what is
+    /// left of another path's store (`sealed_file_copied`), and where it is the
+    /// engine's own (`KVError::InvalidArgument`).
+    ///
+    /// **A deletion that was cut off goes on by itself** on the CEG store: at
+    /// its next open, and at each call of this and of `open_mls_state`. The same
+    /// is so where the file could not be deleted (`sealed_file_not_deleted`).
+    /// `News::unfinished` says `sealed_pairs_being_deleted` as long as one is not
+    /// at its end, and the path does not open until then. A store that is open at
+    /// the time answers `sealed_store_deleted` from the end on, on the CEG store;
+    /// on the others its calls are errors of SQLite, for the file is zeros under
+    /// it.
     #[cfg(feature = "encrypted-kv")]
     pub async fn delete_mls_state(
         &self,
@@ -2447,6 +2457,37 @@ impl Engine {
             ));
         }
         crate::host::rt::dispatch_blocking(move || delete_its_file(&path)).await
+    }
+
+    /// **Before this, open every path that the host knows**: a store whose
+    /// record is lost and whose emptied file is still there is found by that
+    /// file at its next open, and is whole again. What this deletes does not come
+    /// back.
+    ///
+    /// Delete every store of [`open_mls_state`](Self::open_mls_state) that nobody
+    /// can name, for its record is lost: the keys in it can be those of any path.
+    /// It is one commit. And the host has judged the loss by it: a path that the
+    /// store does not know begins empty again and is not `sealed_store_unsure`
+    /// any more, until more is lost. What is refused because files have moved
+    /// stays refused, for that is no loss.
+    ///
+    /// For a person who wants the device wiped, behind a
+    /// [`delete_mls_state`](Self::delete_mls_state) of each path; and where
+    /// `MlsStateDeleted::without_record` is not 0 and the keys are given up.
+    /// Nothing in Persist calls it by itself. On the other stores there are none,
+    /// and it does nothing.
+    ///
+    /// # Errors
+    /// The store's (`KVError::Backend`). Then nothing was deleted.
+    #[cfg(feature = "encrypted-kv")]
+    pub async fn delete_unnamed_mls_states(
+        &self,
+    ) -> Result<crate::encrypted_kv::UnnamedMlsStatesDeleted, crate::encrypted_kv::KVError> {
+        #[cfg(feature = "ceg")]
+        if let BackendDispatch::Ceg(b) = &self.backend {
+            return b.delete_unnamed_sealed_pairs().await;
+        }
+        Ok(crate::encrypted_kv::UnnamedMlsStatesDeleted::default())
     }
 
     /// [`open_mls_state`](Self::open_mls_state) over a supplied hardware

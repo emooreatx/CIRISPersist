@@ -14,7 +14,7 @@ use super::look::{beside, file_of, itself};
 use super::old::{with_zeros, Old};
 use super::over::point;
 pub(crate) use super::over::Refused;
-use crate::encrypted_kv::{Keys, Sealed};
+use crate::encrypted_kv::{is_somebodys, Keys, Sealed, Tables};
 
 /// The pairs' table before the mark, and behind it.
 const BEFORE: &str = "encrypted_kv";
@@ -131,11 +131,27 @@ impl KeyFile {
         let file = file_at(path);
         match std::fs::metadata(&file) {
             // nothing is in it, as if it were not there, and SQLite would write into it
-            Ok(m) if m.is_file() && m.len() == 0 && !crate::encrypted_kv::bad("empty_taken") => Ok(None),
+            Ok(m) if m.is_file() && m.len() == 0 => Ok(None),
             Ok(m) if m.is_file() => {
+                let somebodys = || {
+                    Refused::Unclear("nothing in the file at its path says that it is one of sealed pairs. It was not touched")
+                };
+                if !crate::encrypted_kv::bad("opens_somebodys")
+                    && is_somebodys(&file).map_err(super::look::Error::Io)?
+                {
+                    return Err(somebodys());
+                }
                 let file = Old::take_within(&file, millis)?;
                 // a file that is only looked at keeps its write-ahead file as it is
-                file.with(|c| c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, !crate::encrypted_kv::bad("take_changes")))?;
+                file.with(|c| c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true))?;
+                // with what is in its write-ahead file
+                let tables = file.with(Tables::of)?;
+                if !crate::encrypted_kv::bad("no_second_look")
+                    && tables.ours == 0
+                    && tables.others > 0
+                {
+                    return Err(somebodys());
+                }
                 Ok(Some(Self(file)))
             }
             Ok(_) => Err(Refused::Unclear(
@@ -303,7 +319,6 @@ impl KeyFile {
         match self.stage()? {
             Stage::Emptied(_) => return Ok(()),
             // nothing was moved out of it
-            Stage::InUse if crate::encrypted_kv::bad("no_mark_is_ours") => {}
             Stage::InUse => return Err(Refused::Unclear("it has no mark")),
             Stage::Marked(_) | Stage::Emptying(_) => {}
         }

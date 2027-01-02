@@ -558,7 +558,10 @@ fn random_nonce() -> Result<[u8; NONCE_LEN], KVError> {
 
 /// Seal `plaintext` under `key` with a fresh CSPRNG nonce. Returns
 /// `(nonce, ciphertext‖tag)`.
-fn seal(key: &[u8; KEY_LEN], plaintext: &[u8]) -> Result<([u8; NONCE_LEN], Vec<u8>), KVError> {
+pub(crate) fn seal(
+    key: &[u8; KEY_LEN],
+    plaintext: &[u8],
+) -> Result<([u8; NONCE_LEN], Vec<u8>), KVError> {
     let nonce = random_nonce()?;
     let ct = ciris_crypto::xchacha::seal(key, &nonce, plaintext)
         .map_err(|e| KVError::Crypto(format!("seal: {e}")))?;
@@ -801,11 +804,23 @@ impl XChaChaKvStore {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[must_use]
 pub struct MlsStateDeleted {
-    /// There was something at this path, and it is gone. False is no fault: there was nothing.
+    /// There was something of this path, and it is gone: its store, its file, or a word that its store was deleted by another path. **Never another path's.** False is no
+    /// fault: nothing that is known to be this path's was there, and the path begins anew all the same.
     pub was_there: bool,
-    /// **So many stores are still there of which nobody can say whose they are**, for their records are lost: this path's may be one of them. Their
-    /// keys stay, sealed, and only for whoever has the master. Always 0 but on the CEG store.
+    /// **So many stores were left of which nobody can say whose they are**, for their records are lost: this path's old one may be among them. Their
+    /// keys stay, sealed, and only for whoever has the master. [`Engine::delete_unnamed_mls_states`](crate::Engine::delete_unnamed_mls_states) takes them away. Always 0 but on
+    /// the CEG store.
     pub without_record: usize,
+}
+
+/// What [`Engine::delete_unnamed_mls_states`](crate::Engine::delete_unnamed_mls_states) did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct UnnamedMlsStatesDeleted {
+    /// So many stores are gone that nobody could name.
+    pub stores: u64,
+    /// So many sealed pairs were in them. Each store has one that is not the host's: it tells the right key from a wrong one.
+    pub pairs: u64,
 }
 
 /// The head of every file of SQLite's.
@@ -825,18 +840,28 @@ pub(crate) struct ItsFile {
     /// Behind every link.
     file: PathBuf,
     /// The link that led to it.
-    link: Option<PathBuf>,
+    pub(crate) link: Option<PathBuf>,
     what: What,
-    /// The store that its mark names.
-    pub(crate) mark: Option<[u8; 32]>,
+    /// Its length and its first bytes. Both stay as they are until the last step of [`Self::wipe`].
+    #[cfg_attr(not(feature = "ceg"), allow(dead_code))]
+    begins: (u64, Vec<u8>),
+    /// The store that its mark names, and the number of its move.
+    pub(crate) mark: Option<TheMark>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// What a file's mark says: the store, and the number of the move.
+pub(crate) type TheMark = ([u8; 32], [u8; 32]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum What {
     /// There is none.
     NotThere,
-    /// It has our tables, or is what a deletion left that was cut off.
+    /// It is there, and nothing is in it.
+    Empty,
+    /// It has our tables.
     Ours,
+    /// Zeros, or the head of a file of SQLite's and zeros behind it: a deletion that was cut off leaves that, and so does somebody else.
+    Zeros,
     /// Nothing in it says that it is ours.
     Unknown,
 }
@@ -844,7 +869,6 @@ enum What {
 impl ItsFile {
     /// An error where it is surely not to be deleted: somebody else has it open, it has tables that are not this store's, or it cannot be looked at.
     pub(crate) fn look(path: &Path) -> Result<Self, KVError> {
-        use rusqlite::ErrorCode as Code;
         use std::io::ErrorKind::NotFound;
         #[cfg(feature = "ceg")]
         let file = crate::store::moving::sealed::file_at(path);
@@ -854,6 +878,7 @@ impl ItsFile {
             file,
             link: path.is_symlink().then(|| path.to_owned()),
             what: What::NotThere,
+            begins: (0, vec![]),
             mark: None,
         };
         match std::fs::metadata(&its.file) {
@@ -862,12 +887,15 @@ impl ItsFile {
             Err(e) if e.kind() == NotFound => return Ok(its),
             Err(e) => return Err(unread(e)),
         }
-        its.what = looks_like(&its.file).map_err(unread)?;
-        match if crate::encrypted_kv::bad("plain_look") { tables_in(&its.file) } else { tables_as_they_lie(&its.file) } {
-            Ok(Tables { others, .. }) if others > 0 && !crate::encrypted_kv::bad("others_unseen") && !crate::encrypted_kv::bad("no_look") => return Err(is_shared()),
+        (its.what, its.begins) = looks_like(&its.file).map_err(unread)?;
+        if its.what == What::Empty {
+            return Ok(its);
+        }
+        match tables_as_they_lie(&its.file) {
+            Ok(Tables { others, .. }) if others > 0 => return Err(is_shared()),
             Ok(Tables { ours, mark, .. }) => {
                 its.mark = mark;
-                if ours == 0 {
+                if ours == 0 && its.what == What::Ours {
                     its.what = What::Unknown;
                 }
             }
@@ -884,10 +912,10 @@ impl ItsFile {
     ///
     /// Behind a process that was killed in a write this does not play its journal back. SQLite says of such a file that it would have to, and that alone says that nobody
     /// is writing.
-    fn is_free(&self) -> Result<Option<[u8; 32]>, KVError> {
+    fn is_free(&self) -> Result<Option<TheMark>, KVError> {
         use rusqlite::ErrorCode as Code;
         let looked = match is_played_back(&self.file).map_err(unread)? {
-            true => is_being_written(&self.file).map(|is| (!is).then(Tables::default)).or_else(|e| if crate::encrypted_kv::bad("writer_unseen") { Ok(Some(Tables::default())) } else { Err(e) }),
+            true => is_being_written(&self.file).map(|is| (!is).then(Tables::default)),
             false => tables_in(&self.file).map(Some),
         };
         let in_use = || {
@@ -896,7 +924,7 @@ impl ItsFile {
         };
         match looked {
             Ok(None) => Err(in_use()),
-            Ok(Some(tables)) if tables.others > 0 && !crate::encrypted_kv::bad("no_look") => Err(is_shared()),
+            Ok(Some(tables)) if tables.others > 0 => Err(is_shared()),
             Ok(Some(tables)) => Ok(tables.mark),
             Err(e) => match e.sqlite_error_code() {
                 Some(Code::DatabaseBusy | Code::DatabaseLocked) => Err(in_use()),
@@ -905,56 +933,145 @@ impl ItsFile {
         }
     }
 
-    /// **Delete it, and what SQLite has beside it.** Whether there was anything. Zeros are written over each first; on a disk that writes elsewhere they can
-    /// miss the old bytes, which are sealed.
-    ///
-    /// `is_known`: a store is known for its path. Else it goes only if it says itself that it is ours, and nothing is touched beside a file that is not there. The link
-    /// stays ([`Self::delete_link`]).
-    pub(crate) fn delete(&self, is_known: bool) -> Result<bool, KVError> {
+    /// **Whether the host's word takes this file away.** `is_known`: a store is known for its path. Else it goes only if it says itself that it is ours, and what is not there,
+    /// or has nothing in it, is let be with all that is beside it.
+    pub(crate) fn goes(&self, is_known: bool) -> Result<bool, KVError> {
         match self.what {
+            What::Empty if crate::encrypted_kv::bad("empty_goes") => Ok(true),
             What::NotThere if !is_known && self.link.is_some() => {
-                return Err(unread("its path is a link to a file that is not there"))
+                Err(unread("its path is a link to a file that is not there"))
             }
-            What::NotThere if !is_known && !crate::encrypted_kv::bad("beside_nothing") => return Ok(false),
-            What::Unknown if !is_known && !crate::encrypted_kv::bad("any_file") => {
+            What::Empty if !is_known && crate::encrypted_kv::bad("empty_refused") => {
+                Err(unread("nothing is in it"))
+            }
+            What::NotThere | What::Empty => Ok(is_known),
+            What::Ours => Ok(true),
+            What::Zeros if crate::encrypted_kv::bad("zeros_ours") => Ok(true),
+            What::Zeros | What::Unknown if !is_known => {
                 let why = "no store is known for this path, and nothing in the file says that it is one. It was not touched";
-                return Err(unread(why));
+                Err(unread(why))
             }
             // it was not asked for yet
-            What::Unknown if !crate::encrypted_kv::bad("unknown_unasked") => _ = self.is_free()?,
-            _ => {}
+            What::Zeros | What::Unknown => self.is_free().map(|_| true),
         }
-        let mut some = false;
-        // the file itself last: as long as it is there, the same call goes on
-        for end in if crate::encrypted_kv::bad("file_first") { ["", "-journal", "-wal", "-shm"] } else { ["-journal", "-wal", "-shm", ""] } {
+    }
+
+    /// The same where a deletion of this path was cut off, and `began` is what [`Self::begins_with`] said then. False: another file is there since, and it stays.
+    #[cfg(feature = "ceg")]
+    pub(crate) fn goes_on(&self, began: &str) -> Result<bool, KVError> {
+        match self.what {
+            What::Unknown
+                if !crate::encrypted_kv::bad("any_goes_on") && !self.is_the_one(began) =>
+            {
+                Ok(false)
+            }
+            _ => self.goes(true),
+        }
+    }
+
+    /// Whether it is the file that began so, as it was or wiped in part.
+    #[cfg(feature = "ceg")]
+    pub(crate) fn is_the_one(&self, began: &str) -> bool {
+        let len = self.begins.0.to_string();
+        if crate::encrypted_kv::bad("none_goes_on") {
+            return false;
+        }
+        self.begins_with() == began
+            || self.what == What::Zeros && began.split(' ').next() == Some(&len)
+    }
+
+    /// By what a file that does not say it is ours is known again while it is being wiped.
+    #[cfg(feature = "ceg")]
+    pub(crate) fn begins_with(&self) -> String {
+        format!("{} {}", self.begins.0, hex::encode(&self.begins.1))
+    }
+
+    /// The four files that SQLite can have of it. **The file itself last**: as long as it is there, the same call goes on.
+    fn all(&self) -> [PathBuf; 4] {
+        ["-journal", "-wal", "-shm", ""].map(|end| {
             let mut name = self.file.as_os_str().to_owned();
             name.push(end);
-            some |= wiped(Path::new(&name)).map_err(not_deleted)?;
+            name.into()
+        })
+    }
+
+    /// Whether there is anything that [`Self::wipe`] would take away, or a link.
+    #[cfg(feature = "ceg")]
+    pub(crate) fn has_something(&self) -> bool {
+        self.link.is_some() || self.all().iter().any(|f| f.symlink_metadata().is_ok())
+    }
+
+    /// **Delete it, and what SQLite has beside it**, where it [`goes`](Self::goes). Whether there was anything. Zeros are written over each first; on a disk that writes
+    /// elsewhere they can miss the old bytes, which are sealed.
+    pub(crate) fn wipe(&self) -> Result<bool, KVError> {
+        let mut some = false;
+        let mut all = self.all();
+        if crate::encrypted_kv::bad("file_first") {
+            all.reverse();
         }
-        self.sync_folder(&self.file);
+        for file in all {
+            some |= wiped(&file).map_err(not_deleted)?;
+        }
+        if !crate::encrypted_kv::bad("no_folder_sync") {
+            folder_synced(&self.file);
+        }
         Ok(some)
     }
 
-    /// The link goes when everything else is done: without it the same call would look for another file.
-    pub(crate) fn delete_link(&self) -> Result<bool, KVError> {
-        let Some(link) = &self.link else {
-            return Ok(false);
-        };
-        std::fs::remove_file(link).map_err(not_deleted)?;
-        self.sync_folder(link);
-        Ok(true)
-    }
-
-    pub(crate) fn is_behind_a_link(&self) -> bool {
-        self.link.is_some()
-    }
-
-    /// So that a power cut does not bring a name back. Windows gives no folder to sync.
-    fn sync_folder(&self, of: &Path) {
-        if let Some(Ok(folder)) = of.parent().map(std::fs::File::open) {
-            _ = folder.sync_all();
+    /// Whether the file at `path` has this mark too, and is another one. **Nothing is changed by it.**
+    #[cfg(feature = "ceg")]
+    pub(crate) fn is_a_copy_of(&self, path: &Path) -> Result<bool, KVError> {
+        match std::fs::metadata(path) {
+            Ok(_) if same_database_file(path, &self.file) => return Ok(false),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(unread(e)),
+        }
+        match tables_as_they_lie(path) {
+            Ok(there) => Ok(!crate::encrypted_kv::bad("copy_unseen")
+                && there.mark.is_some()
+                && there.mark == self.mark),
+            Err(e) => is_damage(e).map(|()| false),
         }
     }
+}
+
+/// Take the link away whose file is gone. Whether it was there. One that leads to something stays.
+pub(crate) fn delete_link(link: &Path) -> Result<bool, KVError> {
+    if !link.is_symlink() || link.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_file(link).map_err(not_deleted)?;
+    folder_synced(link);
+    Ok(true)
+}
+
+/// So that a power cut does not bring a name back. Windows gives no folder to sync.
+fn folder_synced(of: &Path) {
+    if let Some(Ok(folder)) = of.parent().map(std::fs::File::open) {
+        _ = folder.sync_all();
+        step("a folder is synced");
+    }
+}
+
+/// **Whether nothing says that this file is one of sealed pairs.** An open leaves such a one alone. Nothing is changed by the look: SQLite would play back the journal of somebody
+/// whose process was killed, and write into a file of one zero byte.
+///
+/// A file of ours whose tables are only in its write-ahead file looks the same. Where there is such a file this says no, and who opens it has to look once more ([`Tables::of`]).
+#[cfg(feature = "ceg")]
+pub(crate) fn is_somebodys(file: &Path) -> std::io::Result<bool> {
+    let what = looks_like(file)?.0;
+    let others = match (what, tables_as_they_lie(file)) {
+        (What::Zeros, _) => return Ok(true),
+        (_, Ok(tables)) if tables.ours > 0 => return Ok(false),
+        // it is damaged, or in the middle of a write, and its first page has our names
+        (What::Ours, Err(_)) => return Ok(false),
+        (_, tables) => tables.map_or(0, |t| t.others),
+    };
+    Ok(
+        (!crate::encrypted_kv::bad("journal_unseen") && is_played_back(file)?)
+            || others > 0 && !crate::store::moving::look::has_wal(file)?,
+    )
 }
 
 fn says(name: &str, why: impl std::fmt::Display) -> KVError {
@@ -972,29 +1089,40 @@ fn not_deleted(why: impl std::fmt::Display) -> KVError {
 /// Delete the file of a store of SQLite, where nothing but the file knows of it.
 pub(crate) fn delete_its_file(path: &Path) -> Result<MlsStateDeleted, KVError> {
     let file = ItsFile::look(path)?;
-    let had_file = file.delete(false)?;
+    let mut was_there = false;
+    if file.goes(false)? {
+        was_there = file.wipe()?;
+        if let Some(link) = &file.link {
+            was_there |= delete_link(link)?;
+        }
+    }
     Ok(MlsStateDeleted {
-        was_there: file.delete_link()? || had_file,
+        was_there,
         without_record: 0,
     })
 }
 
-/// What the bytes say, without SQLite, which could change them.
-fn looks_like(file: &Path) -> std::io::Result<What> {
+/// What the bytes say, without SQLite, which could change them; and the file's length and its first bytes.
+fn looks_like(file: &Path) -> std::io::Result<(What, (u64, Vec<u8>))> {
     use std::io::Read as _;
     let mut open = std::fs::File::open(file)?;
+    let len = open.metadata()?.len();
     let mut first = vec![];
     (&mut open).take(FIRST).read_to_end(&mut first)?;
+    let begins = (len, first[..first.len().min(HEAD.len())].to_vec());
+    if first.is_empty() {
+        return Ok((What::Empty, begins));
+    }
     let has_head = first.starts_with(HEAD);
     let has = |name: &str| first.windows(name.len()).any(|w| w == name.as_bytes());
     if has_head && OURS.iter().any(|name| has(name)) {
-        return Ok(What::Ours);
+        return Ok((What::Ours, begins));
     }
     // what [`wiped`] leaves where it is cut off: zeros, with the first page or its head as the last that is there
     let mut is_cut_off = if has_head {
         first.len() as u64 == FIRST
     } else {
-        !first.is_empty() && first.iter().all(|b| *b == 0)
+        first.iter().all(|b| *b == 0)
     };
     let (mut part, mut behind) = (vec![0; 1 << 16], 0);
     while is_cut_off {
@@ -1005,18 +1133,18 @@ fn looks_like(file: &Path) -> std::io::Result<What> {
         behind += n;
         is_cut_off = part[..n].iter().all(|b| *b == 0);
     }
-    if is_cut_off && (behind > 0 || !has_head) && !crate::encrypted_kv::bad("no_cut_off") {
-        Ok(What::Ours)
-    } else {
-        Ok(What::Unknown)
-    }
+    let what = match is_cut_off && (behind > 0 || !has_head) {
+        true => What::Zeros,
+        false => What::Unknown,
+    };
+    Ok((what, begins))
 }
 
 /// These two alone say that a file is damaged. Any other error says that it was not looked at.
 fn is_damage(e: rusqlite::Error) -> Result<(), KVError> {
     use rusqlite::ErrorCode as Code;
     match e.sqlite_error_code() {
-        Some(Code::NotADatabase | Code::DatabaseCorrupt) if !crate::encrypted_kv::bad("no_damaged_file") => Ok(()),
+        Some(Code::NotADatabase | Code::DatabaseCorrupt) => Ok(()),
         _ => Err(unread(e)),
     }
 }
@@ -1028,22 +1156,22 @@ fn is_shared() -> KVError {
 
 /// The tables of a file: how many are of sealed pairs and how many are not, and the store that its mark names.
 #[derive(Default)]
-struct Tables {
-    ours: i64,
-    others: i64,
-    mark: Option<[u8; 32]>,
+pub(crate) struct Tables {
+    pub(crate) ours: i64,
+    pub(crate) others: i64,
+    mark: Option<TheMark>,
 }
 
 impl Tables {
-    fn of(c: &Connection) -> rusqlite::Result<Self> {
+    pub(crate) fn of(c: &Connection) -> rusqlite::Result<Self> {
         let count = format!(
             "SELECT count(*) FILTER (WHERE name IN ('{0}')), count(*) FILTER (WHERE name NOT IN ('{0}')) FROM sqlite_master \
              WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
             OURS.join("', '")
         );
         let (ours, others) = c.query_row(&count, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let mark = "SELECT store FROM moved_to_the_ceg_store";
-        let mark = c.query_row(mark, [], |r| r.get(0)).ok();
+        let mark = "SELECT store, number FROM moved_to_the_ceg_store";
+        let mark = c.query_row(mark, [], |r| Ok((r.get(0)?, r.get(1)?))).ok();
         Ok(Self { ours, others, mark })
     }
 }
@@ -1055,7 +1183,7 @@ fn tables_as_they_lie(file: &Path) -> rusqlite::Result<Tables> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_URI;
-    let address = if crate::encrypted_kv::bad("raw_address") { format!("file://{}?mode=ro&immutable=1", file.display()) } else { format!("{}?mode=ro&immutable=1", address_of(file)) };
+    let address = format!("{}?mode=ro&immutable=1", address_of(file));
     Tables::of(&Connection::open_with_flags(address, flags)?)
 }
 
@@ -1121,7 +1249,7 @@ fn tables_in(file: &Path) -> rusqlite::Result<Tables> {
     // or its end would bring the write-ahead file into it, and delete that as it is
     c.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-        !crate::encrypted_kv::bad("look_changes"),
+        true,
     )?;
     c.execute_batch(
         "PRAGMA locking_mode = EXCLUSIVE; PRAGMA busy_timeout = 2000; BEGIN EXCLUSIVE; COMMIT",
@@ -1137,7 +1265,6 @@ fn step(_name: &'static str) {
 
 /// Write zeros over this file and delete it. Whether it was there. What says that it is ours goes last, so that a file which is half done is known ([`looks_like`]).
 fn wiped(file: &Path) -> std::io::Result<bool> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
     let mut open = match std::fs::OpenOptions::new().write(true).open(file) {
         Ok(open) => open,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -1145,18 +1272,40 @@ fn wiped(file: &Path) -> std::io::Result<bool> {
     };
     let len = open.metadata()?.len();
     let (first, head) = (FIRST.min(len), (HEAD.len() as u64).min(len));
-    for (from, to) in if crate::encrypted_kv::bad("head_first") { [(0, head), (head, first), (first, len)] } else { [(first, len), (head, first), (0, head)] } {
+    for (from, to) in [(first, len), (head, first), (0, head)] {
         if from < to {
-            open.seek(SeekFrom::Start(from))?;
-            std::io::copy(&mut std::io::repeat(0).take(to - from), &mut open)?;
-            open.sync_all()?;
-            step("a part of a file is zeros");
+            if crate::encrypted_kv::bad("zeros_late") {
+                synced(&open)?;
+            }
+            zeros(&mut open, from, to)?;
+            if crate::encrypted_kv::bad("zeros_late") {
+                continue;
+            }
+            if !crate::encrypted_kv::bad("no_file_sync") {
+                synced(&open)?;
+            }
         }
     }
     drop(open);
     std::fs::remove_file(file)?;
     step("a file is gone");
     Ok(true)
+}
+
+// Each of these says that it was done: a test has the order of them from that.
+
+fn zeros(file: &mut std::fs::File, from: u64, to: u64) -> std::io::Result<()> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    file.seek(SeekFrom::Start(from))?;
+    std::io::copy(&mut std::io::repeat(0).take(to - from), file)?;
+    step("a part of a file is zeros");
+    Ok(())
+}
+
+fn synced(file: &std::fs::File) -> std::io::Result<()> {
+    file.sync_all()?;
+    step("a file is synced");
+    Ok(())
 }
 
 /// The arms of [`XChaChaKvStore::open_mls_state_from_row`], which has the words
@@ -1261,7 +1410,7 @@ pub fn same_database_file(a: &Path, b: &Path) -> bool {
 
 /// Open what [`seal`] sealed. A failure is the row's: the verifier has shown
 /// that the key is right.
-fn unseal(key: &[u8; KEY_LEN], nonce: &[u8], sealed: &[u8]) -> Result<Vec<u8>, KVError> {
+pub(crate) fn unseal(key: &[u8; KEY_LEN], nonce: &[u8], sealed: &[u8]) -> Result<Vec<u8>, KVError> {
     ciris_crypto::xchacha::open(key, &to_nonce(nonce)?, sealed)
         .map_err(|e| KVError::AuthFailure(e.to_string()))
 }
