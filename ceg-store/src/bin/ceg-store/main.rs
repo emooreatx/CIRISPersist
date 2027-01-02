@@ -11,37 +11,43 @@
 //! It does not have the Kernel's rule. It knows what a statement names and its keys only from the index as it is.
 #![forbid(unsafe_code)]
 
-#[cfg(all(feature = "redb", any(unix, windows)))]
+#[cfg(all(feature = "redb", feature = "check", any(unix, windows)))]
 mod check;
-#[cfg(all(feature = "redb", any(unix, windows)))]
+#[cfg(all(feature = "redb", feature = "check", any(unix, windows)))]
 mod export;
-#[cfg(all(feature = "redb", any(unix, windows)))]
+#[cfg(all(feature = "redb", feature = "check", any(unix, windows)))]
 mod list;
-#[cfg(all(feature = "redb", any(unix, windows)))]
-mod look;
-#[cfg(all(feature = "redb", any(unix, windows)))]
+#[cfg(all(feature = "redb", feature = "check", any(unix, windows)))]
 mod raw;
-#[cfg(all(feature = "redb", any(unix, windows)))]
+#[cfg(all(feature = "redb", feature = "check", any(unix, windows)))]
 mod say;
-#[cfg(all(feature = "redb", any(unix, windows)))]
+#[cfg(all(feature = "redb", feature = "check", any(unix, windows)))]
 mod show;
-#[cfg(all(feature = "redb", any(unix, windows)))]
+#[cfg(all(feature = "redb", feature = "check", any(unix, windows)))]
 mod view;
+#[cfg(all(feature = "redb", feature = "check", any(unix, windows)))]
+use ceg_store::files::look;
 
-#[cfg(not(all(feature = "redb", any(unix, windows))))]
+#[cfg(not(all(feature = "redb", feature = "check", any(unix, windows))))]
 fn main() {
-    eprintln!("ceg-store: this build has no index in redb, or no files of a system");
+    eprintln!("ceg-store: this build has no tool in it. Build it with --features check, on a system that has files");
     std::process::exit(2);
 }
 
-#[cfg(all(feature = "redb", any(unix, windows)))]
+#[cfg(all(feature = "redb", feature = "check", any(unix, windows)))]
 fn main() {
     std::process::exit(run::run());
 }
 
-#[cfg(all(feature = "redb", any(unix, windows)))]
+#[cfg(all(feature = "redb", feature = "check", any(unix, windows)))]
 mod run {
-    use super::{check, export, list, say::Stop, show, view::View};
+    use super::{
+        check, export, list,
+        raw::LOG_FORMAT,
+        say::{line, Stop},
+        show,
+        view::View,
+    };
     use ceg_store::Error;
     use std::{
         ffi::OsString,
@@ -53,25 +59,37 @@ mod run {
 ceg-store: look into a store, without changing it
 
   ceg-store list   STORE [--from N] [--to N] [--limit N]   what it holds, then its statements (100 of them)
+                        [--by-id]                        in order of their id, not of arrival
   ceg-store list   STORE --facts SPACE                     the keys of this device's own facts in a space
-  ceg-store list   STORE --pieces                          the large pieces of bytes
+  ceg-store list   STORE --pieces                          the large pieces of bytes, and the files of
+                                                           bytes that no record names
   ceg-store show   STORE NUMBER                            one statement, by its number in order of arrival
   ceg-store show   STORE ID                                the same by its id, or all voices of a row by the row's id
   ceg-store show   STORE --key KEY                         the rows under a key, as the index has them
   ceg-store show   STORE --fact SPACE KEY                  one of this device's own facts: its length only
                         [--print-the-secret-value]         and its bytes. They may be a private key
   ceg-store show   STORE --piece HASH                      a large piece of bytes: its length
+  ceg-store show   STORE --aside FILE                      what can be read in a file of a lost log that is set aside,
+                                                           but no text and no value
   ceg-store check  STORE                                   read everything against its checksums, and compare the
                                                            index with one made again from the log
   ceg-store export STORE [--from N] [--to N]               the statements in order of arrival, a line of JSON each
 
 STORE is the store's folder. Ids and keys are in hex; the key of a fact may be text:abc as well.
-A store that another process holds is refused: stop that process first.
+No command changes STORE, also if it is damaged: what an open would mend is mended in memory only. A broken index is
+told of and not made again; what only an index has is not shown then. An index that broke while a store ran, and was made
+again, leaves no trace in the files: only that store tells of it, while it runs.
+A file under bytes/ that no record names may be the only copy of a piece. If the list says that the index still names
+it: keep the file, and keep the index. Only its record is lost, and that can be made again from a whole file. Without
+that mark nobody knows whether it is a piece, was half written, or was to go: do not remove it before that is settled.
+Bring old files of a log back only into a copy of STORE: an open can take one for a part that was tidied away, and
+delete it. A store that another process holds is refused: stop that process first.
+A log of a newer program is refused too, and by this tool earlier than by the store: whichever segment says it.
 
 exit status: 0 done, and for check: all is sound
              1 check: something is damaged. show: not held, or damaged. export: something could not be exported.
                list, show, export: one of the two logs is lost whole, and what is left was given
-             2 the tool could not look: the store is held, is not there, or cannot be read
+             2 the tool could not look: the store is held, is not there, cannot be read, or a newer program wrote it
 ";
 
     /// The words after the store's folder.
@@ -118,7 +136,7 @@ exit status: 0 done, and for check: all is sound
             Err(stop) => {
                 _ = out.flush();
                 let (words, code) = match stop {
-                    Stop::Usage(e) => (format!("{e}\nceg-store help says what there is"), 2),
+                    Stop::Usage(e) => (format!("{e}. ceg-store help says what there is"), 2),
                     Stop::Out(e) => (format!("cannot write: {e}"), 2),
                     Stop::Store(Error::Locked) => (
                         "another process holds this store, and nothing was read. Stop it, or look at a copy \
@@ -126,10 +144,18 @@ exit status: 0 done, and for check: all is sound
                             .into(),
                         2,
                     ),
+                    Stop::Newer { file, format } => (
+                        format!(
+                            "this store was written by a newer program, and this tool is too old for it: {file} has \
+                             format {format}, and this tool knows {}. Nothing else was looked at",
+                            char::from(LOG_FORMAT)
+                        ),
+                        2,
+                    ),
                     Stop::Store(e @ Error::Damaged { .. }) => (e.to_string(), 1),
                     Stop::Store(e) => (e.to_string(), 2),
                 };
-                _ = writeln!(io::stderr(), "ceg-store: {words}");
+                _ = writeln!(io::stderr(), "ceg-store: {}", line(&words));
                 code
             }
         }

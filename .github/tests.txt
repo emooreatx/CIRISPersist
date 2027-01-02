@@ -1,0 +1,2 @@
+--test rev_traces3 --test shared_traces --test shared_traces_rooms --success-output immediate --failure-output immediate
+all()
