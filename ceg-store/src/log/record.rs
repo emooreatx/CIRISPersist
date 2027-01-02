@@ -1,5 +1,5 @@
 //! One record: its bytes, and nothing about files. The format is written down in `mod.rs`.
-use crate::types::{At, Id, Number, Reading, Space};
+use crate::types::{At, Id, Number, Reading, Rule, Space};
 
 /// Every record begins at a multiple of this.
 pub(super) const ALIGN: usize = 8;
@@ -8,6 +8,12 @@ pub(super) const FIXED: usize = 40;
 /// The longest key of a fact.
 pub(super) const MAX_KEY: usize = 4096;
 const MAGIC: u8 = 0xCE;
+
+/// The beginning of a statement or of the word of a tidying, by the first two bytes alone: what else stands in the log of the statements is an
+/// erasure, or it cannot be read.
+pub fn begins_like_no_erasure(b: &[u8]) -> bool {
+    matches!(b, [MAGIC, 1 | 6, ..])
+}
 const BODY_CRC: std::ops::Range<usize> = 16..20;
 const CRC: std::ops::Range<usize> = 20..24;
 const MARK: std::ops::Range<usize> = 24..40;
@@ -26,12 +32,43 @@ pub(super) struct Seal {
 /// What a record says, without its body.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum What {
-    Statement { number: Number, first_held: u64, statement: Id, row: Id },
-    Put { space: Space, key: Vec<u8>, old: Option<At> },
-    Delete { space: Space, key: Vec<u8>, old: Option<At> },
-    Erase { row: Id },
-    TidyDone { segment: u32, generation: u32 },
-    End { start: u32, records: u32, next: Number },
+    Statement {
+        number: Number,
+        first_held: u64,
+        statement: Id,
+        row: Id,
+    },
+    Put {
+        space: Space,
+        key: Vec<u8>,
+        old: Option<At>,
+    },
+    Delete {
+        space: Space,
+        key: Vec<u8>,
+        old: Option<At>,
+    },
+    Erase {
+        row: Id,
+    },
+    /// The same for one statement, while the others of its row stay.
+    EraseVoice {
+        number: Number,
+        row: Id,
+    },
+    TidyDone {
+        segment: u32,
+        generation: u32,
+    },
+    End {
+        start: u32,
+        records: u32,
+        next: Number,
+    },
+    /// Nothing can be read here any more, and this was written over it: see [`encode_blank`].
+    Blank,
+    /// A sound record of a kind that this program does not know: a newer one wrote it. It is no garbage.
+    Other(u8),
 }
 
 /// The one part of a record that changes after it was written.
@@ -113,8 +150,11 @@ impl What {
             What::Put { .. } => 2,
             What::Delete { .. } => 3,
             What::Erase { .. } => 4,
+            What::EraseVoice { .. } => 5,
             What::TidyDone { .. } => 6,
             What::End { .. } => 7,
+            What::Blank => 8,
+            What::Other(kind) => *kind,
         }
     }
 
@@ -123,8 +163,10 @@ impl What {
             What::Statement { .. } => 80,
             What::Put { key, .. } | What::Delete { key, .. } => 16 + key.len(),
             What::Erase { .. } => 32,
+            What::EraseVoice { .. } => 40,
             What::TidyDone { .. } => 8,
             What::End { .. } => 16,
+            What::Blank | What::Other(_) => 0,
         }
     }
 
@@ -143,15 +185,42 @@ impl What {
                 out.extend(key);
             }
             What::Erase { row } => out.extend(row),
+            What::EraseVoice { number, row } => {
+                out.extend(number.to_le_bytes());
+                out.extend(row);
+            }
             What::TidyDone { segment, generation } => {
                 out.extend(segment.to_le_bytes());
                 out.extend(generation.to_le_bytes());
             }
+            What::Blank | What::Other(_) => {}
             What::End { start, records, next } => {
                 out.extend(start.to_le_bytes());
                 out.extend(records.to_le_bytes());
                 out.extend(next.to_le_bytes());
             }
+        }
+    }
+
+    /// Whether this is an erasure, of a row or of one voice.
+    pub fn is_erasure(&self) -> bool {
+        matches!(self, What::Erase { .. } | What::EraseVoice { .. })
+    }
+
+    /// The number of a statement.
+    pub fn number(&self) -> Option<Number> {
+        match self {
+            What::Statement { number, .. } => Some(*number),
+            _ => None,
+        }
+    }
+
+    /// Whether this erasure is of that statement.
+    pub fn erases(&self, statement: &What) -> bool {
+        match (self, statement) {
+            (What::Erase { row }, What::Statement { row: of, .. }) => of == row,
+            (What::EraseVoice { number, .. }, What::Statement { number: n, .. }) => n == number,
+            _ => false,
         }
     }
 
@@ -169,9 +238,11 @@ impl What {
                 }
             }
             4 => What::Erase { row: b.array()? },
+            5 => What::EraseVoice { number: b.u64()?, row: b.array()? },
             6 => What::TidyDone { segment: b.u32()?, generation: b.u32()? },
             7 => What::End { start: b.u32()?, records: b.u32()?, next: b.u64()? },
-            _ => return None,
+            8 => What::Blank,
+            _ => What::Other(kind),
         })
     }
 }
@@ -242,6 +313,15 @@ pub(super) fn encode(out: &mut Vec<u8>, seal: Seal, offset: u32, what: &What, bo
     At { segment: seal.segment, offset, len: len as u32 }
 }
 
+/// What is written over `len` bytes in which nothing can be read: zeros, behind a head that says that the log did it. Zeros
+/// without that head are none of its doing: something else took what was there. `None`: too short for a head.
+pub(super) fn encode_blank(seal: Seal, offset: u32, len: u32) -> Option<Vec<u8>> {
+    let body = vec![0; (len as usize).checked_sub(FIXED).filter(|n| n % ALIGN == 0)?];
+    let mut out = Vec::with_capacity(len as usize);
+    encode(&mut out, seal, offset, &What::Blank, &body, 0);
+    Some(out)
+}
+
 /// Append a record whose body is overwritten already, with what is kept of it.
 pub(super) fn encode_erased(out: &mut Vec<u8>, seal: Seal, offset: u32, what: &What, kept: &[u8]) -> At {
     let s = out.len();
@@ -261,7 +341,7 @@ pub(super) fn head_len(b: &[u8]) -> Option<usize> {
     let mut b = Bytes(b.get(..FIXED)?);
     let (magic, kind, _) = (b.u8()?, b.u8()?, b.u16()?);
     let (len, head) = (b.u32()? as usize, b.u32()? as usize);
-    let sane = magic == MAGIC && (1..=7).contains(&kind) && len % ALIGN == 0 && head % ALIGN == 0;
+    let sane = magic == MAGIC && kind > 0 && len % ALIGN == 0 && head % ALIGN == 0;
     (sane && (FIXED..=FIXED + 16 + MAX_KEY).contains(&head) && head <= len).then_some(head)
 }
 
@@ -285,12 +365,25 @@ impl Head {
         self.at.len.saturating_sub(self.head_len) as usize
     }
 
+    /// Where text may be left in the bytes after the head: the body was overwritten, by its mark, and there is more
+    /// than what is kept of it. A power cut can leave the mark alone. `(from, to)` in the file.
+    pub fn left(&self, area: &[u8]) -> Option<(u32, u32)> {
+        let Mark::Erased { len, .. } = self.mark else { return None };
+        // what is kept and cannot be read may be the old text too
+        let kept = if self.body(area) == Body::Erased(None) { 0 } else { len };
+        let rest = area.get(kept as usize..)?;
+        let from = self.at.offset + self.head_len;
+        rest.iter().any(|b| *b != 0).then_some((from + kept, from + area.len() as u32))
+    }
+
     /// What the bytes after the head are.
     pub fn body(&self, area: &[u8]) -> Body {
         let part = |len: u32, crc: u32| area.get(..len as usize).filter(|b| crc32fast::hash(b) == crc);
         match self.mark {
             Mark::Erased { len, crc } => Body::Erased(part(len, crc).map(<[u8]>::to_vec)),
-            // a damaged mark over a body that is whole: the body has not been overwritten
+            // Also if the body is whole: half of a mark can arrive before the zeros over the body do, and be a single bit.
+            // So nobody can say that this was not overwritten, and it is not served. Records of other kinds never are.
+            Mark::Unsound if matches!(self.what, What::Statement { .. } | What::Put { .. }) => Body::Damaged,
             Mark::Live | Mark::Unsound => match part(self.body_len, self.body_crc) {
                 Some(b) if area.len() == self.area() => Body::Whole(b.to_vec()),
                 _ => Body::Damaged,
@@ -298,6 +391,22 @@ impl Head {
         }
     }
 }
+
+impl Body {
+    /// What is kept of a statement with this body when it is erased. `None`: that cannot be read any more.
+    pub fn kept(&self, room: usize, rule: &dyn Rule) -> Option<Vec<u8>> {
+        match self {
+            Body::Whole(b) => Some(encode_reading_in(&rule.read(b), room)),
+            // once more: a cut may have left its mark and not all of the zeros
+            Body::Erased(kept) => kept.clone(),
+            Body::Damaged => None,
+        }
+    }
+}
+
+/// What is kept of an erased statement where nobody can say any more what was read from it. It is no reading, so every walk says that something is
+/// damaged there.
+pub(super) const NOT_KNOWN: &[u8] = &[0xFF];
 
 /// What is kept of an erased statement: what the rule read from it, so that the row keeps its place in
 /// every list also when the index is made again. An empty reading is no bytes at all.
