@@ -1,0 +1,2 @@
+--lib --test tables_secrets --test ceg_lost_key --test ceg_lost_keys
+(test(not_kept) | test(secrets) | test(own_keys) | test(upkeep) | test(lost) | test(content_master) | test(agent_tests) | binary(tables_secrets) | binary(ceg_lost_key) | binary(ceg_lost_keys))
