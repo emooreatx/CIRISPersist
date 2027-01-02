@@ -1,0 +1,2 @@
+--lib --test tables_secrets --test ceg_lost_key --test ceg_lost_keys
+all()
