@@ -111,10 +111,11 @@ pub(crate) async fn maintain(
     backend: &BackendDispatch,
     force_vacuum: bool,
 ) -> Result<::ciris_persist::maintenance::MaintenanceReport, ::ciris_persist::maintenance::Error> {
-    use ::ciris_persist::maintenance::MaintenanceService as _;
     match backend {
         #[cfg(feature = "ceg")]
-        BackendDispatch::Ceg(store) => store.maintain().await,
+        BackendDispatch::Ceg(store) => {
+            ::ciris_persist::maintenance::MaintenanceService::maintain(&**store).await
+        }
         BackendDispatch::Sqlite(store) => {
             ::ciris_persist::maintenance::sqlite::SqliteMaintenanceBackend::new(store.conn_handle())
                 .maintain_with(force_vacuum)

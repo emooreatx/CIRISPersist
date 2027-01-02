@@ -2567,6 +2567,7 @@ impl PyEngine {
                 on_store!(self, store, |backend| {
                     runtime.block_on(async move {
                         #[allow(unused_imports)] // until the store has its own
+                        #[cfg(feature = "ceg")]
                         use on_ceg::AuditOnCeg as _;
                         backend
                             .register_accord_public_key(
@@ -9925,6 +9926,7 @@ async fn boot_audit_self_verify(backend: &BackendDispatch) -> Result<BootAuditSu
         #[cfg(feature = "ceg")]
         BackendDispatch::Ceg(ceg) => {
             #[allow(unused_imports)] // until the store has its own
+            #[cfg(feature = "ceg")]
             use on_ceg::AuditOnCeg as _;
             ceg.audit_tenants()
                 .await
