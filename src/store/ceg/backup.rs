@@ -231,7 +231,9 @@ impl CegBackend {
         self.statements("copy_was_judged", move |s| {
             // first: what is cut off behind it is done by the next start
             #[cfg(feature = "encrypted-kv")]
-            super::tables::sealed_pairs::copy_is_judged(&s, &folder)?;
+            if !crate::encrypted_kv::bad("not_deleted") {
+                super::tables::sealed_pairs::copy_is_judged(&s, &folder)?;
+            }
             let said = s.store.copy_was_judged()?;
             s.store.absence().copy_is_judged();
             Ok(said)

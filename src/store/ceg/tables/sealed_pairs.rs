@@ -1024,10 +1024,16 @@ impl Deletes {
                 return waits_for_the_host("the store of a path came with a copy of the main store and is deleted. What is left of its old file is at a path that is not known here. An open of that path deletes it");
             };
             let file = ItsFile::look(&at, waits)?;
-            let by_mark = file.mark.is_some_and(|(store, number)| {
-                Some(hex::encode(store)) == self.store && number_of(&number) == *moved
-            });
-            if !is_ordered && file.is_there() && !by_mark && !is_it(&at)? {
+            let by_mark = !crate::encrypted_kv::bad("mark_unasked")
+                && file.mark.is_some_and(|(store, number)| {
+                    Some(hex::encode(store)) == self.store && number_of(&number) == *moved
+                });
+            if !is_ordered
+                && file.is_there()
+                && !crate::encrypted_kv::bad("any_file")
+                && !by_mark
+                && (crate::encrypted_kv::bad("sign_unasked_m") || !is_it(&at)?)
+            {
                 return waits_for_the_host(ANOTHER);
             }
             if !is_ordered && !file.is_there() && !has_folder(&at) {
@@ -1228,7 +1234,9 @@ fn copy_of(s: &Statements) -> Result<Option<((i64, i64), Option<(Id, Came)>)>, S
     );
     let all = records(s.store)?.into_iter();
     let mut came = all.filter_map(|(id, kept)| Some((id, kept?.came?)));
-    let came = came.find(|(_, came)| came.copy == copy || copy == (0, 0));
+    let came = came.find(|(_, came)| {
+        came.copy == copy || crate::encrypted_kv::bad("old_word_stays") || copy == (0, 0)
+    });
     Ok(Some((copy, came)))
 }
 
@@ -1256,7 +1264,11 @@ fn note_what_came(s: &Statements, begins: bool) -> Result<(), StoreError> {
             _ => {}
         }
     }
-    if !begins && stores.is_empty() && begun.is_empty() && came.is_empty() {
+    if (crate::encrypted_kv::bad("none_unwritten") || !begins)
+        && stores.is_empty()
+        && begun.is_empty()
+        && came.is_empty()
+    {
         return Ok(());
     }
     for id in came {
@@ -1283,9 +1295,14 @@ fn count_what_came(s: &Statements) -> Result<(), StoreError> {
         } else {
             those_that_came(s.store, &came)?.len()
         };
-        s.store
-            .absence()
-            .room_states_of_the_copy(held as u64, came.gone.unwrap_or_default());
+        s.store.absence().room_states_of_the_copy(
+            if crate::encrypted_kv::bad("uncounted") {
+                0
+            } else {
+                held as u64
+            },
+            came.gone.unwrap_or_default(),
+        );
     }
     Ok(())
 }
@@ -1313,7 +1330,10 @@ fn at_open_of_a_copy(s: &Statements) -> Result<(), StoreError> {
         .is_none_or(|from| from.judged);
     if let (Some((copy, Some((_, came)))), false) = (copy_of(s)?, is_judged) {
         // the host has said it, and the process ended before the main store had written that down
-        if came.gone.is_some() && came.copy == copy {
+        if !crate::encrypted_kv::bad("not_ended_at_start")
+            && came.gone.is_some()
+            && came.copy == copy
+        {
             s.store.copy_was_judged()?;
             s.store.absence().copy_is_judged();
         }
@@ -1347,13 +1367,16 @@ pub(in crate::store::ceg) fn copy_is_judged(
         let there = those_that_came(s.store, &came)?;
         let mut batch = Batch::default();
         for (id, kept) in &there {
+            if crate::encrypted_kv::bad("pairs_stay") {
+                continue;
+            }
             for at in under(s.store, PAIRS, id)? {
                 batch.delete(PAIRS, at);
             }
             without(s, &mut batch, id)?;
             let Some(kept) = kept else { continue };
             had(&mut batch, kept.was.clone())?;
-            if kept.moved.is_some() {
+            if !crate::encrypted_kv::bad("file_unwritten") && kept.moved.is_some() {
                 let mut file = Kept::that(Is::Deleting);
                 file.deletes = Some(Deletes {
                     store: Some(hex::encode(id)),
@@ -1401,7 +1424,7 @@ fn is_no_older_state(
         came.flat_map(|came| &came.stores)
             .any(|one| *one == hex::encode(id))
     };
-    if id.is_some_and(is_its) {
+    if !crate::encrypted_kv::bad("opens_old") && id.is_some_and(is_its) {
         let why = "this main store was put back from a copy, and the keys of this path came with it. They are older than the rooms: what was sent since used keys that are in here still, and to go on with them \
              would use those a second time. So they do not open, and that stays. Let the node fetch from its peers and judge the copy, then call Engine::copy_was_judged: it deletes them, this path begins anew, and the device \
              is to be added to its rooms again. For this path alone Engine::delete_mls_state does the same at once";
@@ -1410,16 +1433,24 @@ fn is_no_older_state(
     // a file that was marked and not emptied has what it had at its move. Was that one of this store since the start, or of the store that this is a copy of?
     let is_older = match (stage, known) {
         (Some(Stage::Marked(mark)), Known::Not | Known::Ended(_)) => Some(mark),
+        (Some(Stage::Marked(mark)), _) if crate::encrypted_kv::bad("always_older") => Some(mark),
         (Some(Stage::Marked(mark)), Known::Copying(kept)) => {
             let begun_before = came.iter().flat_map(|came| &came.begun);
             let number = Some(number_of(&mark.number));
-            let is_this_ones =
-                kept.moved == number && !begun_before.map(Some).any(|one| one == number.as_ref());
-            (!is_this_ones).then_some(mark)
+            let is_this_ones = kept.moved == number
+                && (crate::encrypted_kv::bad("begun_unasked")
+                    || !begun_before.map(Some).any(|one| one == number.as_ref()));
+            let _ = !came
+                .iter()
+                .flat_map(|came| &came.begun)
+                .map(Some)
+                .any(|one| one == number.as_ref());
+            (!(is_this_ones || crate::encrypted_kv::bad("number_unasked") && kept.moved != number))
+                .then_some(mark)
         }
         _ => None,
     };
-    if is_older.is_some() {
+    if !crate::encrypted_kv::bad("marked_opens") && is_older.is_some() {
         let why = "this main store was put back from a copy, and the keys in the file at this path were moved into the newer store since that copy was made. They are older than the rooms, and do not open. \
              Engine::delete_mls_state lets this path begin anew, and the device is to be added to its rooms again";
         return Err(says(OF_A_COPY, why).into());

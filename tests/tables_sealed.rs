@@ -4020,3 +4020,144 @@ mod in_the_store {
         }
     }
 }
+
+#[cfg(feature = "ceg-under-test")]
+const MUTANTS: &[(&str, &str)] = &[
+    (
+        "none",
+        "in_the_store::a_file_that_the_newer_store_had_marked_is_older_too",
+    ),
+    (
+        "none",
+        "in_the_store::the_file_of_a_state_of_a_copy_goes_by_its_mark",
+    ),
+    (
+        "none",
+        "in_the_store::the_states_of_a_copy_do_not_open_and_go_when_it_is_judged",
+    ),
+    (
+        "none",
+        "in_the_store::what_begins_on_a_copy_is_not_of_the_copy",
+    ),
+    (
+        "opens_old",
+        "in_the_store::the_states_of_a_copy_do_not_open_and_go_when_it_is_judged",
+    ),
+    (
+        "opens_old",
+        "in_the_store::what_begins_on_a_copy_is_not_of_the_copy",
+    ),
+    (
+        "marked_opens",
+        "in_the_store::a_file_that_the_newer_store_had_marked_is_older_too",
+    ),
+    (
+        "begun_unasked",
+        "in_the_store::a_file_that_the_newer_store_had_marked_is_older_too",
+    ),
+    (
+        "number_unasked",
+        "in_the_store::a_file_that_the_newer_store_had_marked_is_older_too",
+    ),
+    (
+        "always_older",
+        "in_the_store::a_file_that_the_newer_store_had_marked_is_older_too",
+    ),
+    (
+        "none_unwritten",
+        "in_the_store::what_begins_on_a_copy_is_not_of_the_copy",
+    ),
+    (
+        "old_word_stays",
+        "in_the_store::what_begins_on_a_copy_is_not_of_the_copy",
+    ),
+    (
+        "not_ended_at_start",
+        "in_the_store::the_states_of_a_copy_do_not_open_and_go_when_it_is_judged",
+    ),
+    (
+        "not_deleted",
+        "in_the_store::the_states_of_a_copy_do_not_open_and_go_when_it_is_judged",
+    ),
+    (
+        "not_deleted",
+        "in_the_store::what_begins_on_a_copy_is_not_of_the_copy",
+    ),
+    (
+        "not_deleted",
+        "in_the_store::the_file_of_a_state_of_a_copy_goes_by_its_mark",
+    ),
+    (
+        "pairs_stay",
+        "in_the_store::the_states_of_a_copy_do_not_open_and_go_when_it_is_judged",
+    ),
+    (
+        "file_unwritten",
+        "in_the_store::the_states_of_a_copy_do_not_open_and_go_when_it_is_judged",
+    ),
+    (
+        "file_unwritten",
+        "in_the_store::the_file_of_a_state_of_a_copy_goes_by_its_mark",
+    ),
+    (
+        "any_file",
+        "in_the_store::the_file_of_a_state_of_a_copy_goes_by_its_mark",
+    ),
+    (
+        "mark_unasked",
+        "in_the_store::the_file_of_a_state_of_a_copy_goes_by_its_mark",
+    ),
+    (
+        "sign_unasked_m",
+        "in_the_store::the_file_of_a_state_of_a_copy_goes_by_its_mark",
+    ),
+    (
+        "uncounted",
+        "in_the_store::the_states_of_a_copy_do_not_open_and_go_when_it_is_judged",
+    ),
+    (
+        "uncounted",
+        "in_the_store::what_begins_on_a_copy_is_not_of_the_copy",
+    ),
+];
+#[cfg(feature = "ceg-under-test")]
+#[test]
+#[ignore = "mutants"]
+fn mutants() {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some((bad, test)) =
+                    MUTANTS.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+                {
+                    let done = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", test, "--nocapture", "--include-ignored"])
+                        .env("CIRIS_BAD", bad)
+                        .output()
+                        .unwrap();
+                    let out = [done.stdout, done.stderr].concat();
+                    let out = String::from_utf8_lossy(&out).into_owned();
+                    assert!(out.contains("running 1 test"), "{test}");
+                    let why = out
+                        .split("panicked at")
+                        .nth(1)
+                        .unwrap_or("")
+                        .lines()
+                        .take(3)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    println!(
+                        "MUTANT {} {bad} {test}: {}",
+                        if done.status.success() {
+                            "LIVES"
+                        } else {
+                            "red"
+                        },
+                        why.chars().take(200).collect::<String>()
+                    );
+                }
+            });
+        }
+    });
+}
