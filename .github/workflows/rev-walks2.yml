@@ -1,0 +1,74 @@
+name: rev walks 2
+on:
+  push:
+    branches: ['try/tables-rev-walks2**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  planted:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [as-it-is, files-alone]
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - name: no direct comparison with SQLite, the files alone
+        if: matrix.part == 'files-alone'
+        run: |
+          for f in src/store/ceg/rows/tests.rs src/store/ceg/agent_tests.rs; do
+            grep -cE '^ *assert_eq!\(.*\); // AT-THE-CUT' $f
+            sed -i -E '/^ *assert_eq!\(.*\); \/\/ AT-THE-CUT/d' $f
+          done
+      - name: build
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; echo "F=$F" >> "$GITHUB_ENV"; echo "$F"
+          cargo nextest run --no-run --lib --test ceg_ways_out --features "$F"
+      - name: the reviewer's own scenes
+        if: matrix.part == 'as-it-is'
+        run: |
+          cargo nextest run --lib --no-fail-fast --features "$F" -E 'test(/store::ceg::probe::/)' --success-output immediate --failure-output immediate 2>&1 | grep -v "^ *Compiling" || true
+      - name: planted mistakes
+        run: |
+          f=.github/${{ matrix.part }}.txt
+          while read -r m; do
+            [ -z "$m" ] && continue
+            s=$(date +%s)
+            REV_MUT="$m" timeout 900 cargo nextest run --lib --test ceg_ways_out --no-fail-fast --features "$F" -E "$(sed -n 1p $f)" --failure-output final --status-level fail --final-status-level fail > out.log 2>&1 && ok=0 || ok=$?
+            echo "MUT [$m] exit $ok, $(( $(date +%s) - s )) s: $(grep -a 'Summary' out.log | tail -1)"
+            grep -aE '^ *(FAIL|TIMEOUT|SIGABRT|TRY)' out.log | sed 's/\[[^]]*\]//' | sort -u | sed 's/^/    /'
+            grep -a -A2 'panicked at' out.log | grep -av 'panicked at\|^--\|note: run' | cut -c1-260 | sort -u | head -8 | sed 's/^/        > /'
+          done < <(sed -n '2,$p' $f)
+      - name: a new read that walks, and the gate
+        if: matrix.part == 'as-it-is'
+        run: |
+          B=$(ls -t target/debug/deps/ciris_persist-* | grep -v '\.' | head -1); echo "$B"
+          gate() { "$B" --exact store::ceg::walks::no_new_read_walks_a_list_without_a_reason 2>&1 | grep -aE 'test result|reason: |not one record' | cut -c1-300; }
+          echo "GATE as it is"; gate
+          cp src/store/ceg/fold.rs /tmp/fold.rs
+          for vis in 'pub(crate) ' 'pub(super) ' 'pub(in crate::store) ' ''; do
+            printf '\nimpl CegBackend {\n    %sasync fn a_new_walk(&self) -> Result<Vec<Vec<u8>>, Error> {\n        self.store("a_new_walk", move |store| {\n            Ok(under(store, spaces::FOLD, &[])?)\n        })\n        .await\n    }\n}\n' "$vis" >> src/store/ceg/fold.rs
+            echo "GATE with [$vis]"; gate; cp /tmp/fold.rs src/store/ceg/fold.rs
+          done
+          cp src/store/ceg/graph.rs /tmp/graph.rs
+          python3 - <<'P'
+          f='src/store/ceg/graph.rs'; t=open(f).read(); a='let found = self.store("graph get_node", move |store| {'
+          assert a in t; open(f,'w').write(t.replace(a,a+'\n let _x = in_slot(store, "a", true)?; let _y = first_in(store)?; walk(store, 1, &[], &[], &mut |_| Ok(true))?;'))
+          P
+          echo "GATE a one-record read that walks by a helper"; gate; cp /tmp/graph.rs src/store/ceg/graph.rs

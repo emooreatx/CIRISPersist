@@ -1,0 +1,13 @@
+test(/store::ceg::(rows|agent_records)::/)
+none
+R:order
+R:feedorder
+R:feedshort
+R:feedtime
+R:time
+R:new
+R:moves
+R:proofs
+R:overin
+R:kind
+R:words
