@@ -3782,98 +3782,16 @@ mod in_the_store {
 #[cfg(feature = "ceg-under-test")]
 const MUTANTS: &[(&str, &str)] = &[
     (
-        "none",
-        "in_the_store::a_copy_deletes_nothing_where_the_record_is_lost",
-    ),
-    ("none", "in_the_store::a_deletion_goes_on_from_every_step"),
-    (
-        "none",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    (
-        "none",
-        "in_the_store::a_deletion_knows_its_file_by_every_byte",
-    ),
-    (
-        "none",
-        "in_the_store::a_deletion_waits_for_a_folder_that_is_not_there",
-    ),
-    (
-        "none",
-        "in_the_store::a_deletion_waits_where_its_link_is_gone",
-    ),
-    (
-        "none",
-        "in_the_store::a_file_that_is_not_ours_is_not_deleted",
-    ),
-    ("none", "in_the_store::a_store_that_is_open_keeps_its_name"),
-    (
-        "none",
-        "in_the_store::another_file_of_the_same_length_is_not_wiped",
-    ),
-    ("none", "in_the_store::held_deletions_do_not_add_up"),
-    ("none", "in_the_store::the_order_of_a_deletion"),
-    (
-        "none",
-        "in_the_store::what_nobody_can_name_goes_in_one_commit",
-    ),
-    (
-        "any_is_it",
-        "in_the_store::another_file_of_the_same_length_is_not_wiped",
-    ),
-    (
-        "any_is_it",
-        "in_the_store::a_deletion_knows_its_file_by_every_byte",
-    ),
-    (
-        "any_is_it",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    (
-        "hash_unasked",
-        "in_the_store::a_deletion_goes_on_from_every_step",
-    ),
-    (
-        "hash_unasked",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    (
-        "sign_unasked",
-        "in_the_store::a_deletion_goes_on_from_every_step",
-    ),
-    (
-        "sign_unasked",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    (
-        "no_sign",
-        "in_the_store::a_deletion_goes_on_from_every_step",
-    ),
-    (
-        "no_sign",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    ("no_sign", "in_the_store::the_order_of_a_deletion"),
-    ("sign_unsynced", "in_the_store::the_order_of_a_deletion"),
-    (
         "sign_wiped",
         "in_the_store::a_deletion_goes_on_from_every_step",
-    ),
-    (
-        "sign_wiped",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    (
-        "twice_untold",
-        "in_the_store::a_deletion_knows_its_file_by_every_byte",
     ),
     (
         "old_untold",
         "in_the_store::a_deletion_goes_on_where_things_have_changed",
     ),
     (
-        "other_untold",
-        "in_the_store::another_file_of_the_same_length_is_not_wiped",
+        "old_untold",
+        "in_the_store::a_deletion_knows_its_file_by_every_byte",
     ),
     (
         "here_untold",

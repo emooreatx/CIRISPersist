@@ -892,8 +892,10 @@ fn ends(
 ) -> Done<bool> {
     let mut was_there = false;
     if let Some(file) = file {
-        was_there |=
-            file.wipe(Some(&deletes.sign()?).filter(|_| !crate::encrypted_kv::bad("no_sign")))?;
+        was_there |= file.wipe(
+            Some(&deletes.sign()?)
+                .filter(|_| std::hint::black_box(!crate::encrypted_kv::bad("no_sign"))),
+        )?;
         step("its file is deleted");
     }
     if let Some(id) = id.filter(|_| !crate::encrypted_kv::bad("gone_unwritten") && !deletes.wiped) {
@@ -1055,18 +1057,15 @@ impl Deletes {
         };
         let (old, new) = (Path::new(&place.at), folder.join(&place.way));
         let file = ItsFile::look(&new, waits)?;
-        // one that cannot be read is not known to be it
+        // one that cannot be read is not known to be it. Where it is there twice the host has to say which, so the old place comes first
         let (is_new, is_old) = (is_it(&new)?, is_it(old).unwrap_or(false));
-        if !crate::encrypted_kv::bad("twice_untold") && is_new && is_old {
-            return waits_for_the_host("a store is being deleted, this store's folder has moved since, and what was to go is there twice: where it was, and where it lies to the folder now. Neither was touched. Engine::delete_mls_state for each path that is to go");
-        }
         if is_old && !crate::encrypted_kv::bad("old_untold")
             || !crate::encrypted_kv::bad("old_untold")
                 && !is_new
                 && !is_ordered
                 && old.symlink_metadata().is_ok()
         {
-            return waits_for_the_host("a store is being deleted, and this store's folder has moved since without its file. Engine::delete_mls_state for the path that was named goes on");
+            return waits_for_the_host("a store is being deleted, this store's folder has moved since, and at the old place of its file is something still. Nothing was touched. Engine::delete_mls_state for the path that was named goes on");
         }
         if !crate::encrypted_kv::bad("other_untold") && !is_new && !is_ordered && file.is_there() {
             return waits_for_the_host("a store is being deleted, this store's folder has moved since, and the file that lies to it now as that one did is another one. It was not touched. Engine::delete_mls_state for the path that was named ends this; for the path of this file it would delete this file");
