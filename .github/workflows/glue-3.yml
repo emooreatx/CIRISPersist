@@ -1,0 +1,77 @@
+name: the wheel of the crate
+on:
+  push:
+    branches: ['try/glue-wheel**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+jobs:
+  wheel:
+    name: pytest on the crate, ${{ matrix.on }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: "SQLite", with: "" }
+          - { on: "both stores", with: ",ceg" }
+          - { on: "the new store", with: ",ceg-under-test" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: maturin develop
+        run: |
+          python -m venv .venv; source .venv/bin/activate
+          pip install -q maturin pytest
+          F="$(python3 scripts/wheel_features.py line)${{ matrix.with }}"; F="${F#pyo3,}"; echo "$F"
+          cd pyglue; maturin develop --release --features "$F"
+      - name: pytest
+        run: |
+          source .venv/bin/activate; cd pyglue
+          python -c "import ciris_persist; print(ciris_persist.__file__, ciris_persist.__version__)"
+          timeout 1500 pytest tests/python/ -v -rs --durations=3
+  check:
+    name: check the crate
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - env:
+          RUSTFLAGS: "--cap-lints=warn"
+        run: |
+          set -o pipefail
+          export RUST_MIN_STACK=33554432
+          cd pyglue
+          F="ceg,encrypted-kv,scrub,secrets,telemetry,cirisaudit,cirisincident,cirislens_tasks,cirislens_thoughts,cirislens_correlations,cirislens_tickets,cirislens_deferral_reports,cirislens_maintenance_locks,cirislens_creation_ceremonies,cirislens_wa_cert,cirislens_service_token_revocation,cirislens_legacy_migration"
+          cargo check --features "$F" --message-format=json 2>err.txt >out.json || tail -3 err.txt
+          cargo check --tests --features "$F,ceg-under-test" --message-format=json 2>err2.txt >out2.json || tail -3 err2.txt
+          cat > /tmp/show.py <<'P'
+          import json,sys
+          for w in sys.argv[1:]:
+              for l in open(w):
+                  m=json.loads(l) if l[0]=='{' else {}
+                  d=m.get('message') if m.get('reason')=='compiler-message' else None
+                  if d and m['target']['name']=='ciris_persist_py' and d['level'] in('error','warning'):
+                      s=[x for x in d['spans'] if x['is_primary']][:1]
+                      s=s[0] if s else {}
+                      print('ERR' if d['level']=='error' else 'WARN',w,d['code'] and d['code']['code'],f"{s.get('file_name')}:{s.get('line_start')}",d['message'].replace('\n',' '),'@@',(s.get('text') or [{'text':''}])[0]['text'].strip(),sep='|')
+          P
+          python3 /tmp/show.py out.json out2.json
+          ! grep -q '"level":"error"' out.json out2.json
+          cargo nextest run --no-fail-fast --features "$F,ceg-under-test"
+          cargo nextest run --no-fail-fast --features "${F/#ceg,/sqlite,}"
