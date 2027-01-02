@@ -610,6 +610,8 @@ async fn run(dsn: &str, dsn_n: &str, base: u64) {
         };
         let held = match en.backend() {
             BackendDispatch::Sqlite(b) => admit_trace_row(b.as_ref(), &sealed).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => admit_trace_row(b.as_ref(), &sealed).await,
             BackendDispatch::Postgres(b) => admit_trace_row(b.as_ref(), &sealed).await,
         }
         .expect("trace row admitted");
@@ -1308,6 +1310,8 @@ async fn run_purpose(dsn: &str, base: u64) {
     };
     match e.backend() {
         BackendDispatch::Sqlite(s) => admit_trace_row(s.as_ref(), &sealed).await,
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(s) => admit_trace_row(s.as_ref(), &sealed).await,
         BackendDispatch::Postgres(s) => admit_trace_row(s.as_ref(), &sealed).await,
     }
     .expect("trace row admitted");
@@ -1330,6 +1334,11 @@ async fn run_purpose(dsn: &str, base: u64) {
     let old_sha: [u8; 32] = sha2::Sha256::digest(&old).into();
     match e.backend() {
         BackendDispatch::Sqlite(s) => {
+            s.store_trace_blob(&old_sha, old.clone(), "federation", None, &a.pen.iss)
+                .await
+        }
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(s) => {
             s.store_trace_blob(&old_sha, old.clone(), "federation", None, &a.pen.iss)
                 .await
         }
@@ -1845,6 +1854,18 @@ async fn run_kept(dsn: &str) {
         "a named subject withdraws a row off the kept list (rule 2)"
     );
     assert!(by_signer);
+    // And so they do where their key says of itself besides that it is a machine's: that takes
+    // nothing back of what they withdrew (CIRISConstitution#335).
+    for (seed, what) in [(0xE7, "agent"), (0xE8, "node")] {
+        let c = person(seed, dsn).await;
+        let word = person_typed(seed, "sqlite::memory:", what).await.record;
+        for st in [&c.record, &word] {
+            let kept = a.engine.put_edition2_statement(st, None).await;
+            kept.expect("the door keeps both records of the key");
+        }
+        let said = kept_case(&a, &c, "chat:*", "chat:message:v1", 7_200).await;
+        assert_eq!(said, (true, true), "{what}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
