@@ -371,37 +371,8 @@ async fn the_evidence_tells_one_record_from_a_place_on_the_disk() {
     assert_eq!(ceg.evidence_of_missing_keys().await.unwrap(), None);
 }
 
-/// An engine of an earlier release, with this master.
-#[cfg(feature = "encrypted-kv")]
-async fn on_sqlite(row: &ContentMasterRow) -> ciris_persist::Engine {
-    use ciris_persist::store::{sqlite::SqliteBackend, Backend as _};
-    let b = SqliteBackend::open_in_memory().await.expect("open");
-    b.run_migrations().await.expect("migrate");
-    let key = row.master_key_b64.as_ref().map(|k| k.to_string());
-    let put = "INSERT INTO federation_content_master (id, key_kind, master_key_b64, descriptor) VALUES (0, ?1, ?2, ?3)";
-    b.conn_handle()
-        .lock()
-        .execute(put, rusqlite::params![row.key_kind, key, row.descriptor])
-        .expect("the master");
-    let mut signer = ciris_keyring::Ed25519SoftwareSigner::new("an-earlier-one");
-    signer.import_key(&[0x52; 32]).expect("a key");
-    let backend = ciris_persist::BackendDispatch::Sqlite(std::sync::Arc::new(b));
-    ciris_persist::Engine::from_shared(backend, std::sync::Arc::new(signer))
-}
-
-/// Every sealed pair of the store, as it is kept.
-#[cfg(feature = "encrypted-kv")]
-async fn sealed_pairs(ceg: &CegBackend) -> Vec<Vec<u8>> {
-    let (t, mut pairs) = (ceg.for_tests(), vec![]);
-    for at in t.fact_keys("SEALED_PAIRS").await.unwrap() {
-        pairs.extend(t.fact("SEALED_PAIRS", &at).await.unwrap());
-        pairs.push(at);
-    }
-    pairs
-}
-
-/// The kept state of rooms (`Engine::open_mls_state`) is sealed under the master too. Without it, or with another
-/// one, its open says which it is, and never "there is no such room"; and no byte of it changes. The same with a SQLite file that an earlier release left.
+/// The kept state of rooms (`Engine::open_mls_state`) is a file of its own and not in this store. Without its master, or with another
+/// one, its open says which it is, and never "there is no such room"; and no byte of the file changes.
 #[cfg(feature = "encrypted-kv")]
 #[tokio::test]
 async fn the_state_of_rooms_says_why_it_does_not_open() {
@@ -415,31 +386,24 @@ async fn the_state_of_rooms_says_why_it_does_not_open() {
             .await
             .expect("an engine")
     };
-    let hows = ["lost", "damaged"].map(|h| ["back", "anew", "ended"].map(|b| (h, b)));
-    for (how, then, in_a_file) in hows
-        .iter()
-        .flatten()
-        .flat_map(|(h, b)| [(*h, *b, false), (*h, *b, true)])
-    {
+    for (how, back) in [
+        ("lost", true),
+        ("damaged", true),
+        ("lost", false),
+        ("damaged", false),
+    ] {
         let folder = tempfile::tempdir().unwrap();
         let store = folder.path().join("store");
         let address = format!("ceg://{}", store.display());
         let rooms = folder.path().join("rooms.db");
         let engine = open(address.clone()).await;
+        let (kept, _) = engine.open_mls_state(&rooms).await.expect("made");
+        kept.put("mls", b"group", b"epoch").await.unwrap();
+        drop(kept);
         let BackendDispatch::Ceg(ceg) = engine.backend() else {
             panic!("not the CEG store")
         };
         let row = ceg.load_or_init_content_master_row().await.unwrap();
-        let earlier = match in_a_file {
-            true => Some(on_sqlite(&row).await),
-            false => None,
-        };
-        let (kept, _) = (earlier.as_ref().unwrap_or(&engine))
-            .open_mls_state(&rooms)
-            .await
-            .expect("made");
-        kept.put("mls", b"group", b"epoch").await.unwrap();
-        drop((kept, earlier));
         if row.key_kind == "hardware" {
             return;
         }
@@ -454,19 +418,12 @@ async fn the_state_of_rooms_says_why_it_does_not_open() {
             _ => turn_over(&store, IN_MASTER),
         }
         let engine = open(address).await;
-        let BackendDispatch::Ceg(ceg) = engine.backend() else {
-            panic!("not the CEG store")
-        };
-        let before = (std::fs::read(&rooms).ok(), sealed_pairs(ceg).await);
-        assert_eq!(
-            (before.0.is_some(), before.1.is_empty()),
-            (in_a_file, in_a_file)
-        );
+        let whole = std::fs::read(&rooms).expect("the file");
+        let untouched = || std::fs::read(&rooms).expect("the file") == whole;
         let why = engine.open_mls_state(&rooms).await.err().expect("refused");
         assert!(matches!(why, KVError::ContentKeyMissing(_)), "{how}: {why}");
-        assert!(std::error::Error::source(&why).is_some());
-        assert!((std::fs::read(&rooms).ok(), sealed_pairs(ceg).await) == before);
-        if then == "back" {
+        assert!(std::error::Error::source(&why).is_some() && untouched());
+        if back {
             assert!(engine.bring_back_content_master(&row).await.unwrap());
             let (kept, _) = engine.open_mls_state(&rooms).await.expect("the old key");
             let group = kept.get("mls", b"group").await.unwrap();
@@ -475,43 +432,16 @@ async fn the_state_of_rooms_says_why_it_does_not_open() {
         }
         engine.make_new_content_keys().await.expect("ordered");
         let why = engine.open_mls_state(&rooms).await.err().expect("refused");
-        let KVError::ContentMasterMadeAnew {
-            source,
-            made,
-            remedy,
-        } = &why
-        else {
+        let KVError::ContentMasterMadeAnew { source, made, .. } = &why else {
             panic!("{how}: it says why: {why}")
         };
-        assert!(remedy.contains("Engine::delete_mls_state"), "{remedy}");
         assert!(matches!(
             **source,
             KVError::WrongPassphrase | KVError::HardwareCustodyUnavailable(_)
         ));
         assert_eq!(engine.store_news().unwrap().new_keys[0].made, *made);
-        assert!((std::fs::read(&rooms).ok(), sealed_pairs(ceg).await) == before);
-        if then == "ended" {
-            // the old master is gone for good, and the host ends the store that only it opens
-            assert!(engine
-                .delete_mls_state(&rooms)
-                .await
-                .expect("no key is asked for"));
-            assert!(!rooms.exists() && sealed_pairs(ceg).await.is_empty());
-            for first in [true, false] {
-                let (kept, _) = engine.open_mls_state(&rooms).await.expect("a new one");
-                let group = kept.get("mls", b"group").await.unwrap();
-                assert_eq!(group.is_none(), first, "{how}");
-                kept.put("mls", b"group", b"epoch").await.unwrap();
-            }
-            continue;
-        }
+        assert!(untouched());
         let other = folder.path().join("new.db");
-        if how == "lost" {
-            // records were lost, so nobody can tell whether this path had a store
-            let why = engine.open_mls_state(&other).await.err().expect("refused");
-            assert!(why.to_string().contains("sealed_store_unsure"), "{why}");
-            engine.delete_mls_state(&other).await.expect("the host can");
-        }
         engine.open_mls_state(&other).await.expect("a new file");
         // the old master is brought back beside the new one: each file opens with its own
         assert!(!engine.bring_back_content_master(&row).await.unwrap());

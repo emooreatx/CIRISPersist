@@ -72,7 +72,7 @@ pub(super) enum NotMoved {
 }
 
 /// Write zeros over this file, the first `head` bytes before the others. Each is synced. How long it is, if it is there.
-pub(super) fn with_zeros(path: &Path, head: u64) -> Result<Option<u64>, Refused> {
+fn with_zeros(path: &Path, head: u64) -> Result<Option<u64>, Refused> {
     let zeros = || -> std::io::Result<Option<u64>> {
         let mut file = match std::fs::OpenOptions::new().write(true).open(path) {
             Ok(file) => file,

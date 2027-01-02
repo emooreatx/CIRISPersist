@@ -158,9 +158,6 @@ const READS: &[(&str, Errs, Again, &str, Remedy)] = &[
     ("remove_dial_hints", LetsThrough, No, "none was held, a person hears, though its text may be left in a damaged record", None),
     ("revocations_for_subject", LetsThrough, Partly, "a host does not see that a key is revoked; the doors read the held statements", Some("the revocation offered again")),
     ("root_edges_carried", HoldsBack, No, "an acceptance from before an upgrade does not attach its head any more: the node trusts less", None),
-    ("sealed_pair", LetsThrough, No, "a host takes itself for no member of a room whose keys it kept, or does not know that a session was ended", Some("the device is added to its rooms again")),
-    ("sealed_pairs", LetsThrough, No, "the same, asked for all of a kind", Some("the device is added to its rooms again")),
-    ("sealed_store", HoldsBack, No, "a host's store of room keys does not open, for it may have had one that is lost", Some("Engine::delete_mls_state, and the device is added to its rooms again")),
     ("stream_chunk_at", HoldsBack, Partly, "a chunk of a large file counts as not held", Some("the chunk offered again")),
     ("stream_chunks", HoldsBack, Partly, "a chunk is missing in the list, and a withdrawal leaves it in its file", Some("the chunk offered again")),
     ("stream_manifests", HoldsBack, Partly, "a large file has no list of its chunks, and is not shown", Some("the file's manifest offered again with its head")),
@@ -231,7 +228,7 @@ const SAYS_NOTHING: &[(&str, &[&str])] = &[
     ]),
     ("it is the way to the store, or a help for tests", &[
         "content_master_kind_if_there", "keyed", "open", "open_in_memory", "open_whatever_is_beside", "open_with", "pause_after_tombstone_precheck", "seed_content_master",
-        "statements", "store",
+        "listing", "statements", "store",
     ]),
 ];
 
@@ -1400,7 +1397,13 @@ pub(super) mod tests {
     fn no_read_is_forgotten() {
         let mut quiet = BTreeSet::new();
         for (name, body) in functions() {
-            let says = [".may_lack(", ".left_out(", "not_yet(", "not_kept("];
+            let says = [
+                ".may_lack(",
+                ".left_out(",
+                ".serving(",
+                "not_yet(",
+                "not_kept(",
+            ];
             if !says.iter().any(|s| body.contains(s)) {
                 quiet.insert(name);
             }
@@ -1422,7 +1425,10 @@ pub(super) mod tests {
         let mut says = BTreeSet::new();
         for text in sources() {
             let code: String = text.lines().flat_map(|l| [l.trim(), " "]).collect();
+            // a list of a table that serves the rest says it under the name that its caller gives
+            let code = code.replace(".absence().left_out(self.read)", "");
             let code = code.replace(".left_out(", ".may_lack(");
+            let code = code.replace(".serving(", ".may_lack(");
             for call in code.split(".may_lack").skip(1) {
                 let read = call.split('"').nth(1);
                 says.insert(read.expect("the name of the read, as text").to_owned());

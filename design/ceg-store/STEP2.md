@@ -375,14 +375,11 @@ the content master, which seals private words and files here, and the pair that 
 - **What the second read covers:** a fault on the way from the system to this program. Not one in the system's own copy of the page in memory, for the second
   read can come from the same copy, and not one of the disk.
 
-**The kept state of rooms (`Engine::open_mls_state`) is in this store since step 5**, apart for each path that a host names (`src/store/ceg/tables/sealed_pairs.rs`,
-which has the table of its cases). A SQLite file that an earlier release left at the path is taken over by the open that finds it. While the master is missing the open
-says so and changes nothing; under a new master it gives `KVError::ContentMasterMadeAnew`, with what the open itself said as its source, and no byte of the pairs or of the file
-changes. With the old master back they open, also beside a new one: each stays under the master it was made with (`tests/ceg_lost_keys.rs`). A pair whose record is
-damaged is `KVError::AuthFailure`, and this store's news names it. Where facts were lost, "no such pair" may be wrong, and that is counted as `sealed_pair` and `sealed_pairs`.
-Where nobody can tell whether a path had a store (its record is lost or cannot be read, or both folders have moved), the open is the error `sealed_store_unsure` and not an
-empty store, and it is counted as `sealed_store`. **A store ends only by the host's word**, `Engine::delete_mls_state(path)`, which needs no key: the pairs in one commit, and the
-SQLite file with what is beside it. The hardware's seed is run with a stand-in, not with hardware.
+**The kept state of rooms (`Engine::open_mls_state`) is not in this store.** It is a SQLite file of its own at a path the host names, and only
+its key comes from the content master. So nothing this store loses reads there as "this node is not in the group". While the master is missing its open
+says so; under a new master it gives `KVError::ContentMasterMadeAnew`, with what the open itself said as its source. No byte of the file changes, and
+with the old master back it opens, also beside a new one: each file stays under the master it was made with (`tests/ceg_lost_keys.rs`). Not run: a hardware master, and a damaged file of rooms: damage there is SQLite's to
+tell, and this store's news says nothing of it.
 
 **A node starts also where a whole log is lost** (`begin_lost_anew` is on). The store sets the files of that log aside in its folder and begins it anew.
 `Signal::LogLost` and `News::logs_lost` say which log, which files, and what it means: with the statements every erasure is forgotten, so an erased

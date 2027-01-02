@@ -36,8 +36,6 @@
 mod correlations;
 #[cfg(feature = "cirislens_deferral_reports")]
 mod deferrals;
-#[cfg(feature = "encrypted-kv")]
-pub(crate) mod sealed_pairs;
 #[cfg(feature = "secrets")]
 mod secrets;
 #[cfg(feature = "cirislens_tasks")]
