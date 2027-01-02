@@ -1,0 +1,2 @@
+none#--test files_in_public_rooms --test blob_gate_private_room --test chunked_files --test same_file_two_rooms --test chunk_gate_looks --test blobs_gather_rooms --test erasure_room_key|not test(/postgres|_pg/)
+blob#--test files_in_public_rooms|not test(/postgres/)

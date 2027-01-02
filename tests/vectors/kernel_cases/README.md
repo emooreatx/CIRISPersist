@@ -104,3 +104,23 @@ replace `persons_074_*` in every replay; the older mints stay in the tree
 unreplayed. In `persons.two_persons_two_records` and
 `persons.two_persons_key_kept`, k2 is added to two persons' lists, and its own
 record (`rec.k2/k2`) waits, as Verify's expected file says.
+
+2026-12-28 (persist 63.9.0): the Kernel pin moved to kernel-v0.16.2. `seats.json`,
+`key_person.json` and `audience.json` are re-vendored from the tag, and the sha256 pins of
+the first two in `ask_seats` moved with them. The persons cases stay those of 0.8.1.
+
+2026-12-30 (persist 63.10.0): the Kernel pin moved to kernel-v0.17.0. `seats.json`,
+`key_person.json` and `audience.json` are the tag's as they are here, byte for byte.
+
+2026-12-31 (persist 63.11.0): the Kernel pin moved to kernel-v0.18.0. `key_person.json` is
+re-vendored from the tag; `seats.json` and `audience.json` have not changed. All three are the
+tag's, byte for byte.
+
+2027-01-01: the Kernel pin moved to kernel-v0.19.0. `key_person.json` is re-vendored from the tag;
+`seats.json` and `audience.json` have not changed. All three are the tag's, byte for byte. The tag's
+persons cases `persons.removed_by_a_list_that_never_had_it` and `persons.every_device_replaced` are
+no part of Verify's mint here: `tests/persons_in_rooms.rs` has both scenes, by the producers and
+through the door.
+
+2027-01-01: the Kernel pin moved to kernel-v0.19.1. `key_person.json` is re-vendored from the tag;
+`seats.json` and `audience.json` have not changed. All three are the tag's, byte for byte.

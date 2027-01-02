@@ -1,0 +1,242 @@
+diff --git a/src/ask/blobs.rs b/src/ask/blobs.rs
+index 3bb06694a..eb4d6783d 100644
+--- a/src/ask/blobs.rs
++++ b/src/ask/blobs.rs
+@@ -1342,14 +1342,49 @@ where
+ /// The file rows and custody rows held for one digest, presented, with what
+ /// the Kernel's blob gates read of other rows.
+ /// A room read: its founding row, its concluded wrap set, and per voice the
+-/// keys it speaks through.
+-type RoomRead = (Id, BTreeSet<Key>, BTreeMap<Key, BTreeSet<Key>>);
++/// keys it speaks through; and whether its founding row says that it is private.
++type RoomRead = (Id, BTreeSet<Key>, BTreeMap<Key, BTreeSet<Key>>, bool);
++
++/// Of each room read for a question, by the name its rows give it, whether its founding row says that
++/// it is private.
++type RoomKinds = BTreeMap<String, bool>;
++
++/// By which keys the bytes of a file are held: [`held_by`].
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) enum HeldBy {
++    /// The nodes' own: the file is in no room, or in a public one.
++    Nodes,
++    /// The room keys of this private room.
++    RoomKeys(String),
++    /// Not known: the room's founding row was not read, and nothing is held or offered for it.
++    Unknown,
++}
++
++/// **By which keys the bytes of the file row `f` are held** (CC 3.1.3.2), as the founding row of its
++/// room says. What the row itself names says nothing of it: whoever has a list of devices names its
++/// head in a public room too.
++fn held_by(f: &PRow, kinds: &RoomKinds) -> HeldBy {
++    let Some(g) = group_of(f) else {
++        return HeldBy::Nodes;
++    };
++    match kinds.get(&g) {
++        Some(true) => HeldBy::RoomKeys(g),
++        Some(false) => HeldBy::Nodes,
++        None => HeldBy::Unknown,
++    }
++}
++
++fn kinds_of(rooms: &BTreeMap<String, RoomRead>) -> RoomKinds {
++    rooms.iter().map(|(g, r)| (g.clone(), r.3)).collect()
++}
+ 
+ struct BlobRows {
+     files: Vec<PRow>,
+     custody: Vec<PCustody>,
+     /// Each room the rows name (its founding row) and its concluded wrap set.
+     rooms: BTreeMap<Id, BTreeSet<Key>>,
++    /// Which of them are private.
++    kinds: RoomKinds,
+     /// Per room, the names of its seated voices: a voice is named by its first key,
+     /// also when that key is off the voice's list.
+     names: BTreeMap<Id, BTreeSet<Key>>,
+@@ -1424,7 +1459,9 @@ where
+                     .ok_or_else(|| BlobPlaneError::RoomUnresolved(g.clone()))?;
+                 match crate::ask::seats::concluded_room(dir, &gid).await {
+                     Ok(cr) => {
+-                        rooms.insert(g.clone(), (cr.room(), cr.wrap_keys(), cr.keys_of().clone()));
++                        let keys_of = cr.keys_of().clone();
++                        let of = (cr.room(), cr.wrap_keys(), keys_of, cr.is_private());
++                        rooms.insert(g.clone(), of);
+                     }
+                     Err(crate::ask::seats::AskError::Waiting {
+                         mut lacks,
+@@ -1438,7 +1475,7 @@ where
+             }
+         }
+         {
+-            let rog = |g: &str| rooms.get(g).map(|(f, _, _)| *f);
++            let rog = |g: &str| rooms.get(g).map(|(f, ..)| *f);
+             let ctx = AudCtx {
+                 room_of_group: &rog,
+                 placed_scope: None,
+@@ -1457,24 +1494,24 @@ where
+     Ok(out)
+ }
+ 
+-/// The keys `node` holds the content of `files` under: in a private room (a
+-/// file row that names a voice head) the room keys that own the node in that
+-/// room, never its node key; anywhere else the node key.
++/// The keys `node` holds the content of `files` under ([`held_by`]): in a private
++/// room the room keys that own the node in that room, never its node key; anywhere
++/// else the node key.
+ async fn holding_keys<D>(
+     dir: &D,
+     node: &Key,
+     files: &[PRow],
++    kinds: &RoomKinds,
+ ) -> Result<BTreeSet<Key>, BlobPlaneError>
+ where
+     D: FederationDirectory + ?Sized,
+ {
+     let mut out = BTreeSet::new();
+     for f in files {
+-        let private = f.refs.iter().any(|n| n.role == "also:voice");
+-        match (private, group_of(f)) {
+-            (true, Some(g)) => out.extend(room_keys_holding_for(dir, node, &g).await?),
+-            (true, None) => {}
+-            (false, _) => {
++        match held_by(f, kinds) {
++            HeldBy::RoomKeys(g) => out.extend(room_keys_holding_for(dir, node, &g).await?),
++            HeldBy::Unknown => {}
++            HeldBy::Nodes => {
+                 out.insert(node.clone());
+             }
+         }
+@@ -1500,16 +1537,16 @@ async fn in_room_owner<D>(
+     node: &Key,
+     files: &[PRow],
+     rooms: &BTreeMap<String, RoomRead>,
++    kinds: &RoomKinds,
+ ) -> Result<Option<Key>, BlobPlaneError>
+ where
+     D: FederationDirectory + ?Sized,
+ {
+     for f in files {
+-        if !f.refs.iter().any(|n| n.role == "also:voice") {
++        let HeldBy::RoomKeys(g) = held_by(f, kinds) else {
+             continue;
+-        }
+-        let Some(g) = group_of(f) else { continue };
+-        let Some((_, wrap, keys_of)) = rooms.get(&g) else {
++        };
++        let Some((_, wrap, keys_of, _)) = rooms.get(&g) else {
+             continue;
+         };
+         // The wrap set holds live room KEYS: a voice receives through any
+@@ -1667,10 +1704,11 @@ where
+     }
+     // The keys the audience is read for: the parties, their owners, and the
+     // file rows' signers (`place` reads the producer's person).
++    let kinds = kinds_of(&rooms);
+     let mut owners = BTreeMap::new();
+     let mut read: BTreeSet<Key> = files.iter().map(|f| f.signer.clone()).collect();
+     for k in parties {
+-        let o = match in_room_owner(dir, k, &files, &rooms).await? {
++        let o = match in_room_owner(dir, k, &files, &rooms, &kinds).await? {
+             Some(room_key) => Some(room_key),
+             None => live_owner_of(dir, k).await?,
+         };
+@@ -1706,12 +1744,13 @@ where
+         custody,
+         names: rooms
+             .values()
+-            .map(|(id, _, keys_of)| (*id, keys_of.keys().cloned().collect()))
++            .map(|(id, _, keys_of, _)| (*id, keys_of.keys().cloned().collect()))
+             .collect(),
+         rooms: rooms
+             .into_values()
+-            .map(|(id, wrap, _)| (id, wrap))
++            .map(|(id, wrap, ..)| (id, wrap))
+             .collect(),
++        kinds,
+         withdrawn,
+         taken_down: BTreeMap::new(),
+         lacks,
+@@ -1752,11 +1791,8 @@ where
+ 
+ /// The keys a blob of one file row is held under, by the receipts in force.
+ pub(crate) struct HeldUnder {
+-    /// The file row is a private room's (it names a voice head): the keys
+-    /// are room keys.
+-    pub private: bool,
+-    /// The room the file row names, as text.
+-    pub group: Option<String>,
++    /// Whose keys they are.
++    pub by: HeldBy,
+     /// Each key with a `here` in force for the blob at the row's scope and
+     /// room.
+     pub keys: BTreeSet<Key>,
+@@ -1804,8 +1840,7 @@ where
+         })
+         .collect();
+     Ok(Some(HeldUnder {
+-        private: f.refs.iter().any(|n| n.role == "also:voice"),
+-        group: group_of(f),
++        by: held_by(f, &g.kinds),
+         keys,
+     }))
+ }
+@@ -1887,8 +1922,7 @@ where
+         }
+     }
+     Ok(Some(HeldUnder {
+-        private: f.refs.iter().any(|n| n.role == "also:voice"),
+-        group: group_of(f),
++        by: held_by(f, &g.kinds),
+         keys: keys.unwrap_or_default(),
+     }))
+ }
+@@ -1920,7 +1954,7 @@ where
+     let Some(f) = g.files.iter().find(|f| f.id == *row) else {
+         return Ok(false);
+     };
+-    let mine = holding_keys(dir, node, std::slice::from_ref(f)).await?;
++    let mine = holding_keys(dir, node, std::slice::from_ref(f), &g.kinds).await?;
+     let custody: Vec<&PCustody> = g.custody.iter().collect();
+     let digest = Some(*sha256);
+     let (scope, room) = (AudienceRow::scope(f), AudienceRow::room(f));
+@@ -2499,7 +2533,7 @@ where
+     let peer = party(dir, peer, &nobody).await?;
+     let mut g = gather(dir, sha256, &[me, peer], named).await?;
+     with_takedowns(dir, &mut g, sha256).await?;
+-    let holding = holding_keys(dir, me, &g.files).await?;
++    let holding = holding_keys(dir, me, &g.files, &g.kinds).await?;
+     let files: Vec<&PRow> = g.files.iter().collect();
+     let custody: Vec<&PCustody> = g.custody.iter().collect();
+     // v63.4.0 (CC 3.1.3.3): the rows these bytes were received under. A
+@@ -2585,7 +2619,7 @@ where
+ {
+     let mut g = gather(dir, sha256, &[me, from], named).await?;
+     with_takedowns(dir, &mut g, sha256).await?;
+-    let holding = holding_keys(dir, from, &g.files).await?;
++    let holding = holding_keys(dir, from, &g.files, &g.kinds).await?;
+     let files: Vec<&PRow> = g.files.iter().collect();
+     let custody: Vec<&PCustody> = g.custody.iter().collect();
+     Ok(g.readings(me, |rd| {
+diff --git a/src/ask/chunks.rs b/src/ask/chunks.rs
+index 2b1b62bc0..958046efc 100644
+--- a/src/ask/chunks.rs
++++ b/src/ask/chunks.rs
+@@ -1493,12 +1493,13 @@ async fn nodes_of_held<D>(
+ where
+     D: crate::federation::blob_admit::BlobFloorStore,
+ {
+-    Ok(match (held.private, &held.group) {
+-        (true, Some(g)) => crate::ask::audience::nodes_of_room_keys(dir, &held.keys, g)
++    use crate::ask::blobs::HeldBy;
++    Ok(match &held.by {
++        HeldBy::RoomKeys(g) => crate::ask::audience::nodes_of_room_keys(dir, &held.keys, g)
+             .await
+             .map_err(BlobPlaneError::Audience)?,
+-        (true, None) => std::collections::BTreeSet::new(),
+-        (false, _) => held.keys,
++        HeldBy::Unknown => std::collections::BTreeSet::new(),
++        HeldBy::Nodes => held.keys,
+     })
+ }
+ 
