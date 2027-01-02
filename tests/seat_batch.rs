@@ -19,10 +19,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
     further_voice, key_record, occurrence, BindingScope, KeyRecord, Occurrence, OccurrenceKind, Pen,
@@ -254,15 +250,4 @@ async fn scenario(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_device_adds_are_one_batch_sqlite() {
     scenario("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn concurrent_device_adds_are_one_batch_postgres() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    scenario(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

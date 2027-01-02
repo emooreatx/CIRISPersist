@@ -245,6 +245,7 @@ async fn world(dsn: &str, owner: usize) -> World {
         &c.pen,
         &act(&group, &head, 1600),
         &Flag {
+            after: &[],
             item: &item.0,
             author: &c.pen.iss,
             class: "reported",
@@ -467,6 +468,7 @@ async fn by_moderator_body(dsn: &str) {
             pen,
             &act(&w.group, &w.head, at),
             &Flag {
+                after: &[],
                 item: &w.item.0,
                 author: &c.pen.iss,
                 class: "infohazard",
@@ -874,61 +876,44 @@ async fn consent_after_removal_body(dsn: &str) {
 }
 
 macro_rules! on_both {
-    ($sq:ident, $pg:ident, $body:ident) => {
+    ($sq:ident, $body:ident) => {
         #[tokio::test(flavor = "multi_thread")]
         async fn $sq() {
             $body("sqlite::memory:").await;
-        }
-        #[cfg(feature = "postgres")]
-        #[tokio::test(flavor = "multi_thread")]
-        async fn $pg() {
-            let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-                eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                return;
-            };
-            $body(&dsn).await;
         }
     };
 }
 
 on_both!(
     sqlite_a_second_device_finds_its_own_held_window,
-    postgres_a_second_device_finds_its_own_held_window,
     own_held_body
 );
 on_both!(
     sqlite_a_second_devices_act_sets_its_person_apart,
-    postgres_a_second_devices_act_sets_its_person_apart,
     act_author_body
 );
 on_both!(
     sqlite_a_moderators_flag_from_a_second_device_is_a_moderators,
-    postgres_a_moderators_flag_from_a_second_device_is_a_moderators,
     by_moderator_body
 );
 on_both!(
     sqlite_a_consent_taken_back_on_another_device_is_taken_back,
-    postgres_a_consent_taken_back_on_another_device_is_taken_back,
     consent_back_body
 );
 on_both!(
     sqlite_a_removed_devices_act_before_its_removal_is_its_persons,
-    postgres_a_removed_devices_act_before_its_removal_is_its_persons,
     removed_device_act_body
 );
 on_both!(
     sqlite_a_removed_devices_withdrawal_after_its_removal_withdraws_nothing,
-    postgres_a_removed_devices_withdrawal_after_its_removal_withdraws_nothing,
     removed_device_consent_body
 );
 
 on_both!(
     sqlite_a_device_removed_later_does_not_undo_its_taking_back,
-    postgres_a_device_removed_later_does_not_undo_its_taking_back,
     removed_later_body
 );
 on_both!(
     sqlite_a_consent_after_the_devices_removal_shows_nothing,
-    postgres_a_consent_after_the_devices_removal_shows_nothing,
     consent_after_removal_body
 );

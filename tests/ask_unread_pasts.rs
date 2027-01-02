@@ -1,7 +1,7 @@
-//! A row whose past is not all held waits a reading only where the reading
-//! stands behind it (`ask::seats`): every row is made by a producer, signed
-//! by a person's own key and put through the statement door; every answer is
-//! the crate's.
+//! A row whose past is not all held makes no reading wait, whoever signed it: it
+//! is left out by itself, and a member's is named (`ask::seats`). Every row is made
+//! by a producer, signed by a person's own key and put through the statement door;
+//! every answer is the crate's.
 //!
 //! Postgres runs when `CIRIS_PERSIST_TEST_PG_URL` is set; the people are
 //! fresh random keys each run.
@@ -20,7 +20,7 @@ use ciris_persist::ask::produce::{
     occurrence, revoke_key, BindingScope, GrantPlacement, KeyRevocation, Occurrence, OccurrenceKind,
 };
 use ciris_persist::ask::seats::{
-    concluded_room, group_id32, person_keys, room_for_removal, AskError,
+    concluded_room, group_id32, person_keys, room_for_removal, rows_left_out, AskError, LeftOutRow,
 };
 use ciris_persist::federation::edition2::emit::{key_record_draft, Draft};
 use ciris_persist::federation::edition2::names::RowId;
@@ -211,20 +211,10 @@ where
 }
 
 macro_rules! both {
-    ($sq:ident, $pg:ident, $body:ident) => {
+    ($sq:ident, $body:ident) => {
         #[test]
         fn $sq() {
             roomy(|| $body("sqlite::memory:"));
-        }
-
-        #[cfg(feature = "postgres")]
-        #[test]
-        fn $pg() {
-            let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-                eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                return;
-            };
-            roomy(move || async move { $body(&dsn).await });
         }
     };
 }
@@ -483,10 +473,16 @@ async fn member_row_waits_body(dsn: &str) {
         &objection_raised(&w.rb.pen, &w.act(T0), &NOBODY, None).unwrap(),
     )
     .await;
-    w.put(&st).await;
-    assert!(
-        matches!(w.room().await, Err(AskError::Waiting { .. })),
-        "a seated key's row naming an unheld row leaves the reading waiting"
+    let row = w.put(&st).await;
+    assert_eq!(w.room().await.unwrap().len(), 3, "the room is read on");
+    let dir = w.p.a.engine.federation_directory();
+    let gid = group_id32(&w.group).expect("group id");
+    let named = rows_left_out(dir.as_ref(), &gid).await.expect("named");
+    let lacks = vec![RowId(NOBODY)];
+    assert_eq!(
+        named,
+        [LeftOutRow { row, lacks }],
+        "a seated key's row naming an unheld row is named with what it waits for"
     );
 }
 
@@ -499,9 +495,10 @@ async fn members_remove_body(dsn: &str) {
     )
     .await;
     let bad = w.put(&st).await;
-    assert!(
-        matches!(w.room().await, Err(AskError::Waiting { .. })),
-        "step 1: the ordinary read waits on the incomplete row of a live member"
+    assert_eq!(
+        w.room().await.expect("step 1: the ordinary read").len(),
+        3,
+        "step 1: the incomplete row of a live member stops nobody"
     );
     let dir = w.p.a.engine.federation_directory();
     let gid = group_id32(&w.group).expect("group id");
@@ -520,6 +517,7 @@ async fn members_remove_body(dsn: &str) {
         group: &w.group,
         member: &w.rb.pen.iss,
         head: &head.0,
+        further_heads: &[],
         effective_at_ms: 2_000,
         asserted_at_ms: 2_000,
         voice: RoomVoice::Public,
@@ -541,21 +539,20 @@ async fn members_remove_body(dsn: &str) {
     );
 }
 
-async fn removal_read_keeps_other_members_wait_body(dsn: &str) {
+async fn removal_read_names_the_members_rows_body(dsn: &str) {
     verdict_log::init();
     let w = world(dsn).await;
     let own = |who: &Person| objection_raised(&who.pen, &w.act(T0), &NOBODY, None).unwrap();
     let b = sign(&w.rb, &own(&w.rb)).await;
-    w.put(&b).await;
+    let b = w.put(&b).await;
     let c = sign(&w.rc, &own(&w.rc)).await;
     w.put(&c).await;
     let dir = w.p.a.engine.federation_directory();
     let gid = group_id32(&w.group).expect("group id");
-    let read = room_for_removal(dir.as_ref(), &gid, &w.rb.pen.iss).await;
-    assert!(
-        matches!(read, Err(AskError::Waiting { .. })),
-        "another live member's incomplete row still makes the read wait"
-    );
+    let (_, left, _) = room_for_removal(dir.as_ref(), &gid, &w.rb.pen.iss)
+        .await
+        .expect("another member's incomplete row does not stop the read");
+    assert_eq!(left, [b], "the rows of the member to be removed alone");
 }
 
 async fn seating_lands_body(dsn: &str) {
@@ -629,42 +626,34 @@ async fn trusted_through_body(dsn: &str) {
 
 both!(
     sqlite_a_row_naming_an_unheld_row_that_no_seated_key_signed_is_no_part_of_the_reading,
-    postgres_a_row_naming_an_unheld_row_that_no_seated_key_signed_is_no_part_of_the_reading,
     unheld_target_body
 );
 both!(
     sqlite_a_window_over_an_occurrence_headed_at_an_unheld_row_is_no_part_of_the_reading,
-    postgres_a_window_over_an_occurrence_headed_at_an_unheld_row_is_no_part_of_the_reading,
     unheld_head_body
 );
 both!(
     sqlite_an_objection_naming_an_unheld_row_that_no_seated_key_signed_is_no_part_of_the_reading,
-    postgres_an_objection_naming_an_unheld_row_that_no_seated_key_signed_is_no_part_of_the_reading,
     unheld_objection_body
 );
 both!(
     sqlite_a_window_over_another_identitys_roster_is_no_part_of_the_reading,
-    postgres_a_window_over_another_identitys_roster_is_no_part_of_the_reading,
     own_occurrence_window_body
 );
 both!(
-    sqlite_a_seated_keys_row_naming_an_unheld_row_leaves_the_reading_waiting,
-    postgres_a_seated_keys_row_naming_an_unheld_row_leaves_the_reading_waiting,
+    sqlite_a_seated_keys_row_naming_an_unheld_row_is_left_out_and_named,
     member_row_waits_body
 );
 both!(
     sqlite_the_other_members_remove_a_member_whose_row_named_an_unheld_row,
-    postgres_the_other_members_remove_a_member_whose_row_named_an_unheld_row,
     members_remove_body
 );
 both!(
     sqlite_a_row_is_read_once_the_seating_and_the_named_row_have_landed,
-    postgres_a_row_is_read_once_the_seating_and_the_named_row_have_landed,
     seating_lands_body
 );
 both!(
     sqlite_a_row_an_end_names_under_trusted_through_leaves_the_reading_waiting,
-    postgres_a_row_an_end_names_under_trusted_through_leaves_the_reading_waiting,
     trusted_through_body
 );
 
@@ -728,17 +717,14 @@ async fn withdrawal_by_another_key_body(dsn: &str) {
 
 both!(
     sqlite_a_row_whose_signer_record_lands_last_leaves_the_reading_as_it_was,
-    postgres_a_row_whose_signer_record_lands_last_leaves_the_reading_as_it_was,
     record_last_body
 );
 both!(
     sqlite_a_roster_that_carries_the_keys_own_signature_on_its_addition_is_read,
-    postgres_a_roster_that_carries_the_keys_own_signature_on_its_addition_is_read,
     cosigned_addition_body
 );
 both!(
     sqlite_a_withdrawal_signed_by_a_key_that_did_not_sign_the_proposal_withdraws_nothing,
-    postgres_a_withdrawal_signed_by_a_key_that_did_not_sign_the_proposal_withdraws_nothing,
     withdrawal_by_another_key_body
 );
 
@@ -751,6 +737,7 @@ async fn pending_change_and_unheld_row_body(dsn: &str) {
         group: &w.group,
         member: &w.x.pen.iss,
         head: &unheld_head,
+        further_heads: &[],
         effective_at_ms: 2_000,
         asserted_at_ms: 2_000,
         voice: RoomVoice::Public,
@@ -776,12 +763,10 @@ async fn pending_change_and_unheld_row_body(dsn: &str) {
 
 both!(
     sqlite_a_pending_change_with_an_unheld_past_is_left_out_alone_beside_an_unheld_row,
-    postgres_a_pending_change_with_an_unheld_past_is_left_out_alone_beside_an_unheld_row,
     pending_change_and_unheld_row_body
 );
 
 both!(
-    sqlite_another_live_members_incomplete_row_still_makes_the_removal_read_wait,
-    postgres_another_live_members_incomplete_row_still_makes_the_removal_read_wait,
-    removal_read_keeps_other_members_wait_body
+    sqlite_the_read_for_a_removal_names_that_members_rows_alone,
+    removal_read_names_the_members_rows_body
 );

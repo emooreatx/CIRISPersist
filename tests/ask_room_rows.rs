@@ -5,10 +5,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::audience::may_receive;
 use ciris_persist::ask::disclosures::Fetched;
@@ -197,6 +193,7 @@ async fn pair(dsn: &str, dsn_b: &str) -> Pair {
         &prop_row.0,
         None,
         &RoomVoice::Private(&head_b.0),
+        &[],
         1_300,
     )
     .expect("acceptance");
@@ -210,6 +207,7 @@ async fn pair(dsn: &str, dsn_b: &str) -> Pair {
             group: &group,
             member: &rb.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: 1_400,
             asserted_at_ms: 1_400,
             voice: RoomVoice::Private(&head_a.0),
@@ -488,6 +486,7 @@ async fn joiner(w: &Pair, dsn: &str) -> Joiner {
         &prop_row.0,
         None,
         &RoomVoice::Private(&head_c.0),
+        &[],
         1_700,
     )
     .expect("acceptance");
@@ -501,6 +500,7 @@ async fn joiner(w: &Pair, dsn: &str) -> Joiner {
             group: &w.group,
             member: &rc.pen.iss,
             head: &w.founding.0,
+            further_heads: &[],
             effective_at_ms: 1_800,
             asserted_at_ms: 1_800,
             voice: RoomVoice::Private(&w.head_a.0),
@@ -598,6 +598,7 @@ async fn evicted_member_is_not_served(dsn: &str, dsn_b: &str) {
         group: &w.group,
         member: &w.rb.pen.iss,
         head: &j.widening.0,
+        further_heads: &[],
         effective_at_ms: 2_000,
         asserted_at_ms: 2_000,
         voice: RoomVoice::Private(&w.head_a.0),
@@ -627,9 +628,9 @@ async fn evicted_member_is_not_served(dsn: &str, dsn_b: &str) {
     );
 }
 
-/// v63.4.2 — a walk over a chat reads the room once, not once for each message;
-/// a room read with rows left out is read again for each, since a removal
-/// among them may come to count with no change to the held statements.
+/// v63.4.2 — a walk over a chat reads the room once, not once for each message. v63.9.0 — also a
+/// room that is read with rows left out: what was read is kept until a row comes that can change
+/// it (`ask::seats::kept_sets`), and the row that such a one waits for is among those.
 #[cfg(feature = "test-anchor")]
 async fn a_walk_reads_a_whole_room_once(dsn: &str, dsn_b: &str) {
     use ciris_persist::ask::audience::{may_receive_many, MayReceive};
@@ -684,6 +685,7 @@ async fn a_walk_reads_a_whole_room_once(dsn: &str, dsn_b: &str) {
         group: &w.group,
         member: &w.rb.pen.iss,
         head: &j.widening.0,
+        further_heads: &[],
         effective_at_ms: 2_000,
         asserted_at_ms: 2_000,
         voice: RoomVoice::Private(&w.head_a.0),
@@ -696,11 +698,9 @@ async fn a_walk_reads_a_whole_room_once(dsn: &str, dsn_b: &str) {
         .expect("held");
     let left_out = one_more().await;
     println!("ROOM WALK (4 rows, 12 rows, one more row): whole {whole:?}, left out {left_out:?}");
-    assert!(whole.2 <= 8, "one more message reads no room: {whole:?}");
-    assert!(
-        left_out.2 > whole.2 * 2,
-        "a room read with rows left out is not kept: {left_out:?} against {whole:?}"
-    );
+    for read in [whole, left_out] {
+        assert!(read.2 <= 8, "one more message reads no room: {read:?}");
+    }
 }
 
 /// A row held BARE because the receiver's own in-room binding was not yet
@@ -784,22 +784,6 @@ macro_rules! both {
             #[test]
             fn sqlite() {
                 big(|| $body("sqlite::memory:", "sqlite::memory:"));
-            }
-            #[cfg(feature = "postgres")]
-            #[test]
-            fn postgres() {
-                big(|| async {
-                    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                        return;
-                    };
-                    let Some((dsn_b, base_b, name_b)) = fresh_pg::fresh_pg().await else {
-                        return;
-                    };
-                    $body(&dsn, &dsn_b).await;
-                    fresh_pg::drop_pg(&base, &name).await;
-                    fresh_pg::drop_pg(&base_b, &name_b).await;
-                });
             }
         }
     };

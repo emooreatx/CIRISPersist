@@ -53,7 +53,7 @@ fn i693_the_test_only_cfg_vocabulary() {
         "#[cfg(test)]",
         "    #[cfg(test)]",
         "#[cfg(all(test, feature = \"sqlite\"))]",
-        "#[cfg(all(test, any(feature = \"sqlite\", feature = \"postgres\")))]",
+        "#[cfg(all(test, any(feature = \"sqlite\", feature = \"ceg\")))]",
         "#[cfg( all( test , feature = \"x\" ) )]",
         "#[cfg(test)] mod t { fn f() {} }",
     ] {

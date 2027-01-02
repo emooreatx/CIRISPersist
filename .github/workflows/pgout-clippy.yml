@@ -1,0 +1,31 @@
+name: pgout, clippy per feature set
+on:
+  push:
+    branches: ['try/pgout-clippy**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+jobs:
+  clippy:
+    name: clippy ${{ matrix.set }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [core, cirisaudit, secrets, cirisgraph, telemetry, rest, ceg, ceg-shipped, lint, all]
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - name: clippy
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set '${{ matrix.set }}')"; echo "$F"
+          cargo clippy --features "$F" --all-targets -- -D warnings

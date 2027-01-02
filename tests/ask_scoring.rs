@@ -9,7 +9,7 @@
 //! blob, which these reads do not open. Postgres runs in a database of the
 //! test's own, created from `CIRIS_PERSIST_TEST_PG_URL` and dropped at the
 //! end; unset, the postgres half is skipped (and says so).
-#![cfg(all(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -41,49 +41,11 @@ const T0: u64 = 1_790_000_000_000;
 /// A store to run one body over: a DSN, and (postgres) the database to drop.
 struct Store {
     dsn: String,
-    drop: Option<(String, String)>,
 }
 
 fn sqlite() -> Store {
     Store {
         dsn: "sqlite::memory:".into(),
-        drop: None,
-    }
-}
-
-/// A postgres database of this test's own, or `None` when the base DSN is
-/// unset.
-async fn postgres(test: &str) -> Option<Store> {
-    let Ok(base) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("{test}: postgres half skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return None;
-    };
-    let name = format!("scoring_{}", uuid::Uuid::new_v4().simple());
-    let (client, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    client
-        .batch_execute(&format!("CREATE DATABASE {name}"))
-        .await
-        .expect("create db");
-    let (head, _) = base.rsplit_once('/').expect("a DSN with a database");
-    Some(Store {
-        dsn: format!("{head}/{name}"),
-        drop: Some((base.clone(), name)),
-    })
-}
-
-async fn drop_store(s: Store) {
-    if let Some((base, name)) = s.drop {
-        let (client, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-            .await
-            .expect("connect base");
-        tokio::spawn(conn);
-        client
-            .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-            .await
-            .expect("drop db");
     }
 }
 
@@ -276,15 +238,6 @@ async fn a_kept_key_record_projects_its_key_sqlite() {
     key_projection_body(&sqlite()).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_kept_key_record_projects_its_key_postgres() {
-    let Some(s) = postgres("key_projection").await else {
-        return;
-    };
-    key_projection_body(&s).await;
-    drop_store(s).await;
-}
-
 // ---- 1. capacity ------------------------------------------------------------
 
 async fn capacity_body(store: &Store) {
@@ -409,15 +362,6 @@ async fn capacity_scores_land_and_read_back_by_subject_and_attester_sqlite() {
     capacity_body(&sqlite()).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn capacity_scores_land_and_read_back_by_subject_and_attester_postgres() {
-    let Some(s) = postgres("capacity").await else {
-        return;
-    };
-    capacity_body(&s).await;
-    drop_store(s).await;
-}
-
 // ---- the any-subject roster read ----------------------------------------------
 
 /// `scorer` scores `subject` on `dim` and the row lands in `node`'s store.
@@ -497,15 +441,6 @@ async fn all_body(store: &Store) {
 #[tokio::test(flavor = "multi_thread")]
 async fn capacity_rows_all_reads_every_subject_and_attester_sqlite() {
     all_body(&sqlite()).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn capacity_rows_all_reads_every_subject_and_attester_postgres() {
-    let Some(s) = postgres("capacity_all").await else {
-        return;
-    };
-    all_body(&s).await;
-    drop_store(s).await;
 }
 
 // ---- 2. the retraction ledger -----------------------------------------------
@@ -648,15 +583,6 @@ async fn the_retraction_ledger_counts_one_act_per_target_sqlite() {
     ledger_body(&sqlite()).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_retraction_ledger_counts_one_act_per_target_postgres() {
-    let Some(s) = postgres("ledger").await else {
-        return;
-    };
-    ledger_body(&s).await;
-    drop_store(s).await;
-}
-
 // ---- 3. trace holding -------------------------------------------------------
 
 fn trace_payload(agent: &str, trace_id: &str, hash: &str, at: u64) -> Value {
@@ -767,15 +693,6 @@ async fn trace_holding_counts_an_agents_held_trace_rows_sqlite() {
     trace_body(&sqlite()).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn trace_holding_counts_an_agents_held_trace_rows_postgres() {
-    let Some(s) = postgres("trace").await else {
-        return;
-    };
-    trace_body(&s).await;
-    drop_store(s).await;
-}
-
 // ---- 4. equivocation --------------------------------------------------------
 
 async fn equivocation_body(store: &Store) {
@@ -860,15 +777,6 @@ async fn two_scores_at_one_signed_instant_are_an_equivocation_sqlite() {
     equivocation_body(&sqlite()).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn two_scores_at_one_signed_instant_are_an_equivocation_postgres() {
-    let Some(s) = postgres("equivocation").await else {
-        return;
-    };
-    equivocation_body(&s).await;
-    drop_store(s).await;
-}
-
 /// A key's own revocation bounds what counts: once the scorer's key states
 /// it is revoked from before the two rows, neither counts (the crate's
 /// `key_end::counts`), so they are no equivocation of the key's holder.
@@ -918,15 +826,6 @@ async fn revoked_body(store: &Store) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_revoked_keys_rows_do_not_accuse_it_sqlite() {
     revoked_body(&sqlite()).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_revoked_keys_rows_do_not_accuse_it_postgres() {
-    let Some(s) = postgres("revoked").await else {
-        return;
-    };
-    revoked_body(&s).await;
-    drop_store(s).await;
 }
 
 // ---- 5. revocations project into federation_revocations --------------------
@@ -1007,15 +906,6 @@ async fn revocation_body(store: &Store) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_revocation_projects_with_its_bound_sqlite() {
     revocation_body(&sqlite()).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_kept_revocation_projects_with_its_bound_postgres() {
-    let Some(s) = postgres("revocation").await else {
-        return;
-    };
-    revocation_body(&s).await;
-    drop_store(s).await;
 }
 
 // ---- 6. the self roster's voids reach a key's ends (Kernel K45) -------------
@@ -1111,26 +1001,8 @@ async fn a_rotation_the_roster_voided_is_no_end_of_the_old_key_sqlite() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rotation_the_roster_voided_is_no_end_of_the_old_key_postgres() {
-    let Some(s) = postgres("void").await else {
-        return;
-    };
-    void_body(&s, true).await;
-    drop_store(s).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn the_same_rotation_unvoided_ends_the_old_key_sqlite() {
     void_body(&sqlite(), false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_same_rotation_unvoided_ends_the_old_key_postgres() {
-    let Some(s) = postgres("unvoid").await else {
-        return;
-    };
-    void_body(&s, false).await;
-    drop_store(s).await;
 }
 
 // ---- 6. the capacity evidence row (CC 3.1.8.1; CIRISServer#931) -------------
@@ -1399,15 +1271,6 @@ async fn the_capacity_producer_refuses_what_the_text_refuses_sqlite() {
     producer_body(&sqlite()).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_capacity_producer_refuses_what_the_text_refuses_postgres() {
-    let Some(s) = postgres("producer").await else {
-        return;
-    };
-    producer_body(&s).await;
-    drop_store(s).await;
-}
-
 async fn evidence_row_body(store: &Store) {
     let (node, agent) = scorer_and(store, 0x91, &["agent"]).await;
     let subject = agent.pen.iss.as_str();
@@ -1485,15 +1348,6 @@ async fn evidence_row_body(store: &Store) {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_evidence_row_lands_and_reads_back_every_member_sqlite() {
     evidence_row_body(&sqlite()).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_evidence_row_lands_and_reads_back_every_member_postgres() {
-    let Some(s) = postgres("evidence_row").await else {
-        return;
-    };
-    evidence_row_body(&s).await;
-    drop_store(s).await;
 }
 
 /// A seated device signs as its person with its own key: it may score
@@ -1609,13 +1463,4 @@ async fn score_door_body(store: &Store) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_strangers_score_names_a_grant_and_is_not_its_own_sqlite() {
     Box::pin(score_door_body(&sqlite())).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_strangers_score_names_a_grant_and_is_not_its_own_postgres() {
-    let Some(s) = postgres("score_door").await else {
-        return;
-    };
-    Box::pin(score_door_body(&s)).await;
-    drop_store(s).await;
 }

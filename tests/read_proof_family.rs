@@ -5,10 +5,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::accord_root::owner_of as accord_owner_of;
 use ciris_persist::ask::audience::owned_nodes;
@@ -77,7 +73,7 @@ fn backend(dsn: &str) -> &'static str {
     if dsn.starts_with("sqlite") {
         "sqlite"
     } else {
-        "postgres"
+        "ceg"
     }
 }
 
@@ -198,17 +194,4 @@ where
 #[test]
 fn sqlite_a_late_proven_voice_out_of_role_is_no_voice() {
     big(|| late_proven_voice_out_of_role("sqlite::memory:"));
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-fn postgres_a_late_proven_voice_out_of_role_is_no_voice() {
-    big(|| async {
-        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        late_proven_voice_out_of_role(&dsn).await;
-        fresh_pg::drop_pg(&base, &name).await;
-    });
 }

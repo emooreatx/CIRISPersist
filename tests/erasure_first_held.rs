@@ -2,7 +2,7 @@
 //! held, also where the row has a second voice by the author's other device.
 //! SQLite and PostgreSQL.
 
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
 
 #[path = "common/erase_scene.rs"]
 mod erase_scene;
@@ -68,7 +68,7 @@ async fn body(dsn_a: &str, dsn_b: &str, dsn_d: &str, dsn_n: &str) {
     let head = RowId::of_statement(&fa).unwrap();
     use ciris_persist::ask::produce::{content_row, ContentFacts};
     use ciris_verify_core::cde::Value;
-    let body = Value::Map(vec![(Value::Text("a".into()), Value::Uint(1))]);
+    let body = Value::Map(vec![(Value::Text("text".into()), Value::Text("a".into()))]);
     let facts = ContentFacts {
         kind: GroupKind::Community,
         group: &founded.group,
@@ -102,6 +102,7 @@ async fn body(dsn_a: &str, dsn_b: &str, dsn_d: &str, dsn_n: &str) {
             asserted_at_ms: 1600,
         },
         &Flag {
+            after: &[],
             item: &item.0,
             author: &b.pen.iss,
             class: "reported",
@@ -118,13 +119,11 @@ async fn body(dsn_a: &str, dsn_b: &str, dsn_d: &str, dsn_n: &str) {
     let proposal = RowId::of_statement(&flag).unwrap();
     let gid = group_id32(&founded.group).expect("group id");
     let dir = n.engine.federation_directory();
-    let sha = hex::encode([0x5Au8; 32]);
     let now = chrono::Utc::now();
     let r = members_action_tombstone(
         dir.as_ref(),
         &gid,
         &proposal,
-        &sha,
         &a.pen.iss,
         now + chrono::Duration::days(1),
     )
@@ -137,7 +136,6 @@ async fn body(dsn_a: &str, dsn_b: &str, dsn_d: &str, dsn_n: &str) {
         dir.as_ref(),
         &gid,
         &proposal,
-        &sha,
         &a.pen.iss,
         now + chrono::Duration::days(4),
     )
@@ -151,32 +149,4 @@ async fn body(dsn_a: &str, dsn_b: &str, dsn_d: &str, dsn_n: &str) {
 async fn a_report_with_a_second_device_voice_has_its_window_from_the_first_holding() {
     let f = |_: &str| "sqlite::memory:".to_string();
     body(&f("a"), &f("b"), &f("d"), &f("n")).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_report_with_a_second_device_voice_has_its_window_from_the_first_holding_on_postgres() {
-    let Some((admin, names, d)) = pg_dbs(1).await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let out = tokio::task::LocalSet::new()
-        .run_until({
-            let d = d.clone();
-            async move {
-                tokio::task::spawn_local(async move {
-                    body(
-                        "sqlite::memory:",
-                        "sqlite::memory:",
-                        "sqlite::memory:",
-                        &d[0],
-                    )
-                    .await
-                })
-                .await
-            }
-        })
-        .await;
-    drop_dbs(&admin, names).await;
-    out.expect("the postgres leg ran");
 }

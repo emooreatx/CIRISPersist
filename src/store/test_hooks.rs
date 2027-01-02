@@ -207,13 +207,6 @@ impl ArmBytesPause for crate::store::sqlite::SqliteBackend {
     }
 }
 
-#[cfg(feature = "postgres")]
-impl ArmBytesPause for crate::store::postgres::PostgresBackend {
-    fn arm_bytes_pause(&self) -> std::sync::Arc<Pause> {
-        self.test_hooks().arm_pause(BYTES_AFTER_TOMBSTONE_PRECHECK)
-    }
-}
-
 /// v62.0.0 (T2-fix8) — arm the pause at [`EVICT_AFTER_RETRACT`] on whichever
 /// backend a generic witness body runs over.
 #[allow(dead_code)]
@@ -224,13 +217,6 @@ pub(crate) trait ArmEvictPause {
 
 #[cfg(feature = "sqlite")]
 impl ArmEvictPause for crate::store::sqlite::SqliteBackend {
-    fn arm_evict_pause(&self) -> std::sync::Arc<Pause> {
-        self.test_hooks().arm_pause(EVICT_AFTER_RETRACT)
-    }
-}
-
-#[cfg(feature = "postgres")]
-impl ArmEvictPause for crate::store::postgres::PostgresBackend {
     fn arm_evict_pause(&self) -> std::sync::Arc<Pause> {
         self.test_hooks().arm_pause(EVICT_AFTER_RETRACT)
     }

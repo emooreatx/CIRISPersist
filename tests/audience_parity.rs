@@ -29,9 +29,8 @@
 #![cfg(all(feature = "sqlite", feature = "test-anchor"))]
 #![allow(unexpected_cfgs)]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#[path = "common/big_stack.rs"]
+mod big_stack;
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::audience::{may_receive_in, AudienceContext, MayReceive};
@@ -601,21 +600,17 @@ fn write(out: &BTreeMap<String, Rounds>) {
     std::fs::write(path, serde_json::to_string_pretty(&v).expect("json")).expect("write");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn the_audience_and_the_seat_answer_as_the_scan_does() {
+#[test]
+fn the_audience_and_the_seat_answer_as_the_scan_does() {
+    big_stack::big(both_databases);
+}
+
+async fn both_databases() {
     let mut out: BTreeMap<String, Rounds> = BTreeMap::new();
     out.insert(
         "sqlite".to_owned(),
         run("sqlite::memory:", "sqlite::memory:").await,
     );
-    #[cfg(feature = "postgres")]
-    match fresh_pg::fresh_pg().await {
-        Some((dsn, base, name)) => {
-            out.insert("postgres".to_owned(), run(&dsn, &dsn).await);
-            fresh_pg::drop_pg(&base, &name).await;
-        }
-        None => eprintln!("postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset"),
-    }
     // Something is served, and something is withheld: a witness over rows
     // nobody may receive proves nothing.
     for (backend, rounds) in &out {

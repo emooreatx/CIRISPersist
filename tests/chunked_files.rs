@@ -29,7 +29,7 @@
 //! SQLite runs in memory; Postgres on `CIRIS_PERSIST_TEST_PG_URL`, skipped
 //! (printed) without it.
 
-#![cfg(all(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::blobs::{self, MayServe, PutOutcome};
@@ -502,7 +502,7 @@ async fn run(dsn: &str, base: u64) {
     );
     // v62.2.0 (V306), v63.4.0 (V316) — a row held before the address column
     // has none: it is given one at the first read.
-    forget_addresses(e, dsn).await;
+    forget_addresses(e).await;
     assert_eq!(
         e.file_blobs_of(&plan.manifest_sha256).await.unwrap(),
         placed(FileBlobKind::Manifest),
@@ -1068,7 +1068,7 @@ async fn run(dsn: &str, base: u64) {
 
 /// Set every held statement's V306 `address` to NULL, as a row held before
 /// the migration has it.
-async fn forget_addresses(e: &Engine, dsn: &str) {
+async fn forget_addresses(e: &Engine) {
     use ciris_persist::engine::BackendDispatch;
     match e.backend() {
         BackendDispatch::Sqlite(b) => b
@@ -1076,16 +1076,9 @@ async fn forget_addresses(e: &Engine, dsn: &str) {
             .await
             .map(|_| ())
             .expect("forget addresses (sqlite)"),
-        BackendDispatch::Postgres(_) => {
-            let (client, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
-                .await
-                .expect("connect");
-            tokio::spawn(conn);
-            client
-                .batch_execute("UPDATE cirislens.ceg_statements SET address = NULL, index_v = 0")
-                .await
-                .expect("forget addresses (postgres)");
-        }
+        // It has no row from before: a statement's address is noted as it is put.
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(_) => {}
     }
 }
 
@@ -1095,34 +1088,6 @@ fn fresh_base() -> u64 {
         .unwrap()
         .as_millis() as u64;
     now - 3_600_000
-}
-
-/// A database of the test's own on `CIRIS_PERSIST_TEST_PG_URL`'s server
-/// (never the shared one: a seat question over every other test's rooms is
-/// not this test's), dropped by [`drop_pg`].
-async fn fresh_pg() -> Option<(String, String, String)> {
-    let base = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok()?;
-    let name = format!("t_{}", uuid::Uuid::new_v4().simple());
-    let (client, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    client
-        .batch_execute(&format!("CREATE DATABASE {name}"))
-        .await
-        .expect("create db");
-    let (head, _) = base.rsplit_once('/').expect("a DSN with a database");
-    Some((format!("{head}/{name}"), base, name))
-}
-
-async fn drop_pg(base: &str, name: &str) {
-    let (client, conn) = tokio_postgres::connect(base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    let _ = client
-        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .await;
 }
 
 /// Run a test body on a big stack: the scenario's one future overflows the
@@ -1151,17 +1116,5 @@ where
 fn chunked_files_sqlite() {
     big(|| async {
         Box::pin(run("sqlite::memory:", fresh_base())).await;
-    });
-}
-
-#[test]
-fn chunked_files_postgres() {
-    big(|| async {
-        let Some((dsn, base, name)) = fresh_pg().await else {
-            eprintln!("chunked_files_postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        Box::pin(run(&dsn, fresh_base())).await;
-        drop_pg(&base, &name).await;
     });
 }

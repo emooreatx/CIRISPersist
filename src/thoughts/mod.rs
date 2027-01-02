@@ -35,8 +35,6 @@
 //!   `thoughts_invalid_argument`, `thoughts_not_found`,
 //!   `thoughts_conflict`, `thoughts_backend`, `thoughts_internal`.
 
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod service;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

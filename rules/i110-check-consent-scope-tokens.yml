@@ -10,6 +10,5 @@ rule:
     regex: '(^|::|\.)check_consent_scope_tokens$'
 files:
   - src/store/sqlite.rs
-  - src/store/postgres.rs
   - src/federation/admission.rs
   - src/federation/attestation_admit.rs

@@ -5,10 +5,7 @@
 //! answer to the issue's question: a later observation of the same target sits
 //! BESIDE the earlier one. On sqlite, and on postgres when
 //! `CIRIS_PERSIST_TEST_PG_URL` is set.
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(feature = "sqlite")]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
@@ -336,17 +333,4 @@ async fn run(dsn: &str, seed: [u8; 32]) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_reachability_observation_lands_reads_back_and_sits_beside_the_earlier_one() {
     run("sqlite::memory:", [0x6B; 32]).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_reachability_observation_lands_reads_back_and_sits_beside_the_earlier_one() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&uuid::Uuid::new_v4().as_bytes().repeat(2));
-    run(&dsn, seed).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

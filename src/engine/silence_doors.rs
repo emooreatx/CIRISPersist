@@ -27,8 +27,8 @@ macro_rules! on_backend {
                 let $b = arc.as_ref();
                 $e
             }
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(arc) => {
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(arc) => {
                 let $b = arc.as_ref();
                 $e
             }

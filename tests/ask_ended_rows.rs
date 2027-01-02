@@ -379,29 +379,9 @@ async fn sqlite_a_removed_devices_old_row_counts_where_the_removal_reaches_it() 
     ended_rows_body("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_removed_devices_old_row_counts_where_the_removal_reaches_it() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    ended_rows_body(&dsn).await;
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_an_owner_device_removed_since_is_still_its_person() {
     owner_device_removed_body("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_an_owner_device_removed_since_is_still_its_person() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    owner_device_removed_body(&dsn).await;
 }
 
 /// The person's list is {P, dA, gone}: P its own first key, `gone` a second
@@ -470,17 +450,6 @@ async fn node_of_a_removed_device_body(dsn: &str, named: bool) {
 async fn sqlite_the_node_of_a_removed_device_stays_where_its_binding_is_named() {
     node_of_a_removed_device_body("sqlite::memory:", true).await;
     node_of_a_removed_device_body("sqlite::memory:", false).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_the_node_of_a_removed_device_stays_where_its_binding_is_named() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    node_of_a_removed_device_body(&dsn, true).await;
-    node_of_a_removed_device_body(&dsn, false).await;
 }
 
 /// A device's own `key:revocation` that does not reach a row it signed in its
@@ -621,26 +590,6 @@ async fn sqlite_a_bound_node_is_not_the_person() {
     bound_node_is_not_the_person_body("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_keys_own_revocation_that_does_not_reach_a_row() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    own_revocation_body(&dsn).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_bound_node_is_not_the_person() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    bound_node_is_not_the_person_body(&dsn).await;
-}
-
 /// The variant that gets past the door: the node key signs under its OWN name
 /// (`iss` = the node key) and its end names the row. The row counts for the
 /// node itself or for no one, never for the person.
@@ -699,16 +648,6 @@ async fn bound_node_under_its_own_name_body(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_bound_node_under_its_own_name_is_not_the_person() {
     bound_node_under_its_own_name_body("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_bound_node_under_its_own_name_is_not_the_person() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    bound_node_under_its_own_name_body(&dsn).await;
 }
 
 /// One file, two devices of one person: the second device replaces a file the
@@ -860,14 +799,4 @@ async fn file_versions_body(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_persons_second_device_replaces_a_file() {
     file_versions_body("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_persons_second_device_replaces_a_file() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    file_versions_body(&dsn).await;
 }

@@ -120,20 +120,6 @@ const RAW: &[(&str, &str)] = &[
 /// `(file under src/, raw spelling, count, reason)`. A review event to add.
 const VETTED: &[(&str, &str, usize, &str)] = &[
     (
-        "store/postgres.rs",
-        "tokio::time::timeout",
-        1,
-        "checkout_bounded's running-copy arm (#1231): postgres is host-only, and the arm \
-         must use the RUNNING copy's tokio, never a seam a foreign copy could walk",
-    ),
-    (
-        "store/postgres_runtime_connect.rs",
-        "tokio::time::sleep",
-        2,
-        "the #1231 persist-runtime timer: persist's own tokio, reached through a vtable \
-         persist's .so built; postgres is host-only",
-    ),
-    (
         "store/test_backend.rs",
         ".block_on(",
         1,
@@ -141,10 +127,10 @@ const VETTED: &[(&str, &str, usize, &str)] = &[
          runtime, never on a node path",
     ),
     (
-        "store/postgres.rs",
-        "cfg(unix)",
+        "store/moving/look.rs",
+        "cfg(windows)",
         1,
-        "tokio-postgres' `Host::Unix` socket DSN exists only on unix; postgres is host-only",
+        "how SQLite reads the drive in a `file:` address; the move reads a file of SQLite, which a guest has not",
     ),
     (
         "store/sqlite_conn_model.rs",
@@ -594,7 +580,7 @@ fn i1856_the_manifest_keeps_host_crates_off_the_node() {
             .find(|l| l.split('=').next().is_some_and(|k| k.trim() == name))
             .unwrap_or_else(|| panic!("I1856: no `{name}` feature"))
     };
-    for implied in ["postgres", "_pyffi"] {
+    for implied in ["_pyffi"] {
         assert!(
             feature_line(implied).contains("\"host\""),
             "I1856: `{implied}` must imply `host`"

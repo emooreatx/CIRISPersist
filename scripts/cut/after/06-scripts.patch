@@ -1,0 +1,931 @@
+# Why the tool cannot do this: shell and Python tools that start a PostgreSQL server or pass postgres as a feature name; text, not a cfg.
+diff --git a/.config/nextest.toml b/.config/nextest.toml
+index 7f857f9..3cd024c 100644
+--- a/.config/nextest.toml
++++ b/.config/nextest.toml
+@@ -28,84 +28,11 @@ slow-timeout = { period = "60s", terminate-after = 6 }
+ # not just the first. Mirrors the `--no-fail-fast` we pass on the CLI.
+ fail-fast = false
+ 
+-# v3.5.1 (CIRISPersist#128) — PG test serialization.
+-#
+-# Why: 175+ tests carry `#[serial_test::serial(postgres)]`, but that
+-# crate only serializes WITHIN a process. Nextest spawns one process
+-# per test by default, so the serial annotation does nothing across
+-# the process boundary. Multiple PG tests then race on the single
+-# shared `CIRIS_PERSIST_TEST_PG_URL` database, producing intermittent
+-# FK violations / row-conflicts / cleanup races that vary per run.
+-# Confirmed by a 5-run gauntlet at v3.5.0: each run failed on a
+-# different test (pg_backfill_mixed_and_idempotent, sweeper_evicts_
+-# lowest_score_first_pg, maintenance_pg_maintain_umbrella_runs_all,
+-# pg_lookup_trust_grant_exact_and_wildcard). All passed cleanly with
+-# `--test-threads=1`.
+-#
+-# The right fix is structural: declare a `postgres` test group with
+-# `max-threads = 1`, bind every PG-touching test to it, let non-PG
+-# tests keep their parallelism. Honors the user directive
+-# [feedback_hundred_percent_green] without paying the
+-# `--test-threads=1` global tax.
+-#
+-# Binding is by test-path filter — anything matching the listed module
+-# paths goes into the group. Mirrors the existing serial_test
+-# annotation distribution (src/store/postgres.rs, src/secrets/postgres.rs,
+-# src/cirisnode/postgres.rs, src/sequence/postgres.rs,
+-# src/continuity_awareness/postgres.rs, src/graph/postgres.rs,
+-# src/maintenance/postgres.rs, src/federation/{emit,backfill,read}.rs,
+-# plus pg_*_pg test-name pattern across the substrate modules).
+-# 2026-09-22 (CIRISPersist#879) — the cap above was written when every PG test
+-# shared ONE database. Since v42.1.0 `test_pg::dsn()` hands each test
+-# PROCESS its own database — a file-level `CREATE DATABASE … TEMPLATE` copy
+-# of the migrated template (~50 ms), reaped by PID — so the tests no longer
+-# share state and the serialization was only cost: the expensive certify
+-# legs ran at ~40% thread efficiency (CIRISPersist#879, measured). The
+-# group is kept as a CONNECTION budget, not an isolation device: each test
+-# process opens its own deadpool (default max_size = cpus×4, lazily filled)
+-# against a cluster with `max_connections = 400`; sixteen concurrent PG test
+-# processes stay well inside it. The `#[serial_test::serial(postgres)]`
+-# markers in the tree are inert under nextest (an in-process lock, one
+-# process per test). v54.1.0 (#1003): they still hold under `cargo test`, where
+-# `test_pg::dsn()` gives every test of the one process the same database; the
+-# 49 on tests that own their database or touch none are gone, and
+-# rules/serial-keys.yml lists every remaining key with its reason.
+-[test-groups.postgres]
+-max-threads = 16
+-
+-[[profile.default.overrides]]
+-# v3.5.2 (CIRISPersist#128) — `serial_test`'s `#[serial(postgres)]` only
+-# serializes within a process; nextest spawns one process per test, so the
+-# annotation is a no-op across the process boundary. A test-group's
+-# max-threads IS the cross-process serializer.
+-filter = 'test(/_pg$/) + test(/_postgres$/) + test(/::pg_/) + test(/postgres_tests::/) + test(/::postgres::/)'
+-test-group = "postgres"
+-
+-# 2026-09-22 (CIRISPersist#879) — the TEN tests that genuinely share ONE
+-# database. The `tests/*.rs` integration binaries read
+-# `CIRIS_PERSIST_TEST_PG_URL` directly, because `test_pg` (the per-test
+-# database provisioner) is a private module of the lib and no integration
+-# test can reach it. They mutate global state in that one database — schema
+-# objects and whole-corpus counts — so they serialize against each other, exactly as the whole PG
+-# suite used to. Lifting the `postgres` cap to 16 raised the concurrency
+-# around them and three went red on precisely this sharing (`db error` from
+-# a torn-down connection): the honest split is that these ten share and the
+-# other 508 do not. Making `test_pg` reachable from an integration test
+-# would let these go wide too — tracked on #879.
+-[test-groups.postgres-shared]
+-max-threads = 1
+-
+-[[profile.default.overrides]]
+-filter = 'binary(/^(dedup_shard|accord_holder_real_custody|qa_harness|wholeness_witness|trace_hybrid_hard_cut|aggregation_tier|fountain_content)$/) and test(/^postgres_/)'
+-test-group = "postgres-shared"
+-
+ # v22.0.0 (CIRISPersist#543) — THE SUBSTRATE GAUNTLET NEEDS A LONGER LEASH.
+ #
+ # `src/federation/substrate_machine.rs` runs stateful proptests over
+ # {op sequences} × {families} × {backends}. Locally the memory+sqlite
+-# differential takes ~60-90s and the three-way postgres arm ~80s against a
+-# local container. CI runners are slower and the pg arm talks to a service
+-# container, so the default `terminate-after = 6` (six 60s warnings, then
++# differential takes ~60-90s. CI runners are slower, so the default `terminate-after = 6` (six 60s warnings, then
+ # SIGKILL) is uncomfortably close to a legitimate run — and a SIGKILL here
+ # reads in the log exactly like the hangs this file exists to catch, so a
+ # false kill would be actively misleading.
+@@ -234,7 +161,7 @@ fail-fast = false
+ # GitHub runners with `--profile lib-lane`; its summary job merges the junit
+ # files into one page. A profile of its own so the default profile writes no
+ # junit file. Everything else is inherited from `profile.default`, including
+-# its overrides (the postgres test-group, the substrate_machine leash).
++# its overrides (the substrate_machine leash).
+ [profile.lib-lane]
+ fail-fast = false
+ 
+diff --git a/scripts/bump_version.sh b/scripts/bump_version.sh
+index aa7013c..8b29d80 100755
+--- a/scripts/bump_version.sh
++++ b/scripts/bump_version.sh
+@@ -97,7 +97,7 @@ fi
+ # rebuilding from scratch. Quiet so we don't drown the script
+ # output in compile noise.
+ echo "Refreshing Cargo.lock via cargo check..."
+-cargo check --quiet --features postgres,pyo3 2>&1 | tail -3
++cargo check --quiet --features pyo3-sqlite 2>&1 | tail -3
+ 
+ # ── Next steps ────────────────────────────────────────────────
+ cat <<EOF
+diff --git a/scripts/certify.sh b/scripts/certify.sh
+index 4765d26..376c78e 100755
+--- a/scripts/certify.sh
++++ b/scripts/certify.sh
+@@ -189,7 +189,7 @@ LEGS="core cirisaudit secrets cirisgraph telemetry rest test-anchor"
+ AXES="cirisaudit secrets cirisgraph telemetry"
+ AXIS_KEYS=""
+ for _a in $AXES; do
+-    AXIS_KEYS="$AXIS_KEYS axis-${_a}-none axis-${_a}-sqlite axis-${_a}-pg"
++    AXIS_KEYS="$AXIS_KEYS axis-${_a}-none axis-${_a}-sqlite"
+ done
+ # v35.0.0 (CIRISPersist#669/#710) — `python` is the leg that runs the ARTIFACT
+ # USERS INSTALL: a maturin dev-wheel built with the feature line DERIVED from
+@@ -226,7 +226,6 @@ export RUSTFLAGS="$CI_RUSTFLAGS"
+ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
+ 
+ feature_csv() { ci_feature_csv "$1"; }
+-needs_pg() { python3 scripts/ci_feature_matrix.py set "$1" | grep -qw postgres; }
+ 
+ # The ONE place a leg's cargo invocation is spelled. `full` runs it,
+ # `prebuild` runs it with `--no-run`, `fingerprint` prints it — so the units
+@@ -407,7 +406,7 @@ mkdir -p "$(dirname "$LOG_DIR")"
+ exec 8>"$LOG_DIR.lock" || { echo "REFUSING: cannot create $LOG_DIR.lock" >&2; exit 2; }
+ if ! flock -n 8; then
+     echo "REFUSING: another certify.sh holds $LOG_DIR.lock." >&2
+-    echo "  Two runs on one machine share a postgres cluster, a target-dir lock, and 32 cores." >&2
++    echo "  Two runs on one machine share a target-dir lock, and 32 cores." >&2
+     echo "  Whatever the second one reports will be about the first one." >&2
+     exit 2
+ fi
+@@ -445,7 +444,7 @@ if [ -n "$STRAY" ]; then
+     if [ "$STRAY_SAME" -eq 1 ]; then
+         echo "  Builds would serialise on the target-dir lock and every timing here would be fiction." >&2
+     else
+-        echo "  Nothing contends on our target dir, but 32 cores and one postgres cluster are" >&2
++        echo "  Nothing contends on our target dir, but 32 cores are" >&2
+         echo "  shared — which is exactly how a suite once went red for a reason that was not" >&2
+         echo "  in the tree. Waiting costs less than the run you would have to discard." >&2
+     fi
+@@ -667,7 +666,6 @@ run_bg pyo3sqlite cargo check --no-default-features --features "pyo3-sqlite sqli
+ for _axis in $AXES; do
+   run_bg "axis-${_axis}-none"   cargo check --all-targets --no-default-features --features "$_axis"
+   run_bg "axis-${_axis}-sqlite" cargo check --all-targets --no-default-features --features "$_axis sqlite"
+-  run_bg "axis-${_axis}-pg"     cargo check --all-targets --no-default-features --features "$_axis postgres"
+ done
+ wait
+ # v32.0.0 (#694) — `dirdouble` and the axis sweep join the fast gates. They ran
+@@ -728,21 +726,6 @@ if [ "$fast_fail" -ne 0 ] || [ "$fast_infra" -ne 0 ]; then
+     echo "SCRIPT_EXIT=1"; exit 1
+ fi
+ 
+-# ── warm the postgres template SERIALLY (see note 2) ─────────────────────
+-warm_template() {
+-    echo
+-    echo "=== warming the postgres template (serial, on purpose) ==="
+-    local log="$LOG_DIR/template-warm.log" rc
+-    scripts/pg_test_db.sh -- cargo nextest run --features postgres,sqlite \
+-        -E 'test(hard_case_third_party_conferral_parity_postgres_607)' >"$log" 2>&1
+-    rc=$?
+-    echo "  template warm exit=$rc  (a red here is a real red — it ran a real test)"
+-    if [ "$rc" -ne 0 ]; then
+-        echo "STOPPED — template warm-up failed. Logs: $log"
+-        tail -30 "$log"; echo "SCRIPT_EXIT=1"; exit 1
+-    fi
+-}
+-
+ # Both clippy invocations CI's lint job runs. Every tier calls this one
+ # function, so `prebuild` warms exactly what `full` and `quick` check.
+ # v53.1.2 — CI's lint job ALSO runs --all-features: it compiles the test-anchor
+@@ -879,17 +862,11 @@ if [ "$MODE" != "full" ]; then
+     CSV="$(feature_csv "$FOCUS_LEG")" || {
+         echo "REFUSING: empty feature set for '$FOCUS_LEG' — a leg that tests nothing cannot pass." >&2
+         echo "SCRIPT_EXIT=2"; exit 2; }
+-    needs_pg "$FOCUS_LEG" && warm_template
+-
+     if [ -n "$FOCUS_FILTER" ]; then
+         echo
+         echo "=== targeted: $FOCUS_FILTER (fast feedback only — NOT the verdict) ==="
+         FLOG="$LOG_DIR/focus-filter.log"
+-        if needs_pg "$FOCUS_LEG"; then
+-            scripts/pg_test_db.sh -- cargo nextest run --features "$CSV" -E "$FOCUS_FILTER" >"$FLOG" 2>&1
+-        else
+-            cargo nextest run --features "$CSV" -E "$FOCUS_FILTER" >"$FLOG" 2>&1
+-        fi
++        cargo nextest run --features "$CSV" -E "$FOCUS_FILTER" >"$FLOG" 2>&1
+         frc=$?
+         NRUN="$(grep -oE '[0-9]+ tests run' "$FLOG" | tail -1 | tr -dc '0-9')"
+         echo "  exit=$frc  ${NRUN:-0} tests matched"
+@@ -906,12 +883,7 @@ if [ "$MODE" != "full" ]; then
+     echo
+     echo "=== $FOCUS_LEG — ENTIRE suite (this is the verdict) ==="
+     LLOG="$LOG_DIR/$FOCUS_LEG.log"; T0=$(date +%s)
+-    if needs_pg "$FOCUS_LEG"; then
+-        scripts/pg_test_db.sh -- env NEXTEST_TEST_THREADS="$(ci_single_leg_threads)" \
+-            cargo nextest run --features "$CSV" >"$LLOG" 2>&1
+-    else
+-        NEXTEST_TEST_THREADS="$(ci_single_leg_threads)" cargo nextest run --features "$CSV" >"$LLOG" 2>&1
+-    fi
++    NEXTEST_TEST_THREADS="$(ci_single_leg_threads)" cargo nextest run --features "$CSV" >"$LLOG" 2>&1
+     lrc=$?; T1=$(date +%s)
+     echo "  exit=$lrc  $(( T1 - T0 ))s  $(grep -oE '[0-9]+ tests run: [0-9]+ passed' "$LLOG" | tail -1)"
+     if [ "$lrc" -ne 0 ]; then
+@@ -929,7 +901,6 @@ fi
+ # ═════════════════════════════════════════════════════════════════════════
+ # TIER: full
+ # ═════════════════════════════════════════════════════════════════════════
+-warm_template
+ 
+ : > "$LOG_DIR/queue"
+ # v35.0.0 (#669) — `python` queues FIRST: its release-profile wheel build is
+@@ -959,11 +930,7 @@ run_job() {
+             leg_cmd "$name" || {
+                 echo "EMPTY or underivable feature set for '$name' — refusing to run a leg that tests nothing" >"$log"
+                 echo 1 >"$LOG_DIR/$name.rc"; return; }
+-            if [ "$name" != default ] && needs_pg "$name"; then
+-                scripts/pg_test_db.sh -- env NEXTEST_TEST_THREADS="$PER_LANE" "${LEG_CMD[@]}" >"$log" 2>&1
+-            else
+-                NEXTEST_TEST_THREADS="$PER_LANE" "${LEG_CMD[@]}" >"$log" 2>&1
+-            fi
++            NEXTEST_TEST_THREADS="$PER_LANE" "${LEG_CMD[@]}" >"$log" 2>&1
+             ;;
+     esac
+     rc=$?; t1=$(date +%s)
+diff --git a/scripts/coverage.sh b/scripts/coverage.sh
+index 6098aed..0f95e70 100755
+--- a/scripts/coverage.sh
++++ b/scripts/coverage.sh
+@@ -26,8 +26,7 @@
+ # A REPORT: exit 0 when a report was written, whatever the percentage — even
+ # when tests failed (the failures are in the log; certify is the test gate).
+ # Exit 1 when no report could be produced (tool missing, build broken); exit 2
+-# on usage. A postgres set runs through scripts/pg_test_db.sh (a fresh,
+-# single-use database), so the postgres witnesses run rather than skip.
++# on usage.
+ #
+ # COST. A full leg under instrumentation is a full certify leg plus ~30-50%.
+ # Run it on CI (reports.yml, weekly) or on a machine with nothing else
+@@ -64,11 +63,7 @@ echo "coverage: set '$name' = --features $csv${*:+  nextest: $*}"
+ # Its own target dir (target/llvm-cov-target, cargo-llvm-cov's default):
+ # instrumented objects never mix with certify's.
+ run=(cargo llvm-cov nextest --no-report --no-default-features --features "$csv" --no-fail-fast "$@")
+-if grep -qw postgres <<<"$feats"; then
+-    scripts/pg_test_db.sh -- "${run[@]}" 2>&1 | tee "$out/run.log"
+-else
+-    "${run[@]}" 2>&1 | tee "$out/run.log"
+-fi
++"${run[@]}" 2>&1 | tee "$out/run.log"
+ test_rc=${PIPESTATUS[0]}
+ 
+ cargo llvm-cov report --lcov --output-path "$out/lcov.info" >/dev/null 2>"$out/report.err" \
+diff --git a/scripts/mutants.sh b/scripts/mutants.sh
+index 237f530..801c098 100755
+--- a/scripts/mutants.sh
++++ b/scripts/mutants.sh
+@@ -33,9 +33,7 @@
+ #                         is interrupted and the matrix is written from what
+ #                         finished, marked "complete": false.
+ #   MUTANTS_FEATURES      cargo features (default: the scope's `features:` line,
+-#                         else postgres,sqlite). The
+-#                         postgres witnesses need a DSN: the run goes through
+-#                         scripts/pg_test_db.sh when the feature is on.
++#                         else sqlite).
+ #   MUTANTS_JOBS          parallel mutants (cargo-mutants -j; default 1). Each
+ #                         job is a full build of the crate; mind the RAM.
+ #   MUTANTS_SHARD         k/n (0-based k): run only cargo-mutants' k-th slice
+@@ -66,7 +64,7 @@ BUDGET="${MUTANTS_BUDGET_SECS:-7200}"
+ # v60.0.0 — a scope may name its own features (`features:`); MUTANTS_FEATURES
+ # still wins.
+ scope_features="$(python3 scripts/mutants_matrix.py features "$scope")" || exit 2
+-FEATURES="${MUTANTS_FEATURES:-${scope_features:-postgres,sqlite}}"
++FEATURES="${MUTANTS_FEATURES:-${scope_features:-sqlite}}"
+ JOBS="${MUTANTS_JOBS:-1}"
+ SHARD="${MUTANTS_SHARD:-}"
+ ALLOW="${MUTANTS_ALLOW:-scripts/mutants/allowed_survivors.txt}"
+@@ -90,14 +88,6 @@ ABS_OUT="$(cd "$OUT" && pwd)"
+ 
+ filter="$(python3 scripts/mutants_matrix.py tests "$scope")" || exit 2
+ 
+-# A postgres witness without a DSN returns before its first assertion and
+-# passes in 0.00s: it would kill nothing and be reported "unvalidated" for a
+-# reason that is not the witness's. Give it a database.
+-pg=()
+-case ",$FEATURES," in
+-    *,postgres,*) pg=(scripts/pg_test_db.sh --) ;;
+-esac
+-
+ start=$(date +%s)
+ case "$tool" in
+     cargo-mutants)
+@@ -134,7 +124,7 @@ case "$tool" in
+         # nightly run's 16 s baseline), so its floor is pinned here, not left
+         # to the tool's default.
+         CARGO_INCREMENTAL=1 timeout --signal=INT --kill-after=120 "$BUDGET" \
+-            "${pg[@]}" cargo mutants --test-tool nextest --features "$FEATURES" \
++            cargo mutants --test-tool nextest --features "$FEATURES" \
+             --minimum-test-timeout 300 \
+             --cargo-arg=--lib \
+             --jobs "$JOBS" --no-shuffle --output "$ABS_OUT" "${sel[@]}" "${shard_args[@]}" \
+@@ -151,7 +141,7 @@ case "$tool" in
+         # filter); the scope's `tests:` line is applied when the matrix is
+         # read. -d 10: its reachability depth from each test.
+         timeout --signal=INT --kill-after=120 "$BUDGET" \
+-            "${pg[@]}" cargo mutest run --lib --features "$FEATURES" -d 10 \
++            cargo mutest run --lib --features "$FEATURES" -d 10 \
+             --filter-mutations "$sel" --exhaustive \
+             --metadata-out-root-dir "$ABS_OUT/json" \
+             </dev/null >"$OUT/tool.log" 2>&1
+diff --git a/scripts/mutants_diff.sh b/scripts/mutants_diff.sh
+index f2537b3..9b52a90 100755
+--- a/scripts/mutants_diff.sh
++++ b/scripts/mutants_diff.sh
+@@ -27,8 +27,7 @@
+ #                             run is interrupted and the summary says
+ #                             INCOMPLETE with what finished.
+ #   MUTANTS_DIFF_FEATURES     extra cargo features (comma or space separated).
+-#                             The default is .cargo/mutants.toml's `sqlite`; a
+-#                             set with `postgres` runs via scripts/pg_test_db.sh.
++#                             The default is .cargo/mutants.toml's `sqlite`.
+ #   MUTANTS_DIFF_JOBS         cargo-mutants -j (default 1; each job is a full
+ #                             crate build — mind the RAM).
+ set -uo pipefail
+@@ -86,10 +85,8 @@ if [ ! -s "$out/scope.diff" ]; then
+ fi
+ 
+ feat_args=()
+-pg=()
+ if [ -n "${MUTANTS_DIFF_FEATURES:-}" ]; then
+     feat_args=(--features "$(tr ' ' ',' <<<"$MUTANTS_DIFF_FEATURES")")
+-    grep -qw postgres <<<"$MUTANTS_DIFF_FEATURES" && pg=(scripts/pg_test_db.sh --)
+ fi
+ sel=(--in-diff "$out/scope.diff" "${feat_args[@]}" "$@")
+ 
+@@ -105,7 +102,7 @@ fi
+ budget="${MUTANTS_DIFF_BUDGET_SECS:-3600}"
+ t0=$(date +%s)
+ CARGO_INCREMENTAL=1 timeout --signal=INT --kill-after=120 "$budget" \
+-    "${pg[@]}" cargo mutants --test-tool nextest -j "${MUTANTS_DIFF_JOBS:-1}" --no-shuffle \
++    cargo mutants --test-tool nextest -j "${MUTANTS_DIFF_JOBS:-1}" --no-shuffle \
+     --output "$out" "${sel[@]}" </dev/null >"$out/run.log" 2>&1
+ rc=$?
+ secs=$(( $(date +%s) - t0 ))
+diff --git a/scripts/pg_test_db.sh b/scripts/pg_test_db.sh
+deleted file mode 100755
+index ee618a1..0000000
+--- a/scripts/pg_test_db.sh
++++ /dev/null
+@@ -1,143 +0,0 @@
+-#!/usr/bin/env bash
+-# pg_test_db.sh — run a command against a FRESH, SINGLE-USE Postgres database,
+-# and refuse to run against one somebody else is already using.
+-#
+-# ── WHY ──────────────────────────────────────────────────────────────────
+-# Concurrent agents sharing one test database produce reds that belong to
+-# nobody's change. Two mechanisms, both measured in this repo:
+-#
+-#   * Row accumulation. Several tests assert on GLOBAL counts — e.g.
+-#     `tightening_supersedes_and_is_idempotent_postgres` asserts exactly 3
+-#     rows carry a value. A second suite's rows make it 6. It also means
+-#     these tests are not re-runnable against a database they already ran on.
+-#   * Destructive DDL. `av26_concurrent_boot_advisory_lock` used to
+-#     `DROP SCHEMA cirislens CASCADE` here; every other PG test on that
+-#     database then reported "relation cirislens.* does not exist"
+-#     (CIRISPersist#128). It boots in a database of its own since v61.0.1.
+-#
+-# Measured, two concurrent copies of the same 4-test suite, 6 iterations:
+-#     one shared database  -> 6/6 iterations RED
+-#     separate fresh DBs   -> 0/6 iterations RED
+-# Same tests, same load, same concurrency. The database is the whole variable.
+-#
+-# NOT the cause, though it is often blamed: the migration advisory lock.
+-# PostgreSQL advisory locks include MyDatabaseId in the lock tag, so they are
+-# PER-DATABASE, not cluster-wide. Two suites on two databases cannot contend
+-# on `pg_advisory_lock` no matter what key they use. Verified directly: with a
+-# holder on database A, a contender on A gets `f` and a contender on B gets
+-# `t`. Namespacing those lock keys would change nothing.
+-#
+-# ── USE ──────────────────────────────────────────────────────────────────
+-#   scripts/pg_test_db.sh -- cargo nextest run --features postgres,sqlite
+-#   scripts/pg_test_db.sh -- cargo nextest run --features postgres,sqlite \
+-#                              -E 'test(/_postgres$/)'
+-#   scripts/pg_test_db.sh --keep -- cargo nextest run ...   # leave DB for triage
+-#   scripts/pg_test_db.sh --check                           # just audit the server
+-#
+-# The command's exit code is propagated EXACTLY — this script never turns a
+-# failing test run into a passing one, and never reports its own success.
+-#
+-# Admin DSN comes from CIRIS_PERSIST_PG_ADMIN_URL, else the ciris-plainpg
+-# container's usual local shape.
+-
+-set -uo pipefail
+-
+-ADMIN_URL="${CIRIS_PERSIST_PG_ADMIN_URL:-postgres://ciris:pw@localhost:5435/ciris}"
+-KEEP=0
+-CHECK_ONLY=0
+-
+-while [ $# -gt 0 ]; do
+-    case "$1" in
+-        --keep)   KEEP=1; shift ;;
+-        --check)  CHECK_ONLY=1; shift ;;
+-        --admin)  ADMIN_URL="${2:-}"; shift 2 ;;
+-        --)       shift; break ;;
+-        -h|--help) sed -n '2,45p' "$0"; exit 0 ;;
+-        *) echo "unknown argument: $1 (try --help)" >&2; exit 2 ;;
+-    esac
+-done
+-
+-if ! command -v psql >/dev/null 2>&1; then
+-    PSQL() { docker exec -i ciris-plainpg psql "$@"; }
+-    if ! docker exec ciris-plainpg true >/dev/null 2>&1; then
+-        echo "need either psql on PATH or a running ciris-plainpg container" >&2
+-        exit 2
+-    fi
+-    ADMIN_ARGS=(-U ciris -d ciris)
+-else
+-    PSQL() { psql "$@"; }
+-    ADMIN_ARGS=("$ADMIN_URL")
+-fi
+-
+-admin_q() { PSQL "${ADMIN_ARGS[@]}" -tAc "$1"; }
+-
+-# ── audit: who is on which test database right now ───────────────────────
+-if [ "$CHECK_ONLY" -eq 1 ]; then
+-    echo "backends per database:"
+-    PSQL "${ADMIN_ARGS[@]}" -c \
+-      "SELECT datname, count(*) AS backends, min(backend_start) AS oldest
+-         FROM pg_stat_activity WHERE datname IS NOT NULL
+-        GROUP BY datname ORDER BY 2 DESC;"
+-    exit 0
+-fi
+-
+-if [ $# -eq 0 ]; then
+-    echo "nothing to run. Usage: scripts/pg_test_db.sh -- <command...>" >&2
+-    exit 2
+-fi
+-
+-# ── provision ────────────────────────────────────────────────────────────
+-# Lowercase by construction: PostgreSQL folds unquoted identifiers to lower
+-# case on CREATE, but a DSN path is case-sensitive, so a mixed-case name
+-# creates `foo_x` and then fails to connect to `fooX` with SQLSTATE 3D000.
+-DB="ciris_test_$(id -u)_$$_$(date +%s)"
+-DB="$(printf '%s' "$DB" | tr '[:upper:]' '[:lower:]')"
+-
+-if [ -n "$(admin_q "SELECT 1 FROM pg_database WHERE datname='$DB'")" ]; then
+-    echo "refusing: database $DB already exists" >&2
+-    exit 2
+-fi
+-
+-if ! admin_q "CREATE DATABASE $DB" >/dev/null; then
+-    echo "could not create $DB" >&2
+-    exit 2
+-fi
+-echo "pg_test_db: provisioned $DB"
+-
+-cleanup() {
+-    if [ "$KEEP" -eq 1 ]; then
+-        echo "pg_test_db: KEEPING $DB (drop it yourself when done triaging)"
+-        return
+-    fi
+-    admin_q "DROP DATABASE IF EXISTS $DB WITH (FORCE)" >/dev/null 2>&1
+-    echo "pg_test_db: dropped $DB"
+-}
+-trap cleanup EXIT
+-
+-# ── the sharing guard ────────────────────────────────────────────────────
+-# If the caller already had CIRIS_PERSIST_TEST_PG_URL pointing somewhere with
+-# live backends, they were one command away from the exact failure this script
+-# exists to prevent. Name it now, while it is still a warning rather than an
+-# assertion failure in somebody else's diff.
+-if [ -n "${CIRIS_PERSIST_TEST_PG_URL:-}" ]; then
+-    PRIOR_DB="${CIRIS_PERSIST_TEST_PG_URL##*/}"
+-    PRIOR_DB="${PRIOR_DB%%\?*}"
+-    OCCUPANTS="$(admin_q "SELECT count(*) FROM pg_stat_activity WHERE datname='$PRIOR_DB'")"
+-    if [ "${OCCUPANTS:-0}" -gt 0 ] 2>/dev/null; then
+-        echo "pg_test_db: NOTE — the inherited CIRIS_PERSIST_TEST_PG_URL pointed at" >&2
+-        echo "  '$PRIOR_DB', which has ${OCCUPANTS} live backend(s). Running the suite" >&2
+-        echo "  there would have shared a database with another occupant, which reds" >&2
+-        echo "  global-count assertions. Overriding" >&2
+-        echo "  it with the fresh single-use database below." >&2
+-    fi
+-fi
+-
+-HOST_PART="${ADMIN_URL%/*}"
+-export CIRIS_PERSIST_TEST_PG_URL="$HOST_PART/$DB"
+-echo "pg_test_db: CIRIS_PERSIST_TEST_PG_URL=$CIRIS_PERSIST_TEST_PG_URL"
+-
+-"$@"
+-RC=$?
+-
+-echo "pg_test_db: command exited $RC"
+-exit "$RC"
+diff --git a/scripts/pg_tune_test_cluster.sh b/scripts/pg_tune_test_cluster.sh
+deleted file mode 100755
+index d2b8f05..0000000
+--- a/scripts/pg_tune_test_cluster.sh
++++ /dev/null
+@@ -1,260 +0,0 @@
+-#!/usr/bin/env bash
+-# Tune the LOCAL TEST postgres cluster for throughput by trading away crash
+-# safety — which a test cluster does not need and pays for on every commit.
+-#
+-# ── WHY THIS EXISTS ──────────────────────────────────────────────────────
+-# On a STOCK cluster the local suite is not CPU-bound, and the proof is that
+-# lane tuning does nothing: 1443s at 8 lanes x 4 threads vs 1437s at 5 x 4 — one
+-# asks for 32 test threads, the other 20, on 32 cores. Work that is CPU-bound
+-# cannot tie like that. Two rounds of lane tuning bought 0.4%.
+-#
+-# The database was the constraint the whole time, and it was HIDING the CPU one.
+-# After this script runs, the same comparison is 731s vs 917s — the lanes become
+-# a real 20% lever, and --recreate-tmpfs takes it to 643s. Fix what binds first;
+-# tuning parallelism against a saturated dependency just measures the dependency.
+-#
+-#     stock 1443s  ->  tuned 731s  ->  tuned + tmpfs 643s   (24m03s -> 10m43s)
+-#
+-# What the suite actually does is hammer postgres: ~19,300 tests, most of them
+-# writing rows through the real admission path. The cluster was running every
+-# production durability default — fsync on, synchronous_commit on,
+-# full_page_writes on, jit on, 128MB shared_buffers — on databases that
+-# `pg_test_db.sh` creates from a template and drops when the run ends.
+-#
+-# Every database in this cluster is disposable. Paying for crash safety on it is
+-# pure cost with nothing bought.
+-#
+-# ── THE GUARD IS THE POINT ───────────────────────────────────────────────
+-# `fsync = off` means a crash can leave the cluster CORRUPT, not merely missing
+-# recent commits. On a test cluster that is free. On anything real it is a
+-# catastrophe, and the two are one typo apart. So this script refuses to touch
+-# anything it cannot positively identify as the disposable local test cluster,
+-# and refusing is the default — there is no flag that skips the identity check.
+-#
+-# ── REVERSING ────────────────────────────────────────────────────────────
+-#   scripts/pg_tune_test_cluster.sh --reset
+-#
+-# ── PGDATA IN RAM (largest lever, DESTRUCTIVE) ───────────────────────────
+-#   scripts/pg_tune_test_cluster.sh --recreate-tmpfs
+-#
+-# ── A TRAP WORTH KNOWING ─────────────────────────────────────────────────
+-# `docker exec` WITHOUT `-i` does not attach stdin. Feeding psql a heredoc
+-# through it silently delivers NOTHING; psql reads empty input and exits 0, so
+-# `set -e` sees success and every statement is skipped. That is exactly how the
+-# first attempt at this "succeeded" while postgresql.auto.conf stayed empty.
+-# The `-i` below is load-bearing, and the verification at the end exists because
+-# the failure mode is a silent no-op that reports green.
+-set -uo pipefail
+-
+-CONTAINER="${CIRIS_PG_TEST_CONTAINER:-ciris-plainpg}"
+-PGUSER_="${CIRIS_PG_TEST_USER:-ciris}"
+-PGDB="${CIRIS_PG_TEST_DB:-ciris}"
+-MODE="${1:-apply}"
+-
+-case "$MODE" in
+-    apply|--apply) MODE=apply ;;
+-    --reset|reset) MODE=reset ;;
+-    --recreate-tmpfs|recreate-tmpfs) MODE=recreate-tmpfs ;;
+-    -h|--help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+-    *) echo "usage: $0 [--apply|--reset|--recreate-tmpfs]" >&2; exit 2 ;;
+-esac
+-
+-command -v docker >/dev/null || { echo "REFUSING: docker not on PATH." >&2; exit 2; }
+-
+-# ── identity check: is this the disposable local test cluster? ───────────
+-docker inspect "$CONTAINER" >/dev/null 2>&1 || {
+-    echo "REFUSING: no container named '$CONTAINER'." >&2
+-    echo "  This script only tunes the local test cluster. It will not reach a remote DSN." >&2
+-    exit 2; }
+-
+-# Published only on loopback. A cluster reachable from the network is not a
+-# local test cluster no matter what it is called.
+-PORTS="$(docker inspect "$CONTAINER" --format '{{json .NetworkSettings.Ports}}')"
+-case "$PORTS" in
+-    *'"HostIp":"0.0.0.0"'*|*'"HostIp":"::"'*|*127.0.0.1*|*localhost*) ;;
+-    *) echo "REFUSING: '$CONTAINER' does not look like a locally-published test cluster." >&2
+-       echo "  ports: $PORTS" >&2; exit 2 ;;
+-esac
+-
+-# ── the decisive check: an explicit, deliberately-placed marker ──────────
+-# The first version of this guard enumerated database names and refused anything
+-# not matching a pattern this repo creates. On the real cluster that refused
+-# immediately — it also hosts sibling repos' test databases (attr11, cc051_*,
+-# cc06_*), none of which match a CIRISPersist naming rule and all of which are
+-# just as disposable. A guard that refuses the one cluster it exists to serve
+-# gets deleted within a day, and then nothing guards anything.
+-#
+-# Name-matching was the wrong instrument regardless: it infers disposability
+-# from a string an operator never promised anything about. So the check is now a
+-# marker that somebody had to put there ON PURPOSE. It cannot false-positive
+-# into permanent refusal (there is a documented way through, printed below) and
+-# it cannot silently tune a cluster nobody declared disposable.
+-MARKER=/var/lib/postgresql/data/CIRIS_DISPOSABLE_TEST_CLUSTER
+-LABEL_OK=""
+-[ "$(docker inspect "$CONTAINER" --format '{{index .Config.Labels "ciris.disposable"}}' 2>/dev/null)" = "true" ] && LABEL_OK=1
+-FILE_OK=""
+-docker exec "$CONTAINER" test -f "$MARKER" 2>/dev/null && FILE_OK=1
+-# Two accepted markers, because the file cannot survive the tmpfs mode: PGDATA
+-# IS the tmpfs, so a marker inside it — like postgresql.auto.conf — is gone on
+-# every restart. The docker LABEL is container metadata and persists, which is
+-# why --recreate-tmpfs sets it and moves the tuning to `-c` flags.
+-if [ -z "$LABEL_OK$FILE_OK" ]; then
+-    echo "REFUSING: '$CONTAINER' is not marked as a disposable test cluster." >&2
+-    echo >&2
+-    echo "  fsync=off can leave a cluster CORRUPT after a crash — not merely missing" >&2
+-    echo "  recent commits. That is free on a cluster whose every database is recreated" >&2
+-    echo "  from a template, and unacceptable on any other. Nothing this script can read" >&2
+-    echo "  proves which one you have, so it requires you to say so:" >&2
+-    echo >&2
+-    echo "      docker exec $CONTAINER touch $MARKER" >&2
+-    echo >&2
+-    echo "  Only do that for a cluster you would be willing to delete outright." >&2
+-    exit 2
+-fi
+-
+-# ── --recreate-tmpfs: PGDATA in RAM ──────────────────────────────────────
+-# DESTRUCTIVE. Drops the container and its volume and builds a fresh cluster
+-# whose data directory is a tmpfs. Everything in it goes: the template, and the
+-# accumulated per-run databases (92 of them when this was written, ~1.4G — the
+-# tmpfs mode incidentally ends that leak, since each restart starts empty).
+-#
+-# Two consequences that are easy to get wrong:
+-#   * `ALTER SYSTEM` writes postgresql.auto.conf INSIDE PGDATA, so under tmpfs
+-#     it does not survive a restart. The tuning therefore moves to `-c` flags on
+-#     the container command, which live in container config, not in the volume.
+-#   * The cluster is empty on every start — VERIFIED: after a host shutdown and
+-#     a bare `docker start`, PGDATA was tmpfs, the databases were gone, and all
+-#     eleven `-c` settings were still in force. Had they been ALTER SYSTEM they
+-#     would have silently reverted to stock and the suite would have run 2x
+-#     slower with nothing saying why.
+-#   * postgres' entrypoint re-runs initdb
+-#     and recreates the role/database from POSTGRES_* env; test_pg.rs rebuilds
+-#     the template on first use. Sibling repos rebuild theirs the same way.
+-if [ "$MODE" = "recreate-tmpfs" ]; then
+-    SIZE="${CIRIS_PG_TMPFS_SIZE:-8g}"
+-    IMAGE="$(docker inspect "$CONTAINER" --format '{{.Config.Image}}')"
+-    PORT="$(docker inspect "$CONTAINER" --format '{{range $p, $c := .HostConfig.PortBindings}}{{range $c}}{{.HostPort}}{{end}}{{end}}')"
+-    PW="$(docker inspect "$CONTAINER" --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^POSTGRES_PASSWORD=//p')"
+-    VOL="$(docker inspect "$CONTAINER" --format '{{range .Mounts}}{{.Name}}{{end}}')"
+-    [ -n "$IMAGE" ] && [ -n "$PORT" ] && [ -n "$PW" ] || {
+-        echo "REFUSING: could not read image/port/password off '$CONTAINER'." >&2; exit 2; }
+-    if pgrep -x cargo >/dev/null || pgrep -x cargo-nextest >/dev/null; then
+-        echo "REFUSING: a cargo run is live. Destroying the cluster under it would" >&2
+-        echo "  produce failures belonging to this script, not to the tree." >&2
+-        exit 2
+-    fi
+-    echo "DESTROYING '$CONTAINER' (image=$IMAGE port=$PORT vol=${VOL:-none}) and rebuilding on tmpfs (${SIZE})..."
+-    docker rm -f "$CONTAINER" >/dev/null
+-    [ -n "$VOL" ] && docker volume rm "$VOL" >/dev/null 2>&1
+-    # `--restart unless-stopped` is not cosmetic under tmpfs. The container
+-    # this replaced had `--restart no`; it exited on a host shutdown and stayed
+-    # down for eight hours, and the next certification failed at the template
+-    # warm with "need either psql on PATH or a running ciris-plainpg container"
+-    # — a message about the container, for a run that was really about a code
+-    # change. A cluster that does not come back turns every postgres test red
+-    # for a reason that is not in the tree.
+-    docker run -d --name "$CONTAINER" \
+-        --restart unless-stopped \
+-        --label ciris.disposable=true \
+-        -e POSTGRES_USER="$PGUSER_" -e POSTGRES_PASSWORD="$PW" -e POSTGRES_DB="$PGDB" \
+-        -p "127.0.0.1:${PORT}:5432" \
+-        --mount "type=tmpfs,destination=/var/lib/postgresql/data,tmpfs-size=${SIZE}" \
+-        "$IMAGE" \
+-        postgres \
+-          -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
+-          -c jit=off -c bgwriter_lru_maxpages=0 -c checkpoint_timeout=60min \
+-          -c max_wal_size=8GB -c autovacuum=off \
+-          -c max_connections=400 -c shared_buffers=2GB -c work_mem=32MB >/dev/null || {
+-        echo "FAILED to start the replacement container." >&2; exit 1; }
+-    for _ in $(seq 1 90); do
+-        docker exec "$CONTAINER" pg_isready -U "$PGUSER_" -q 2>/dev/null && break
+-        sleep 1
+-    done
+-    docker exec "$CONTAINER" pg_isready -U "$PGUSER_" -q 2>/dev/null || {
+-        echo "FAILED: replacement cluster never became ready." >&2
+-        docker logs --tail 30 "$CONTAINER" >&2; exit 1; }
+-    echo "effective settings:"
+-    docker exec "$CONTAINER" psql -U "$PGUSER_" -d "$PGDB" -tAc \
+-     "select '  '||name||' = '||setting from pg_settings
+-       where name in ('fsync','synchronous_commit','full_page_writes','jit',
+-                      'shared_buffers','max_connections','autovacuum') order by name;"
+-    ON_TMPFS="$(docker exec "$CONTAINER" sh -c "df -T /var/lib/postgresql/data | tail -1 | awk '{print \$2}'")"
+-    echo "  PGDATA filesystem = $ON_TMPFS"
+-    [ "$ON_TMPFS" = "tmpfs" ] || { echo "FAILED: PGDATA is not tmpfs." >&2; exit 1; }
+-    FS="$(docker exec "$CONTAINER" psql -U "$PGUSER_" -d "$PGDB" -tAc 'show fsync')"
+-    [ "$FS" = "off" ] || { echo "FAILED: fsync is '$FS'." >&2; exit 1; }
+-    echo "OK (recreate-tmpfs). The cluster is EMPTY — the template rebuilds on first use."
+-    exit 0
+-fi
+-
+-if [ "$MODE" = "reset" ]; then
+-    echo "Restoring stock durability settings on '$CONTAINER'..."
+-    docker exec -i "$CONTAINER" psql -U "$PGUSER_" -d "$PGDB" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+-ALTER SYSTEM RESET fsync;
+-ALTER SYSTEM RESET synchronous_commit;
+-ALTER SYSTEM RESET full_page_writes;
+-ALTER SYSTEM RESET jit;
+-ALTER SYSTEM RESET bgwriter_lru_maxpages;
+-ALTER SYSTEM RESET checkpoint_timeout;
+-ALTER SYSTEM RESET max_wal_size;
+-ALTER SYSTEM RESET autovacuum;
+-ALTER SYSTEM RESET max_connections;
+-ALTER SYSTEM RESET shared_buffers;
+-ALTER SYSTEM RESET work_mem;
+-SQL
+-    RC=$?
+-else
+-    echo "Tuning '$CONTAINER' for disposable test workloads..."
+-    # `-i` is load-bearing — see the header.
+-    docker exec -i "$CONTAINER" psql -U "$PGUSER_" -d "$PGDB" -v ON_ERROR_STOP=1 >/dev/null <<'SQL'
+--- Durability, traded away deliberately. Every database here is created from a
+--- template by pg_test_db.sh and dropped when the run ends.
+-ALTER SYSTEM SET fsync = off;
+-ALTER SYSTEM SET synchronous_commit = off;
+-ALTER SYSTEM SET full_page_writes = off;
+--- JIT compiles a plan before running it. Test queries are small and run once,
+--- so compilation costs more than interpretation.
+-ALTER SYSTEM SET jit = off;
+--- Stop dribbling pages to disk for a database that will be dropped.
+-ALTER SYSTEM SET bgwriter_lru_maxpages = 0;
+-ALTER SYSTEM SET checkpoint_timeout = '60min';
+-ALTER SYSTEM SET max_wal_size = '8GB';
+--- Nothing here lives long enough to need vacuuming.
+-ALTER SYSTEM SET autovacuum = off;
+--- Lanes x test-threads x (backend per connection) overruns the default 100, and
+--- exhausting it surfaces as a connection error that reads exactly like a test
+--- failure — a resource verdict wearing a correctness verdict's clothes.
+-ALTER SYSTEM SET max_connections = 400;
+-ALTER SYSTEM SET shared_buffers = '2GB';
+-ALTER SYSTEM SET work_mem = '32MB';
+-SQL
+-    RC=$?
+-fi
+-[ "$RC" -eq 0 ] || { echo "REFUSING to continue: psql exited $RC." >&2; exit 1; }
+-
+-# shared_buffers and max_connections are postmaster-context: a reload will not
+-# move them.
+-docker restart "$CONTAINER" >/dev/null || { echo "restart failed" >&2; exit 1; }
+-for _ in $(seq 1 60); do
+-    docker exec "$CONTAINER" pg_isready -U "$PGUSER_" -q 2>/dev/null && break
+-    sleep 1
+-done
+-docker exec "$CONTAINER" pg_isready -U "$PGUSER_" -q 2>/dev/null || {
+-    echo "REFUSING to report success: '$CONTAINER' did not come back up." >&2; exit 1; }
+-
+-# ── verify, because the failure mode is a silent no-op ───────────────────
+-echo "effective settings:"
+-docker exec "$CONTAINER" psql -U "$PGUSER_" -d "$PGDB" -tAc \
+- "select '  '||name||' = '||setting from pg_settings
+-   where name in ('fsync','synchronous_commit','full_page_writes','jit',
+-                  'shared_buffers','max_connections','bgwriter_lru_maxpages','autovacuum')
+-   order by name;"
+-
+-FSYNC="$(docker exec "$CONTAINER" psql -U "$PGUSER_" -d "$PGDB" -tAc "show fsync")"
+-if [ "$MODE" = "apply" ] && [ "$FSYNC" != "off" ]; then
+-    echo "FAILED: fsync is still '$FSYNC' — the settings did not take." >&2; exit 1
+-fi
+-if [ "$MODE" = "reset" ] && [ "$FSYNC" != "on" ]; then
+-    echo "FAILED: fsync is still '$FSYNC' — the reset did not take." >&2; exit 1
+-fi
+-echo "OK ($MODE)."
+diff --git a/scripts/powerset_delta.py b/scripts/powerset_delta.py
+index 9e9fdec..85d8cf5 100755
+--- a/scripts/powerset_delta.py
++++ b/scripts/powerset_delta.py
+@@ -52,11 +52,10 @@ def hand_sets() -> dict[str, list[str]]:
+     sets: dict[str, list[str]] = {}
+     for leg in [*certify_list("LEGS"), "lint"]:
+         sets[leg] = cfm.feature_set(leg).split()
+-    # The axis sweep: `--features "$_axis"`, `"$_axis sqlite"`, `"$_axis postgres"`.
++    # The axis sweep: `--features "$_axis"`, `"$_axis sqlite"`.
+     for axis in certify_list("AXES"):
+         sets[f"axis-{axis}-none"] = [axis]
+         sets[f"axis-{axis}-sqlite"] = [axis, "sqlite"]
+-        sets[f"axis-{axis}-pg"] = [axis, "postgres"]
+     # One-line `run_bg <key> ... cargo ...` legs whose feature list is literal
+     # (`default` has none: the empty set). A `$` in the list is a derived set
+     # already read above; `--all-features` is reported, not compared.
+diff --git a/tools/scenarios/concurrent_boot_advisory_lock.py b/tools/scenarios/concurrent_boot_advisory_lock.py
+deleted file mode 100644
+index d26f225..0000000
+--- a/tools/scenarios/concurrent_boot_advisory_lock.py
++++ /dev/null
+@@ -1,117 +0,0 @@
+-"""Scenario: N parallel postgres Engine opens against the same DSN.
+-
+-Verifies the AV-26 advisory-lock contract — concurrent boots MUST
+-yield exactly one set of `ciris_persist_schema_history` rows, not N
+-sets — by spawning N workers in this single subprocess and asserting
+-the count post-boot.
+-
+-This is the Python-driven sibling of the qa_harness Rust test
+-`av26_concurrent_boot_advisory_lock` (in tests/qa_harness.rs). It
+-runs from the harness when a cohab-race investigation needs to
+-exercise the lock under a different process shape (race_repro.py
+-spawns the Python subprocess; this scenario spawns N postgres
+-backends inside it).
+-
+-Expects: postgres reachable at $CIRIS_REPRO_DSN
+-(default postgres://postgres:postgres@localhost:5433/conformance).
+-
+-Output (JSON on stdout):
+-    {
+-      "n_workers": 10,
+-      "schema_history_count": 59,
+-      "expected_count": 59,
+-      "lock_held": true
+-    }
+-
+-`lock_held: true` means count == expected (one set per migration);
+-`false` means we saw N_WORKERS × expected rows and the lock didn't
+-serialize.
+-"""
+-import asyncio
+-import concurrent.futures
+-import json
+-import os
+-import secrets
+-import sys
+-import tempfile
+-
+-import ciris_persist as cp  # noqa: E402  (imported here for engine-open timing)
+-
+-N_WORKERS = int(os.environ.get("CIRIS_REPRO_N_WORKERS", "10"))
+-DSN = os.environ.get(
+-    "CIRIS_REPRO_DSN",
+-    "postgres://postgres:postgres@localhost:5433/conformance",
+-)
+-
+-
+-def open_engine_worker(worker_idx: int, dsn: str) -> str:
+-    """One open of cp.Engine against the shared DSN.
+-
+-    Returns the key_id used; raises on failure.
+-    """
+-    d = tempfile.mkdtemp(prefix=f"av26-worker-{worker_idx}-")
+-    seed_path = os.path.join(d, "s")
+-    open(seed_path, "wb").write(secrets.token_bytes(32))
+-    cp.reset_engine()
+-    key_id = f"av26-{worker_idx}-{secrets.token_hex(4)}"
+-    engine = cp.Engine(
+-        dsn,
+-        key_id,
+-        local_key_id=key_id,
+-        local_key_path=seed_path,
+-    )
+-    # Force a read so we know boot completed (Engine() is lazy on
+-    # the migration side until first use? Actually no — refinery
+-    # runs at construction time, but we touch a method to be safe).
+-    _ = engine.federation_keys_list({})
+-    del engine
+-    return key_id
+-
+-
+-def count_schema_history(dsn: str) -> int:
+-    """Use psycopg2 if available; fall back to a fresh Engine."""
+-    try:
+-        import psycopg2
+-
+-        conn = psycopg2.connect(dsn)
+-        with conn, conn.cursor() as cur:
+-            cur.execute("SELECT COUNT(*) FROM ciris_persist_schema_history")
+-            return int(cur.fetchone()[0])
+-    except ImportError:
+-        # Fallback: ask another engine. Not as clean (it'd re-run any
+-        # missing migrations, which would race the assert); prefer
+-        # psycopg2 in CI environments.
+-        raise RuntimeError(
+-            "psycopg2 needed for schema_history count (pip install psycopg2-binary)"
+-        )
+-
+-
+-def main() -> None:
+-    cp.reset_engine()
+-    with concurrent.futures.ThreadPoolExecutor(max_workers=N_WORKERS) as executor:
+-        futures = [
+-            executor.submit(open_engine_worker, i, DSN) for i in range(N_WORKERS)
+-        ]
+-        # Surface any exception.
+-        for f in concurrent.futures.as_completed(futures):
+-            _ = f.result()
+-
+-    actual = count_schema_history(DSN)
+-    # Expected count = number of embedded migrations. Read from the
+-    # wheel if it exposes the helper (added in v3.12.x).
+-    expected = getattr(cp, "embedded_lens_migration_count", lambda: actual)()
+-    payload = {
+-        "n_workers": N_WORKERS,
+-        "schema_history_count": actual,
+-        "expected_count": expected,
+-        "lock_held": actual == expected,
+-    }
+-    if hasattr(cp, "panic_count"):
+-        payload["panic_count"] = cp.panic_count()
+-    print(json.dumps(payload))
+-    sys.stdout.flush()
+-    os._exit(0 if payload["lock_held"] else 1)
+-
+-
+-if __name__ == "__main__":
+-    main()
+diff --git a/tools/scenarios/sqlite_inmemory_cohab.py b/tools/scenarios/sqlite_inmemory_cohab.py
+index 8a19c66..78d2814 100644
+--- a/tools/scenarios/sqlite_inmemory_cohab.py
++++ b/tools/scenarios/sqlite_inmemory_cohab.py
+@@ -2,8 +2,6 @@
+ 
+ Reproduces CIRISPersist#156 — persist v3.12.x + edge v1.1.7 hangs on
+ linux × sqlite at the `init_edge_runtime` / first `send` boundary.
+-Postgres-backed Engine constructions don't hit this race (the extra ms
+-of socket/pool setup absorbs the timing window).
+ 
+ Designed to be driven by tools/race_repro.py with --migration-timing-log
+ so the per-run migration-apply latency can be correlated with the
+@@ -18,7 +16,7 @@ Phase stamps go to stderr so a hang can be localized to a step:
+   post_engine → post_register_key → post_init_edge_runtime →
+   post_send_durable
+ 
+-Expects: no postgres. Pure sqlite::memory: + edge.
++Expects: pure sqlite::memory: + edge.
+ """
+ import json
+ import os

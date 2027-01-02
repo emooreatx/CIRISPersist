@@ -8,10 +8,6 @@
 //! list exactly where the removal's past holds the third device's landed add.
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::moderation::{roster_vote, VoteState};
 use ciris_persist::ask::produce::{
@@ -309,20 +305,6 @@ async fn run(dsn: &str, backend: &str) -> Vec<String> {
 fn sqlite_a_person_with_three_devices_removes_one() {
     big(|| async {
         let fails = run("sqlite::memory:", "sqlite").await;
-        assert!(fails.is_empty(), "{}", fails.join("\n"));
-    });
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-fn postgres_a_person_with_three_devices_removes_one() {
-    big(|| async {
-        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        let fails = run(&dsn, "postgres").await;
-        fresh_pg::drop_pg(&base, &name).await;
         assert!(fails.is_empty(), "{}", fails.join("\n"));
     });
 }
