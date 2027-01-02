@@ -1,0 +1,4 @@
+none#--test names_in_seats --test erasure_stalled --test persons_in_rooms --test persons_in_moderation --test ask_moderation|not test(/postgres/)
+given#--test names_in_seats|not test(/postgres/)
+stalled#--test names_in_seats|not test(/postgres/)
+pin#--test names_in_seats --test erasure_stalled|(test(/a_seat_that_names/) or test(/the_seat_names/) or test(/names_a_device/)) and not test(/postgres/)
