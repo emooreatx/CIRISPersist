@@ -73,7 +73,10 @@ pub(super) fn find<F: Files>(
 ) -> Result<Option<Segment<F::File>>> {
     let copy = copy.filter(|c| c.0 == segment).map(|c| name(kind, segment, c.1));
     let mut names: Vec<_> = (0..if kind == Kind::Statements { 2 } else { 1 }).map(|g| name(kind, segment, g)).collect();
-    names.sort_by_key(|n| copy.as_ref() == Some(n));
+    if names.first() == copy.as_ref() {
+        // two at the most: a sort of these would be 4 KB in every program
+        names.reverse();
+    }
     let mut best: Option<Segment<F::File>> = None;
     for name in names {
         if best.is_some() && copy.as_ref() == Some(&name) {
@@ -180,6 +183,12 @@ impl<F: Files> Shared<F> {
             }
         }
         Err(self.damaged(at))
+    }
+
+    /// Whether more is there of a record that was overwritten than what is kept of it.
+    pub fn is_left(&self, h: &Head) -> Result<bool> {
+        let b = self.bytes(h.at)?;
+        Ok(b.is_none_or(|b| h.left(b.get(h.head_len as usize..).unwrap_or_default()).is_some()))
     }
 
     /// The bytes at a place, all from before an overwriting or all from after it. `None`: no confirmed record
@@ -292,30 +301,49 @@ mod tests {
         }
     }
 
-    /// A tidying is killed after each step, and a bit is wrong behind the segment, so nobody can say whether the log
-    /// has the word that it is done. The next open takes the new file, and the power goes. The segment is there.
+    /// A tidying is killed after each step, or one of its syncs fails, and a bit is wrong behind the segment, so nobody
+    /// can say whether the log has the word that it is done. The next open takes the new file, and the power goes. The
+    /// segment is there.
     #[test]
     fn a_tidying_that_was_killed_with_damage_behind_it() {
-        let files = SimFiles::new();
         let settings = crate::log::Settings { statements: 4096, ..Default::default() };
         let open = |f: &SimFiles| crate::log::Log::open(Arc::new(f.clone()), settings, Default::default());
-        let mut log = open(&files).unwrap().0;
-        let mut at = vec![];
-        for i in 0..12u8 {
-            let put = crate::types::Put { statement: [i; 32], row: [i; 32], first_held: 1, bytes: &[i; 700] };
-            at.push(log.put(&[put], &NoRule).unwrap().entries[0].at);
-        }
-        log.erase(&[0; 32], &at[..1], &NoRule).unwrap();
-        // so that the erasure is not the last commit, for which the open writes to the new file
-        log.put(&[crate::types::Put { statement: [99; 32], row: [99; 32], first_held: 1, bytes: b"x" }], &NoRule)
-            .unwrap();
-        let (from, behind) = (files.record().len(), at[6]);
-        assert!(behind.segment > 1 && behind.segment < log.covers().0.segment);
+        let made = || {
+            let files = SimFiles::new();
+            let mut log = open(&files).unwrap().0;
+            let mut at = vec![];
+            for i in 0..12u8 {
+                let put = crate::types::Put { statement: [i; 32], row: [i; 32], first_held: 1, bytes: &[i; 700] };
+                at.push(log.put(&[put], &NoRule).unwrap().entries[0].at);
+            }
+            log.erase(&[0; 32], &at[..1], &NoRule).unwrap();
+            // so that the erasure is not the last commit, for which the open writes to the new file
+            log.put(&[crate::types::Put { statement: [99; 32], row: [99; 32], first_held: 1, bytes: b"x" }], &NoRule)
+                .unwrap();
+            let (from, behind) = (files.record().len(), at[6]);
+            assert!(behind.segment > 1 && behind.segment < log.covers().0.segment);
+            (files, log, from, behind)
+        };
+        let (files, mut log, from, behind) = made();
         log.tidy(1, log.covers().0).unwrap().unwrap();
         drop(log);
         let steps = files.record();
-        for after in from..=steps.len() {
-            let files = steps.killed(after);
+        let killed = (from..=steps.len()).map(|after| (steps.killed(after), after));
+        // where no sync comes any more nothing fails
+        let failed = (from..steps.len()).filter_map(|at| {
+            let (files, mut log, ..) = made();
+            files.fail_at(at as u64, crate::sim::Fault::Sync);
+            // the process ends at the error, and nothing is given up
+            let covers = log.covers().0;
+            let done = log.begin_tidy(1, covers).and_then(|mut t| {
+                while t.step()? {}
+                log.finish_tidy(&mut t).map(drop)
+            });
+            drop(log);
+            files.heal();
+            done.is_err().then_some((files, at))
+        });
+        for (files, after) in killed.chain(failed) {
             assert!(files.damage(&format!("log-{:08}", behind.segment), behind.offset.into(), 1));
             drop(open(&files).unwrap());
             let record = files.record();
@@ -340,43 +368,55 @@ mod tests {
         }
     }
 
-    /// Somebody reads one long record again and again and nothing between: a change waits for the read that is under
-    /// way, and not for those that come after it.
+    /// Somebody reads one long record again and again and nothing between, and the log changes all the same: few reads go
+    /// before one change that waits. That is counted at the lock. How long 1000 changes take says nothing of it: with 8 busy
+    /// threads beside on 4 processors 200 to 360 came in 5 s, and not more than one read had gone before any of them.
     #[test]
-    fn a_reader_that_comes_back_at_once_waits_its_turn() {
+    fn a_reader_that_comes_back_at_once_does_not_stop_the_log() {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
         let settings = crate::log::Settings { facts: 8 << 20, ..Default::default() };
         let mut log = crate::log::Log::open(Arc::new(SimFiles::new()), settings, Default::default()).unwrap().0;
         let c =
             log.change(&[Change { space: 1, key: b"a", value: Some(&vec![1; 2 << 20]) }], &|_, _| Ok(None)).unwrap();
         let crate::index::Fact::Put(.., at) = c.facts[0] else { panic!() };
         let own = log.reader().own;
-        // how many reads got in before one of 1000 changes, at most
-        let most = || {
-            let (done, reads, mut most) = (AtomicBool::new(false), AtomicUsize::new(0), 0);
-            std::thread::scope(|s| {
-                s.spawn(|| {
-                    let begun = std::time::Instant::now();
-                    while !done.load(Relaxed) && begun.elapsed().as_secs() < 20 {
-                        assert!(own.bytes(at).unwrap().is_some());
-                        reads.fetch_add(1, Relaxed);
-                    }
-                });
-                while reads.load(Relaxed) == 0 {
+        let (done, reads) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let mut changes = 0;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // it ends by itself, so that a log that is kept out is told of
+                let begun = std::time::Instant::now();
+                while !done.load(Relaxed) && begun.elapsed() < LIMIT {
+                    assert!(own.bytes(at).unwrap().is_some());
+                    reads.fetch_add(1, Relaxed);
+                }
+            });
+            while reads.load(Relaxed) == 0 {
+                std::thread::yield_now();
+            }
+            let begun = std::time::Instant::now();
+            while changes < 1000 && begun.elapsed() < LIMIT {
+                // each one comes while a read is under way
+                let before = reads.load(Relaxed);
+                while reads.load(Relaxed) == before && begun.elapsed() < LIMIT {
                     std::thread::yield_now();
                 }
-                for _ in 0..1000 {
-                    let before = reads.load(Relaxed);
-                    drop(own.alone());
-                    most = most.max(reads.load(Relaxed) - before);
-                }
-                done.store(true, Relaxed);
-            });
-            most
-        };
-        // on a busy machine the change may not even have asked for a while, so not each of them counts
-        let all: Vec<_> = (0..5).map(|_| most()).collect();
-        println!("reads before a change, at most: {all:?}");
-        assert!(all.iter().filter(|n| **n < 10).count() > 2, "{all:?}");
+                drop(own.alone());
+                changes += 1;
+            }
+            println!(
+                "{changes} changes in {:.1?} beside {reads:?} reads, {:?}",
+                begun.elapsed(),
+                own.gate.most_passed()
+            );
+            done.store(true, Relaxed);
+        });
+        let (before, during) = own.gate.most_passed();
+        // the one read that had begun when the change came goes too
+        assert!(
+            changes > 0 && before <= crate::turns::FEW + 1 && during <= 1,
+            "{before} and {during} beside {changes}"
+        );
     }
 
     struct NoRule;
@@ -410,6 +450,14 @@ mod tests {
         assert!(lock(&own.open).is_empty());
     }
 
+    #[test]
+    fn noted_files_list_what_the_files_in_them_list() {
+        let files = Noted(SimFiles::new(), Mutex::default());
+        files.open("bytes/ab/one", true).unwrap().unwrap();
+        assert_eq!(files.names("bytes/ab").unwrap(), Some(vec!["one".to_owned()]));
+        assert_eq!(files.names("bytes").unwrap(), files.0.names("bytes").unwrap());
+    }
+
     /// Files that remember which were opened.
     struct Noted(SimFiles, Mutex<Vec<String>>);
 
@@ -421,6 +469,9 @@ mod tests {
         }
         fn delete(&self, name: &str) -> Result<()> {
             self.0.delete(name)
+        }
+        fn names(&self, folder: &str) -> Result<Option<Vec<String>>> {
+            self.0.names(folder)
         }
         fn free_space(&self) -> Result<Option<u64>> {
             self.0.free_space()
