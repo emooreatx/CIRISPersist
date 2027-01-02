@@ -492,10 +492,13 @@ async fn the_state_of_rooms_says_why_it_does_not_open() {
         assert!((std::fs::read(&rooms).ok(), sealed_pairs(ceg).await) == before);
         if then == "ended" {
             // the old master is gone for good, and the host ends the store that only it opens
-            assert!(engine
-                .delete_mls_state(&rooms)
-                .await
-                .expect("no key is asked for"));
+            assert!(
+                engine
+                    .delete_mls_state(&rooms)
+                    .await
+                    .expect("no key is asked for")
+                    .was_there
+            );
             assert!(!rooms.exists() && sealed_pairs(ceg).await.is_empty());
             for first in [true, false] {
                 let (kept, _) = engine.open_mls_state(&rooms).await.expect("a new one");
@@ -510,7 +513,7 @@ async fn the_state_of_rooms_says_why_it_does_not_open() {
             // records were lost, so nobody can tell whether this path had a store
             let why = engine.open_mls_state(&other).await.err().expect("refused");
             assert!(why.to_string().contains("sealed_store_unsure"), "{why}");
-            engine.delete_mls_state(&other).await.expect("the host can");
+            _ = engine.delete_mls_state(&other).await.expect("the host can");
         }
         engine.open_mls_state(&other).await.expect("a new file");
         // the old master is brought back beside the new one: each file opens with its own

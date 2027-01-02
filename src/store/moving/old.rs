@@ -94,16 +94,21 @@ pub(super) fn with_zeros(path: &Path, head: u64) -> Result<Option<u64>, Refused>
 impl Old {
     /// Take the file, which has to be there; `path` is no link to it. Nobody else can read or write it until this goes. It writes nothing.
     pub(super) fn take(path: &Path) -> Result<Self, Refused> {
+        Self::take_within(path, 2000)
+    }
+
+    /// The same, and it waits no longer than that for somebody who has it.
+    pub(super) fn take_within(path: &Path, millis: u32) -> Result<Self, Refused> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let c = Connection::open_with_flags(path, flags)?;
         let hold = || {
             // the lock comes with the first use, and stays: `locking_mode` before anything is read
-            c.execute_batch(
+            c.execute_batch(&format!(
                 // the two `fullfsync`: on Apple's systems a plain sync leaves the bytes in the drive's cache. Elsewhere they say nothing
-                "PRAGMA locking_mode = EXCLUSIVE; PRAGMA busy_timeout = 2000; PRAGMA temp_store = MEMORY; \
+                "PRAGMA locking_mode = EXCLUSIVE; PRAGMA busy_timeout = {millis}; PRAGMA temp_store = MEMORY; \
                  PRAGMA synchronous = FULL; PRAGMA fullfsync = ON; PRAGMA checkpoint_fullfsync = ON; \
                  PRAGMA secure_delete = ON; PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE; COMMIT;",
-            )
+            ))
         };
         hold().map_err(|e| match e.sqlite_error_code() {
             Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => Refused::InUse,

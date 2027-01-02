@@ -797,93 +797,239 @@ impl XChaChaKvStore {
     }
 }
 
-/// **Delete a store's file**, and what SQLite has beside it. Whether there was anything. Zeros are written over each first; on a disk that
-/// writes elsewhere they can miss the old bytes, which are sealed.
-///
-/// Nothing is touched where somebody else has the file open, and where it has tables that are not this store's: then it is no file
-/// of ours alone. One that is damaged goes, for a host may want to be rid of just that.
-pub(crate) fn delete_its_file(path: &Path) -> Result<bool, KVError> {
-    use std::io::ErrorKind::NotFound;
-    let says = |name: &str, why: &dyn std::fmt::Display| KVError::Backend(format!("{name}: {why}"));
-    let unread = |why: &dyn std::fmt::Display| says("sealed_file_unread", why);
-    #[cfg(feature = "ceg")]
-    let file = crate::store::moving::sealed::file_at(path);
-    #[cfg(not(feature = "ceg"))]
-    let file = path.to_owned();
-    let is_link = path.is_symlink();
-    let file = match std::fs::metadata(&file) {
-        Ok(m) if m.is_file() => file.canonicalize().map_err(|e| unread(&e))?,
-        Ok(_) => return Err(unread(&"at its path is something else than a file")),
-        Err(e) if e.kind() == NotFound && is_link => {
-            return Err(unread(&"its path is a link to a file that is not there"))
-        }
-        Err(e) if e.kind() == NotFound => file,
-        Err(e) => return Err(unread(&e)),
-    };
-    if file.is_file() {
-        match tables_of_others(&file) {
-            Ok(0) => {}
-            Ok(_) => {
-                let why = "this file has tables that are not of sealed pairs. It was not touched";
-                return Err(says("sealed_file_shared", &why));
-            }
-            Err(e)
-                if matches!(
-                    e.sqlite_error_code(),
-                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
-                ) =>
-            {
-                let why = "somebody else has this file open. It was not touched";
-                return Err(says("sealed_file_in_use", &why));
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "a file of sealed pairs that does not read is deleted")
-            }
-        }
-    }
-    let mut some = false;
-    for end in ["", "-journal", "-wal", "-shm"] {
-        let mut name = file.as_os_str().to_owned();
-        name.push(end);
-        some |= wiped(Path::new(&name)).map_err(|e| says("sealed_file_not_deleted", &e))?;
-    }
-    if is_link {
-        std::fs::remove_file(path).map_err(|e| says("sealed_file_not_deleted", &e))?;
-    }
-    // so that a power cut does not bring the names back. Windows gives no folder to sync
-    if let Some(Ok(folder)) = file.parent().map(std::fs::File::open) {
-        _ = folder.sync_all();
-    }
-    Ok(some)
+/// What [`Engine::delete_mls_state`](crate::Engine::delete_mls_state) did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct MlsStateDeleted {
+    /// There was something at this path, and it is gone. False is no fault: there was nothing.
+    pub was_there: bool,
+    /// **So many stores are still there of which nobody can say whose they are**, for their records are lost: this path's may be one of them. Their
+    /// keys stay, sealed, and only for whoever has the master. Always 0 but on the CEG store.
+    pub without_record: usize,
 }
 
-/// How many tables this file has that are not of sealed pairs. It holds the file alone while it looks.
-fn tables_of_others(file: &Path) -> rusqlite::Result<i64> {
+/// The head of every file of SQLite's.
+const HEAD: &[u8] = b"SQLite format 3\0";
+/// The first page of a file of ours, which has the names of its tables. It is the last that goes.
+const FIRST: u64 = 4096;
+/// The tables in a file of sealed pairs, before and behind its move.
+const OURS: [&str; 4] = [
+    "encrypted_kv",
+    "moved_pairs",
+    "moved_to_the_ceg_store",
+    "moved_zeros",
+];
+
+/// **The file of a store that is to be deleted.** It is looked at first, and that changes no byte of it.
+pub(crate) struct ItsFile {
+    /// Behind every link.
+    file: PathBuf,
+    /// The link that led to it.
+    link: Option<PathBuf>,
+    what: What,
+    /// The store that its mark names.
+    pub(crate) mark: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum What {
+    /// There is none.
+    NotThere,
+    /// It has our tables, or is what a deletion left that was cut off.
+    Ours,
+    /// Nothing in it says that it is ours.
+    Unknown,
+}
+
+impl ItsFile {
+    /// An error where it is surely not to be deleted: somebody else has it open, it has tables that are not this store's, or it cannot be looked at.
+    pub(crate) fn look(path: &Path) -> Result<Self, KVError> {
+        use rusqlite::ErrorCode as Code;
+        use std::io::ErrorKind::NotFound;
+        #[cfg(feature = "ceg")]
+        let file = crate::store::moving::sealed::file_at(path);
+        #[cfg(not(feature = "ceg"))]
+        let file = path.to_owned();
+        let mut its = Self {
+            file,
+            link: path.is_symlink().then(|| path.to_owned()),
+            what: What::NotThere,
+            mark: None,
+        };
+        match std::fs::metadata(&its.file) {
+            Ok(m) if m.is_file() => its.file = its.file.canonicalize().map_err(unread)?,
+            Ok(_) => return Err(unread("at its path is something else than a file")),
+            Err(e) if e.kind() == NotFound => return Ok(its),
+            Err(e) => return Err(unread(e)),
+        }
+        its.what = looks_like(&its.file).map_err(unread)?;
+        match tables_in(&its.file) {
+            Ok((0, mark)) => its.mark = mark,
+            Ok(_) => {
+                let why = "this file has tables that are not of sealed pairs. It was not touched";
+                return Err(says("sealed_file_shared", why));
+            }
+            Err(e) => match e.sqlite_error_code() {
+                Some(Code::DatabaseBusy | Code::DatabaseLocked) => {
+                    let why = "somebody else has this file open. It was not touched";
+                    return Err(says("sealed_file_in_use", why));
+                }
+                // these two alone say that the file is damaged
+                Some(Code::NotADatabase | Code::DatabaseCorrupt) => {}
+                _ => return Err(unread(e)),
+            },
+        }
+        Ok(its)
+    }
+
+    /// **Delete it, and what SQLite has beside it.** Whether there was anything. Zeros are written over each first; on a disk that writes elsewhere they can
+    /// miss the old bytes, which are sealed.
+    ///
+    /// `is_known`: a store is known for its path. Else it goes only if it says itself that it is ours, and nothing is touched beside a file that is not there. The link
+    /// stays ([`Self::delete_link`]).
+    pub(crate) fn delete(&self, is_known: bool) -> Result<bool, KVError> {
+        match self.what {
+            What::NotThere if !is_known && self.link.is_some() => {
+                return Err(unread("its path is a link to a file that is not there"))
+            }
+            What::NotThere if !is_known => return Ok(false),
+            What::Unknown if !is_known => {
+                let why = "no store is known for this path, and nothing in the file says that it is one. It was not touched";
+                return Err(unread(why));
+            }
+            _ => {}
+        }
+        let mut some = false;
+        // the file itself last: as long as it is there, the same call goes on
+        for end in ["-journal", "-wal", "-shm", ""] {
+            let mut name = self.file.as_os_str().to_owned();
+            name.push(end);
+            some |= wiped(Path::new(&name)).map_err(not_deleted)?;
+        }
+        self.sync_folder(&self.file);
+        Ok(some)
+    }
+
+    /// The link goes when everything else is done: without it the same call would look for another file.
+    pub(crate) fn delete_link(&self) -> Result<bool, KVError> {
+        let Some(link) = &self.link else {
+            return Ok(false);
+        };
+        std::fs::remove_file(link).map_err(not_deleted)?;
+        self.sync_folder(link);
+        Ok(true)
+    }
+
+    pub(crate) fn is_behind_a_link(&self) -> bool {
+        self.link.is_some()
+    }
+
+    /// So that a power cut does not bring a name back. Windows gives no folder to sync.
+    fn sync_folder(&self, of: &Path) {
+        if let Some(Ok(folder)) = of.parent().map(std::fs::File::open) {
+            _ = folder.sync_all();
+        }
+    }
+}
+
+fn says(name: &str, why: impl std::fmt::Display) -> KVError {
+    KVError::Backend(format!("{name}: {why}"))
+}
+
+fn unread(why: impl std::fmt::Display) -> KVError {
+    says("sealed_file_unread", why)
+}
+
+fn not_deleted(why: impl std::fmt::Display) -> KVError {
+    says("sealed_file_not_deleted", why)
+}
+
+/// Delete the file of a store of SQLite, where nothing but the file knows of it.
+pub(crate) fn delete_its_file(path: &Path) -> Result<MlsStateDeleted, KVError> {
+    let file = ItsFile::look(path)?;
+    let had_file = file.delete(false)?;
+    Ok(MlsStateDeleted {
+        was_there: file.delete_link()? || had_file,
+        without_record: 0,
+    })
+}
+
+/// What the bytes say, without SQLite, which could change them.
+fn looks_like(file: &Path) -> std::io::Result<What> {
+    use std::io::Read as _;
+    let mut open = std::fs::File::open(file)?;
+    let mut first = vec![];
+    (&mut open).take(FIRST).read_to_end(&mut first)?;
+    let has_head = first.starts_with(HEAD);
+    let has = |name: &str| first.windows(name.len()).any(|w| w == name.as_bytes());
+    if has_head && OURS.iter().any(|name| has(name)) {
+        return Ok(What::Ours);
+    }
+    // what [`wiped`] leaves where it is cut off: zeros, with the first page or its head as the last that is there
+    let mut is_cut_off = if has_head {
+        first.len() as u64 == FIRST
+    } else {
+        !first.is_empty() && first.iter().all(|b| *b == 0)
+    };
+    let (mut part, mut behind) = (vec![0; 1 << 16], 0);
+    while is_cut_off {
+        let n = open.read(&mut part)?;
+        if n == 0 {
+            break;
+        }
+        behind += n;
+        is_cut_off = part[..n].iter().all(|b| *b == 0);
+    }
+    if is_cut_off && (behind > 0 || !has_head) {
+        Ok(What::Ours)
+    } else {
+        Ok(What::Unknown)
+    }
+}
+
+/// How many tables this file has that are not of sealed pairs, and the store that its mark names. It holds the file alone while it looks.
+fn tables_in(file: &Path) -> rusqlite::Result<(i64, Option<[u8; 32]>)> {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let c = Connection::open_with_flags(file, flags)?;
+    // or its end would bring the write-ahead file into it, and delete that as it is
+    c.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
     c.execute_batch(
         "PRAGMA locking_mode = EXCLUSIVE; PRAGMA busy_timeout = 2000; BEGIN EXCLUSIVE; COMMIT",
     )?;
-    c.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
-         AND name NOT IN ('encrypted_kv', 'moved_pairs', 'moved_to_the_ceg_store', 'moved_zeros')",
+    let others = c.query_row(
+        &format!(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
+             AND name NOT IN ('{}')",
+            OURS.join("', '")
+        ),
         [],
         |r| r.get(0),
-    )
+    )?;
+    let mark = "SELECT store FROM moved_to_the_ceg_store";
+    Ok((others, c.query_row(mark, [], |r| r.get(0)).ok()))
 }
 
-/// Write zeros over this file and delete it. Whether it was there.
+/// Write zeros over this file and delete it. Whether it was there. What says that it is ours goes last, so that a file which is half done is known ([`looks_like`]).
 fn wiped(file: &Path) -> std::io::Result<bool> {
-    use std::io::Read as _;
+    use std::io::{Read as _, Seek as _, SeekFrom};
     let mut open = match std::fs::OpenOptions::new().write(true).open(file) {
         Ok(open) => open,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
     let len = open.metadata()?.len();
-    std::io::copy(&mut std::io::repeat(0).take(len), &mut open)?;
-    open.sync_all()?;
+    let (first, head) = (FIRST.min(len), (HEAD.len() as u64).min(len));
+    for (from, to) in [(first, len), (head, first), (0, head)] {
+        if from < to {
+            open.seek(SeekFrom::Start(from))?;
+            std::io::copy(&mut std::io::repeat(0).take(to - from), &mut open)?;
+            open.sync_all()?;
+        }
+    }
     drop(open);
     std::fs::remove_file(file)?;
     Ok(true)

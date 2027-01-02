@@ -8,7 +8,7 @@
 //! [`Old`] has the file: alone, with every sync, and its write-ahead file is written over before it is cut. The rest of it knows the tables of the main store.
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension as _, Row};
+use rusqlite::{config::DbConfig, Connection, OptionalExtension as _, Row};
 
 use super::look::{beside, file_of, itself};
 use super::old::{with_zeros, Old};
@@ -119,9 +119,23 @@ fn pair(line: &Row) -> Sql<Sealed> {
 impl KeyFile {
     /// Take the file at `path`, if there is one. Nobody else can read or write it until this goes, and nothing in it is changed.
     pub(crate) fn take(path: &Path) -> Result<Option<Self>, Refused> {
+        Self::take_within(path, 2000)
+    }
+
+    /// The same, and it waits for nobody.
+    pub(crate) fn take_at_once(path: &Path) -> Result<Option<Self>, Refused> {
+        Self::take_within(path, 0)
+    }
+
+    fn take_within(path: &Path, millis: u32) -> Result<Option<Self>, Refused> {
         let file = file_at(path);
         match std::fs::metadata(&file) {
-            Ok(m) if m.is_file() => Ok(Some(Self(Old::take(&file)?))),
+            Ok(m) if m.is_file() => {
+                let file = Old::take_within(&file, millis)?;
+                // a file that is only looked at keeps its write-ahead file as it is
+                file.with(|c| c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true))?;
+                Ok(Some(Self(file)))
+            }
             Ok(_) => Err(Refused::Unclear(
                 "at its path is something else than a file",
             )),
@@ -284,8 +298,11 @@ impl KeyFile {
     /// Take the pairs out of the file, and every trace of them out of its pages. Each step is a commit of its own, so this goes on where it was stopped. Tables of
     /// somebody else in the file stay.
     pub(crate) fn empty(&self) -> Result<(), Refused> {
-        if let Stage::Emptied(_) = self.stage()? {
-            return Ok(());
+        match self.stage()? {
+            Stage::Emptied(_) => return Ok(()),
+            // nothing was moved out of it
+            Stage::InUse => return Err(Refused::Unclear("it has no mark")),
+            Stage::Marked(_) | Stage::Emptying(_) => {}
         }
         self.journal("wal")?;
         self.0.wipe_beside()?;
