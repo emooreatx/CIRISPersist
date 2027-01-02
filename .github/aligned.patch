@@ -1,0 +1,29 @@
+--- a/ceg-store/src/log/chain.rs
++++ b/ceg-store/src/log/chain.rs
+@@ -917,18 +917,23 @@
+     }
+ 
+     fn append_now(&mut self, new: &[New]) -> Result<Vec<At>> {
+-        let len = commit_len(new)?;
++        let mut len = commit_len(new)?;
+         // a commit larger than a segment gets one of its own
+         if self.len > HEADER && u64::from(self.len) + len > self.size.into() {
+             self.begin(self.last.checked_add(1).ok_or(Error::Full)?, self.len)?;
+         }
+         let (seal, start) = (self.seal(self.last), self.len);
++        // for the experiment: the last record is made longer, so that the commit ends where a block of 4096 bytes does
++        let block = std::env::var("ALIGNED").map_or(8, |n| if n == "1" { 4096 } else { n.parse().unwrap() });
++        let more = ((u64::from(start) + len).next_multiple_of(block) - u64::from(start) - len) as usize;
++        len += more as u64;
+         let mut b = Vec::with_capacity(len as usize);
+         let mut next = self.next;
+         let mut at = Vec::with_capacity(new.len());
+-        for n in new {
++        for (i, n) in new.iter().enumerate() {
+             let offset = start + b.len() as u32;
+-            at.push(record::encode(&mut b, seal, offset, &n.what, n.body, n.reserve));
++            let more = if i + 1 == new.len() && more > 0 { n.body.len().max(n.reserve).next_multiple_of(ALIGN) + more } else { n.reserve };
++            at.push(record::encode(&mut b, seal, offset, &n.what, n.body, more));
+             if let What::Statement { number, .. } = n.what {
+                 next = next.max(number.saturating_add(1));
+             }

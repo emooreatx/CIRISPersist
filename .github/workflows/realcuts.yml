@@ -1,0 +1,55 @@
+# Put this into .github/workflows to run it: README.md.
+name: power cuts under real file systems
+permissions: {contents: read, actions: read}
+concurrency: {group: 'real-cuts-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  cuts:
+    name: ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: {group: [stock, mended, nobarrier]}
+    runs-on: ubuntu-latest
+    timeout-minutes: 118
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - name: the experiment, which is not in the crate
+      working-directory: .
+      run: git apply --stat --apply .github/aligned.patch
+    - name: what it needs
+      run: ./prepare.sh
+    - name: f2fs with upstream's fixes
+      if: matrix.group == 'mended'
+      run: |
+        ./mended-f2fs.sh module/f2fs > mend.txt 2>&1 || { tail -20 mend.txt; exit 1; }
+        tail -1 mend.txt
+        sudo rmmod f2fs 2>/dev/null || true
+        sudo insmod module/f2fs/mended.ko
+    - name: cut, open, look
+      run: |
+        set +e
+        case ${{ matrix.group }} in nobarrier) v=f2fs-phone-nobarrier;; *) v=f2fs-phone;; esac
+        # the preload is in every process, so what opens a store after a cut syncs in that way too
+        for how in "8 none 1" "1 none 1" "1 round2 1" "1 datasync-again 1"; do
+          read -r aligned way seed <<< "$how"
+          echo "######## commits padded to $aligned bytes, $way, $v, ${{ matrix.group }}"
+          sudo env ALIGNED=$aligned LD_PRELOAD=$PWD/nosync.so NOSYNC=$way ./real-cuts run volume=$v work=store mistake=$way beside=1 busy=2 cuts=400 second=1 minutes=22 seeds=$seed..9999 keep=$PWD/kept > one.txt 2>&1
+          rc=$?
+          [ $rc -le 1 ] || { echo "NO RESULT, $rc"; tail -20 one.txt; }
+          grep -m1 ipu_policy one.txt; cut -c1-600 one.txt | grep -A40 '^== '
+        done | tee result-${{ matrix.group }}.txt
+        [ "$(grep -c '^== ' result-${{ matrix.group }}.txt)" = 4 ]
+    - name: make what is kept readable
+      if: always()
+      run: '[ ! -d kept ] || { sudo chown -R "$USER" kept; ls -la kept | head -50; }'
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: ${{ matrix.group }}
+        path: |
+          ceg-store/real-cuts/result-*.txt
+          ceg-store/real-cuts/kept
