@@ -736,15 +736,6 @@ where
         .expect("the test body");
 }
 
-#[cfg(feature = "postgres")]
-fn pg() -> Option<String> {
-    let d = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok();
-    if d.is_none() {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-    }
-    d
-}
-
 macro_rules! both {
     ($name:ident, $body:ident) => {
         mod $name {
@@ -752,13 +743,6 @@ macro_rules! both {
             #[test]
             fn sqlite() {
                 big(|| $body("sqlite::memory:"));
-            }
-            #[cfg(feature = "postgres")]
-            #[test]
-            fn postgres() {
-                if let Some(dsn) = pg() {
-                    big(move || async move { $body(&dsn).await });
-                }
             }
         }
     };

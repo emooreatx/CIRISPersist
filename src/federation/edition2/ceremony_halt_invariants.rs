@@ -190,6 +190,7 @@ fn offline_with(fx: &TestCeremonyV2, hints: &dyn Fn(u8) -> Vec<c::Hint>) -> Offl
     let terms = BundleTerms {
         version: 1,
         prev: None,
+        further_prev: Vec::new(),
         asserted_at_ms: t0 + DAY_MS / 2,
         family_key_id: FAMILY_KEY_ID.to_owned(),
         holders: holders
@@ -467,7 +468,7 @@ fn i2306_a_halt_for_another_bundle_refuses() {
     }
 }
 
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 async fn body_sealed_halt_latches(d: &dyn crate::federation::FederationDirectory) {
     use super::fixture_genesis::install_ceremony_v2;
     use super::halt::{put_accord_row, AccordRowOutcome};
@@ -502,20 +503,6 @@ async fn body_sealed_halt_latches(d: &dyn crate::federation::FederationDirectory
 async fn i2483_sealed_halt_latches_sqlite() {
     use crate::store::Backend as _;
     let b = crate::store::sqlite::SqliteBackend::open_in_memory()
-        .await
-        .unwrap();
-    b.run_migrations().await.unwrap();
-    Box::pin(body_sealed_halt_latches(&b)).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn i2483_sealed_halt_latches_postgres() {
-    use crate::store::Backend as _;
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        return;
-    };
-    let b = crate::store::postgres::PostgresBackend::connect(&dsn)
         .await
         .unwrap();
     b.run_migrations().await.unwrap();

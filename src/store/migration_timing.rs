@@ -167,7 +167,7 @@ mod tests {
         // without env-var pollution affecting other tests, so check
         // the format string shape directly.
         let timing = MigrationTiming {
-            backend: "postgres",
+            backend: "sqlite",
             elapsed: std::time::Duration::from_micros(4521),
             applied_count: 2,
             applied_versions: "58,59".into(),
@@ -184,7 +184,7 @@ mod tests {
         // Parseable as JSON.
         let v: serde_json::Value = serde_json::from_str(entry.trim_end()).unwrap();
         assert_eq!(v["unix_ms"], 1717445000123u64);
-        assert_eq!(v["backend"], "postgres");
+        assert_eq!(v["backend"], "sqlite");
         assert_eq!(v["total_wall_us"], 4521u64);
         assert_eq!(v["applied_count"], 2);
         assert_eq!(v["applied_versions"], "58,59");

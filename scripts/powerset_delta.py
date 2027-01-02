@@ -52,11 +52,10 @@ def hand_sets() -> dict[str, list[str]]:
     sets: dict[str, list[str]] = {}
     for leg in [*certify_list("LEGS"), "lint"]:
         sets[leg] = cfm.feature_set(leg).split()
-    # The axis sweep: `--features "$_axis"`, `"$_axis sqlite"`, `"$_axis postgres"`.
+    # The axis sweep: `--features "$_axis"`, `"$_axis sqlite"`.
     for axis in certify_list("AXES"):
         sets[f"axis-{axis}-none"] = [axis]
         sets[f"axis-{axis}-sqlite"] = [axis, "sqlite"]
-        sets[f"axis-{axis}-pg"] = [axis, "postgres"]
     # One-line `run_bg <key> ... cargo ...` legs whose feature list is literal
     # (`default` has none: the empty set). A `$` in the list is a derived set
     # already read above; `--all-features` is reported, not compared.

@@ -6,10 +6,6 @@
 //! "kept" or "pending", never refused. Both backends.
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::moderation::{roster_vote, VoteState};
 use ciris_persist::ask::produce::{
@@ -479,20 +475,6 @@ async fn states(dsn: &str, backend: &str) -> Vec<String> {
 fn sqlite_a_key_record_that_arrives_early_is_held() {
     big(|| async {
         let fails = run("sqlite::memory:", "sqlite").await;
-        assert!(fails.is_empty(), "{}", fails.join("\n"));
-    });
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-fn postgres_a_key_record_that_arrives_early_is_held() {
-    big(|| async {
-        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        let fails = run(&dsn, "postgres").await;
-        fresh_pg::drop_pg(&base, &name).await;
         assert!(fails.is_empty(), "{}", fails.join("\n"));
     });
 }

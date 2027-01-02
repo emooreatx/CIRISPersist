@@ -39,13 +39,11 @@
 
 /// v61.1.0 (CIRISPersist#1233) — I1564–I1566: the audit gate is the
 /// hybrid-signed head.
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) mod hybrid_head_1233_invariants;
 pub mod merkle_leaf;
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub mod merkle_store;
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod service;
 /// v62.0.0 (slice D) — the head's signature form (earlier before the
 /// edition-2 ceremony row, composite after; read by form). Shared with the

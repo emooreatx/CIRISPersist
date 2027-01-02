@@ -3,19 +3,15 @@
   "i110-check-consent-scope-tokens": {
     "src/federation/admission.rs": 0,
     "src/federation/attestation_admit.rs": 0,
-    "src/store/postgres.rs": 0,
     "src/store/sqlite.rs": 0
   },
   "i26-cached-content-master": {
-    "src/store/postgres.rs": 1,
     "src/store/sqlite.rs": 1
   },
   "i26-uncached-content-master": {
-    "src/store/postgres.rs": 0,
     "src/store/sqlite.rs": 0
   },
   "i448-prev-head-check": {
-    "src/store/postgres.rs": 0,
     "src/store/sqlite.rs": 0
   },
   "i14-storage-floor-blobs": {
@@ -34,9 +30,6 @@
     "src/**/*.rs": 0
   },
   "620-sync-signing-verb": {
-    "src/**/*.rs": 0
-  },
-  "pg-provisioner-env-read": {
     "src/**/*.rs": 0
   },
   "cfg-test-forms": {

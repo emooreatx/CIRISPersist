@@ -365,8 +365,6 @@ pub fn claim_token_of<'a>(
 pub enum SqlDialect {
     /// SQLite: carriers as `GLOB` (case-sensitive, whole-string).
     Sqlite,
-    /// PostgreSQL: carriers as an anchored `~` regular expression.
-    Postgres,
 }
 
 // ── the report door ──────────────────────────────────────────────────

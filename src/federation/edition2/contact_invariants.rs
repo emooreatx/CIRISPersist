@@ -520,20 +520,6 @@ async fn sqlite() -> crate::store::sqlite::SqliteBackend {
     b
 }
 
-#[cfg(feature = "postgres")]
-async fn postgres() -> Option<crate::store::postgres::PostgresBackend> {
-    use crate::store::Backend as _;
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipping: CIRIS_PERSIST_TEST_PG_URL unset");
-        return None;
-    };
-    let b = crate::store::postgres::PostgresBackend::connect(&dsn)
-        .await
-        .unwrap();
-    b.run_migrations().await.unwrap();
-    Some(b)
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn a_user_code_first_contact_sqlite() {
@@ -548,30 +534,9 @@ async fn a_node_code_has_no_owner_step_sqlite() {
     Box::pin(node_code_body(&a, "sqlite")).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn a_user_code_first_contact_postgres() {
-    let Some(a) = postgres().await else { return };
-    Box::pin(user_code_body(&a, "postgres")).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn a_node_code_has_no_owner_step_postgres() {
-    let Some(a) = postgres().await else { return };
-    Box::pin(node_code_body(&a, "postgres")).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn an_owner_device_presented_in_a_code_resolves_only_while_live_sqlite() {
     let a = sqlite().await;
     Box::pin(owner_device_body(&a, "sqlite")).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn an_owner_device_presented_in_a_code_resolves_only_while_live_postgres() {
-    let Some(a) = postgres().await else { return };
-    Box::pin(owner_device_body(&a, "postgres")).await;
 }

@@ -30,7 +30,7 @@ pub(crate) const SQLITE_SUBSEC_DEFAULT: &str = "datetime('now', 'subsec')";
 pub(crate) const SQLITE_PORTABLE_DEFAULT: &str = "strftime('%Y-%m-%d %H:%M:%f', 'now')";
 
 /// Parse `evidence/migration_checksums.tsv` into `(dialect, version) -> (name, checksum)`.
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 fn read_manifest(text: &str) -> std::collections::BTreeMap<(String, i32), (String, String)> {
     let mut out = std::collections::BTreeMap::new();
     for line in text.lines() {
@@ -56,7 +56,7 @@ fn read_manifest(text: &str) -> std::collections::BTreeMap<(String, i32), (Strin
     out
 }
 
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 fn manifest_path() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("evidence/migration_checksums.tsv")
 }
@@ -66,7 +66,8 @@ fn manifest_path() -> std::path::PathBuf {
 fn files_on_disk() -> Vec<(String, i32, std::path::PathBuf)> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
     let mut out = Vec::new();
-    for dialect in ["sqlite", "postgres"] {
+    #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
+    for dialect in ["sqlite"] {
         let dir = root.join(dialect).join("lens");
         let mut entries: Vec<_> = std::fs::read_dir(&dir)
             .unwrap_or_else(|e| panic!("read {dir:?}: {e}"))
@@ -89,7 +90,7 @@ fn files_on_disk() -> Vec<(String, i32, std::path::PathBuf)> {
 
 /// Every migration file in the tree, as `(dialect, version, name, checksum)`,
 /// computed with the runner's (refinery's) hasher.
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 fn checksums_on_disk() -> Vec<(String, i32, String, String)> {
     files_on_disk()
         .into_iter()
@@ -119,7 +120,7 @@ mod tests {
     /// silently re-bless an edit to a SHIPPED migration — the exact thing
     /// #840 was. An existing row whose checksum no longer matches the file is
     /// a hard refusal: revert the edit, or write a new migration.
-    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[cfg(feature = "sqlite")]
     #[test]
     #[ignore = "writes evidence/migration_checksums.tsv; run deliberately"]
     fn emit_migration_checksum_manifest() {
@@ -173,7 +174,7 @@ mod tests {
     /// If this fails for a file you just ADDED, add its row. If it fails for
     /// a file you EDITED, revert the edit — the row is not the thing to
     /// change.
-    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[cfg(feature = "sqlite")]
     #[test]
     fn shipped_migration_bytes_never_change() {
         let manifest = read_manifest(&std::fs::read_to_string(manifest_path()).unwrap());
@@ -182,7 +183,8 @@ mod tests {
         // A from-disk gate that simply finds nothing must not pass: the
         // baseline is on disk for both dialects, and every file is pinned.
         let baseline = crate::store::edition_baseline::EDITION_TWO_BASELINE;
-        for dialect in ["sqlite", "postgres"] {
+        #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
+        for dialect in ["sqlite"] {
             assert!(
                 disk.iter()
                     .any(|(d, v, _, _)| d == dialect && *v == baseline),
@@ -239,7 +241,8 @@ mod tests {
     fn edition_two_begins_at_the_baseline() {
         let baseline = crate::store::edition_baseline::EDITION_TWO_BASELINE;
         let files = files_on_disk();
-        for dialect in ["sqlite", "postgres"] {
+        #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
+        for dialect in ["sqlite"] {
             let mine: Vec<_> = files.iter().filter(|(d, _, _)| d == dialect).collect();
             assert!(!mine.is_empty(), "{dialect}: no migrations on disk");
             let (_, v, path) = mine[0];

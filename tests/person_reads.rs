@@ -7,10 +7,6 @@
 //! `CIRIS_PERSIST_TEST_PG_URL` is set) postgres.
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_persist::ask::person::{person_rows, PAGE_MAX};
 use ciris_persist::ask::rows::decode_statement;
 use ciris_persist::federation::edition2::names::RowId;
@@ -182,20 +178,13 @@ async fn person_rows_pages_by_row_id_sqlite() {
     as_stored("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn person_rows_pages_by_row_id_postgres() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    as_stored(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 // ---- the plan: both sides of the page read are index searches -----------------
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    feature = "ceg-under-test",
+    ignore = "it asks SQLite itself, its tables or its plans (#1389)"
+)]
 async fn the_page_read_uses_both_key_indexes_on_sqlite() {
     use ciris_persist::federation::edition2::store::ROWS_OF_KEY_SQLITE;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -230,45 +219,6 @@ async fn the_page_read_uses_both_key_indexes_on_sqlite() {
         !plan.iter().any(|d| d.starts_with("SCAN ceg_statements")),
         "no table scan: {plan:?}"
     );
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn the_page_read_uses_both_key_indexes_on_postgres() {
-    use ciris_persist::federation::edition2::store::ROWS_OF_KEY_POSTGRES;
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let _e = engine_on(&dsn).await; // runs the migrations
-    let (client, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-        .await
-        .expect("connect");
-    tokio::spawn(conn);
-    // A table this small is seq-scanned whatever the indexes are; the question
-    // is whether the indexes CAN answer, so seq scans are off.
-    client
-        .batch_execute("SET enable_seqscan = off")
-        .await
-        .expect("set");
-    let sql = ROWS_OF_KEY_POSTGRES
-        .replace("$1", "'k'")
-        .replace("$2", "'\\x'::bytea")
-        .replace("$3", "256");
-    let rows = client
-        .query(&format!("EXPLAIN {sql}"), &[])
-        .await
-        .expect("explain");
-    let plan: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
-    println!("PG PLAN {plan:?}");
-    for index in ["ceg_statements_author_row", "ceg_statements_sub_row"] {
-        assert!(
-            plan.iter().any(|l| l.contains(index)),
-            "{index} answers its side: {plan:?}"
-        );
-    }
-    drop(client);
-    fresh_pg::drop_pg(&base, &name).await;
 }
 
 // ---- existence is not revealed: an unknown identity reads as a self-only one --
@@ -329,15 +279,4 @@ async fn existence_is_not_revealed(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn person_rows_does_not_reveal_existence_sqlite() {
     existence_is_not_revealed("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn person_rows_does_not_reveal_existence_postgres() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    existence_is_not_revealed(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

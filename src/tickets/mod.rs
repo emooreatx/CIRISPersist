@@ -59,8 +59,6 @@
 //!   `tickets_invalid_argument`, `tickets_not_found`,
 //!   `tickets_conflict`, `tickets_backend`, `tickets_internal`.
 
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod service;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

@@ -9,7 +9,7 @@
 //!
 //! Every node is a real engine; its rows are carried into the hub through the
 //! statement door.
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
 
 use ciris_persist::ask::produce::{further_voice, Pen};
 use ciris_persist::federation::edition2::names::RowId;
@@ -370,56 +370,3 @@ async fn a_stray_cosigner_is_no_link_sqlite() {
 }
 
 // ---- postgres -----------------------------------------------------------------------
-
-#[cfg(feature = "postgres")]
-async fn fresh_pg() -> Option<(String, String, String)> {
-    let base = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok()?;
-    let name = format!("t_{}", uuid::Uuid::new_v4().simple());
-    let (client, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    client
-        .batch_execute(&format!("CREATE DATABASE {name}"))
-        .await
-        .expect("create db");
-    let (head, _) = base.rsplit_once('/').expect("a DSN with a database");
-    Some((format!("{head}/{name}"), base, name))
-}
-
-#[cfg(feature = "postgres")]
-async fn drop_pg(base: &str, name: &str) {
-    let (client, conn) = tokio_postgres::connect(base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    let _ = client
-        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .await;
-}
-
-#[cfg(feature = "postgres")]
-macro_rules! pg_twin {
-    ($name:ident, $body:ident) => {
-        #[tokio::test(flavor = "multi_thread")]
-        async fn $name() {
-            let Some((dsn, base, name)) = fresh_pg().await else {
-                // A skipped leg is loud: the probe log must show it ran.
-                panic!(concat!(
-                    stringify!($name),
-                    ": CIRIS_PERSIST_TEST_PG_URL unset, the postgres leg did not run"
-                ));
-            };
-            eprintln!(concat!(stringify!($name), ": running on postgres"));
-            $body(&dsn).await;
-            drop_pg(&base, &name).await;
-        }
-    };
-}
-
-#[cfg(feature = "postgres")]
-pg_twin!(ever_bound_follows_the_stated_scope_postgres, ever_bound_on);
-#[cfg(feature = "postgres")]
-pg_twin!(an_owner_binding_is_a_link_postgres, linked_on);
-#[cfg(feature = "postgres")]
-pg_twin!(a_stray_cosigner_is_no_link_postgres, stray_cosigner_on);

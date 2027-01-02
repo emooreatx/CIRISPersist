@@ -57,45 +57,6 @@ async fn a_row_that_cannot_be_read_yet_keeps_no_bytes() {
     body(&dsn, &sdsn).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_row_that_cannot_be_read_yet_keeps_no_bytes_on_postgres() {
-    let Some(base) = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let (admin, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect to the base test database");
-    tokio::spawn(conn);
-    let cut = base.rfind('/').expect("dsn has a database");
-    let mut names = Vec::new();
-    let mut dsns = Vec::new();
-    for _ in 0..2 {
-        let name = format!("ciris_keptrow_{}", uuid::Uuid::new_v4().simple());
-        admin
-            .batch_execute(&format!(r#"CREATE DATABASE "{name}""#))
-            .await
-            .expect("create");
-        dsns.push(format!("{}/{name}", &base[..cut]));
-        names.push(name);
-    }
-    let outcome = tokio::task::LocalSet::new()
-        .run_until({
-            let (d, s) = (dsns[0].clone(), dsns[1].clone());
-            async move { tokio::task::spawn_local(async move { body(&d, &s).await }).await }
-        })
-        .await;
-    for name in names {
-        let _ = admin
-            .batch_execute(&format!(r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#))
-            .await;
-    }
-    if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
-    }
-}
-
 async fn body(dsn: &str, sdsn: &str) {
     let a = person(0xE1, sdsn).await;
     let c = person(0xE2, sdsn).await;

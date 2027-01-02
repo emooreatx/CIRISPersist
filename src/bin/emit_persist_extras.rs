@@ -39,7 +39,7 @@ fn main() {
 fn build() -> Result<PersistExtras, String> {
     let supported_schema_versions: Vec<String> =
         SUPPORTED_VERSIONS.iter().map(|s| (*s).to_owned()).collect();
-    let migration_set_sha256 = hash_migration_set("migrations/postgres/lens")
+    let migration_set_sha256 = hash_migration_set("migrations/sqlite/lens")
         .map_err(|e| format!("migration_set_sha256: {e}"))?;
     let dep_tree_sha256 = hash_dep_tree().map_err(|e| format!("dep_tree_sha256: {e}"))?;
     Ok(PersistExtras {
@@ -99,7 +99,7 @@ fn hash_migration_set(dir: &str) -> Result<String, String> {
 
 /// SHA-256 over a normalised `cargo tree` output. Reads the lockfile-
 /// like dep snapshot from `cargo tree --target <triple> --features
-/// postgres,pyo3 --prefix none --no-dedupe`, sorts the lines
+/// pyo3-sqlite --prefix none --no-dedupe`, sorts the lines
 /// to remove order non-determinism, and hashes.
 ///
 /// The target triple comes from `CIRIS_PERSIST_DEP_TARGET` (CI sets
@@ -109,7 +109,7 @@ fn hash_dep_tree() -> Result<String, String> {
     let mut cmd = std::process::Command::new("cargo");
     cmd.arg("tree")
         .arg("--features")
-        .arg("postgres,pyo3")
+        .arg("pyo3-sqlite")
         .arg("--prefix")
         .arg("none")
         .arg("--no-dedupe");
