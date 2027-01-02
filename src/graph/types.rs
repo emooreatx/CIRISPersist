@@ -175,6 +175,14 @@ pub struct NodeFilter {
     pub node_type: Option<String>,
     /// JSONB containment predicate — passed as the `@>` operator
     /// right-hand side. e.g. `{"tags": ["audit"]}`.
+    ///
+    /// What is promised, as far as SQLite's answers go today: each key of this object is in the node's attributes and equal to the value given.
+    /// A key is a name at the top level, or a path of names with dots (`a.b`), `"` around a name that needs it, and `[n]` for
+    /// a place in a list; anything else is `InvalidArgument`, whatever nodes there are. Equal is equal as JSON: a text only
+    /// with a text, `true` only with `true`, numbers by their value (`1` is `1.0`), lists and objects by what they hold. It is
+    /// no containment of parts of a list (`{"tags": ["audit"]}` wants the list `["audit"]`). A node whose attributes cannot be
+    /// read is an error, and no match. SQLite's store may say more than this (it takes `true` for 1, and a list for its text);
+    /// no caller may rely on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attributes_contains: Option<serde_json::Value>,
     /// Inclusive lower bound on `updated_at`.
