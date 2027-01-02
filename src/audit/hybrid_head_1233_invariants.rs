@@ -27,7 +27,6 @@
 //!   signer (the gate asks about the signer the verifier pinned).
 //!
 //! I1564 and I1565 run on sqlite and postgres; I1566 is backend-free.
-//! `audit_chain_proof`'s own leg is `ffi::pyo3`'s I1567.
 
 #[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
 pub(crate) mod bodies {
@@ -249,9 +248,8 @@ pub(crate) mod bodies {
         );
     }
 
-    /// I1565, the service leg — `AuditService::current_sth` (what
-    /// `audit_chain_proof` serves) refuses
-    /// the same stored earlier-form head by name.
+    /// I1565, the service leg — `AuditService::current_sth` serves the
+    /// stored earlier-form head as itself.
     pub(crate) fn assert_current_sth_serves_the_stored_head(
         got: Result<Option<SignedTreeHead>, crate::audit::Error>,
         who: &str,
