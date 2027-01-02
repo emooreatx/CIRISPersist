@@ -1338,34 +1338,21 @@ async fn a_recall_reads_the_secret_and_its_key_in_one_moment() {
     }
 }
 
-/// Recalls beside changes of the key that never stop: every one gives the text.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn every_recall_beside_changes_of_the_key_gives_the_text() {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+/// A whole change of the key comes between the read of the secret and that of its key, in one recall after the other. Each gives the text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recall_with_a_change_of_the_key_in_its_middle_gives_the_text() {
     let ceg = Arc::new(CegBackend::open_in_memory().await.expect("a store"));
     ceg.rotate_master_key(None, me()).await.expect("a key");
     some(&*ceg).await;
-    let is_over = Arc::new(AtomicBool::new(false));
-    let mut readers = vec![];
-    for _ in 0..3 {
-        let (ceg, is_over) = (Arc::clone(&ceg), Arc::clone(&is_over));
-        readers.push(tokio::spawn(async move {
-            let mut n = 0;
-            while !is_over.load(SeqCst) {
-                let said = ceg.recall_secret(ID, "why".into(), me(), true).await;
-                let said = said.expect("recalled").expect("an answer");
-                assert_eq!((said.value.as_deref(), said.error), (Some("four"), None));
-                n += 1;
-            }
-            n
-        }));
-    }
-    for _ in 0..40 {
-        assert!(change(&*ceg).await.0);
-    }
-    is_over.store(true, SeqCst);
-    for reader in readers {
-        assert!(reader.await.expect("the text each time") > 40);
+    for n in 1..6 {
+        let (here, now) = (Arc::clone(&ceg), tokio::runtime::Handle::current());
+        let does = move |_: &CegStore| assert!(now.block_on(change(&*here)).0);
+        once_between(&ceg, KEYS.rows, does).await;
+        let said = ceg.recall_secret(ID, "why".into(), me(), true).await;
+        let said = said.expect("recalled").expect("an answer");
+        assert_eq!((said.value.as_deref(), said.error), (Some("four"), None));
+        let stats = ceg.get_service_stats().await.expect("the statistics");
+        assert_eq!(stats.rotation_count, n, "it was changed");
     }
 }
 

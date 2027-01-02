@@ -28,4 +28,4 @@ jobs:
       - name: with each fault
         run: |
           F="$(python3 scripts/ci_feature_matrix.py set ceg)"
-          for m in 0 1 2 3; do echo "=== fault $m"; CIRIS_M=$m cargo nextest run --no-fail-fast --features "$F" --lib -E 'test(a_recall_reads_the_secret_and_its_key_in_one_moment) | test(every_recall_beside_changes)' || true; done
+          for m in 0 1 2 3; do echo "=== fault $m"; CIRIS_M=$m cargo nextest run --no-fail-fast --features "$F" --lib -E 'test(a_recall_reads_the_secret_and_its_key_in_one_moment) | test(a_recall_with_a_change_of_the_key)' || true; done
