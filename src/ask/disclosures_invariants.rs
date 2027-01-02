@@ -36,6 +36,19 @@ use crate::federation::erasable::{self, split};
 use crate::signing::LocalSigner;
 use crate::Engine;
 
+/// The backend of an engine by its address, whichever store that is.
+macro_rules! on_backend {
+    ($engine:expr, $b:ident => $do:expr) => {
+        match $engine.backend() {
+            crate::BackendDispatch::Sqlite($b) => $do,
+            #[cfg(feature = "ceg")]
+            crate::BackendDispatch::Ceg($b) => $do,
+            #[cfg(feature = "postgres")]
+            crate::BackendDispatch::Postgres($b) => $do,
+        }
+    };
+}
+
 struct Person {
     signer: Arc<LocalSigner>,
     engine: Engine,
@@ -573,8 +586,8 @@ async fn chat_body(node: &Engine, a: &Person, b: &Person, x: &Person) {
     // An erased set never arrives: once a tombstone stands for its digest,
     // the row leaves the feed although its bytes are gone.
     let notice_id = "cd".repeat(32);
-    let cut = crate::ask::disclosures::cut_disclosures_for(
-        b.engine.sqlite_backend().expect("sqlite").as_ref(),
+    let cut = on_backend!(b.engine, on => crate::ask::disclosures::cut_disclosures_for(
+        on.as_ref(),
         &row,
         &crate::ask::disclosures::CutAct::Notice {
             notice_id: &notice_id,
@@ -584,7 +597,7 @@ async fn chat_body(node: &Engine, a: &Person, b: &Person, x: &Person) {
         "node",
         chrono::Utc::now(),
     )
-    .await
+    .await)
     .unwrap();
     assert!(
         matches!(cut, crate::ask::disclosures::Cut::Tombstoned { .. }),
@@ -950,7 +963,7 @@ where
         !env.windows(note.len()).any(|w| w == note.as_bytes()),
         "the envelope carries no plain note"
     );
-    let held = held_disclosures(d, &sealed).await.unwrap();
+    let held = held_disclosures(d, &row, &sealed).await.unwrap();
     assert_eq!(held, set, "it opens to its digest");
 
     // C27: served to no peer, the row's own self included, even one the
@@ -1012,7 +1025,7 @@ where
         matches!(cut, Cut::Tombstoned { ref by, deleted: 1, .. } if *by == notice_id),
         "{cut:?}"
     );
-    assert!(held_disclosures(d, &c_sealed).await.unwrap().is_empty());
+    assert!(held_disclosures(d, &c_row, &c_sealed).await.unwrap().is_empty());
     assert!(d
         .purge_tombstoned("blob", &hex::encode(c_set.digests()[0]))
         .await
@@ -1039,7 +1052,7 @@ where
         matches!(cut, Cut::Tombstoned { deleted: 1, ref digests, .. } if digests == &vec![digest]),
         "{cut:?}"
     );
-    assert!(held_disclosures(d, &sealed).await.unwrap().is_empty());
+    assert!(held_disclosures(d, &row, &sealed).await.unwrap().is_empty());
     assert!(d.get_blob(&address).await.unwrap().is_none());
     for x in [digest, address] {
         assert!(d
@@ -1059,7 +1072,7 @@ where
 #[tokio::test(flavor = "multi_thread")]
 async fn i2610_sqlite_a_self_rows_disclosure_is_sealed_at_rest() {
     let p = person(0x94).await;
-    sealed_body(p.engine.sqlite_backend().expect("sqlite").as_ref()).await;
+    on_backend!(p.engine, b => sealed_body(b.as_ref()).await);
 }
 
 #[cfg(feature = "postgres")]
@@ -1141,7 +1154,7 @@ where
         .await
         .unwrap();
     assert_eq!(
-        held_disclosures(d, &sealed).await.unwrap(),
+        held_disclosures(d, &row, &sealed).await.unwrap(),
         set,
         "withdrawal sweep: nothing is cut before the sweep runs"
     );
@@ -1149,7 +1162,7 @@ where
     let read = swept.read;
     assert!(read >= 1, "withdrawal sweep: the withdrawal is read");
     assert!(
-        held_disclosures(d, &sealed).await.unwrap().is_empty(),
+        held_disclosures(d, &row, &sealed).await.unwrap().is_empty(),
         "withdrawal sweep: the sweep cuts what the withdrawal takes"
     );
 }
@@ -1157,11 +1170,7 @@ where
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_the_withdrawal_sweep_cuts_a_held_withdrawal() {
     let p = person(0x96).await;
-    withdrawal_sweep_body(
-        p.engine.sqlite_backend().expect("sqlite").as_ref(),
-        &p.engine,
-    )
-    .await;
+    on_backend!(p.engine, b => withdrawal_sweep_body(b.as_ref(), &p.engine).await);
 }
 
 #[cfg(feature = "postgres")]
@@ -1278,7 +1287,7 @@ where
         if want == WithdrawalDescent::Nothing {
             assert_eq!(cut, Cut::Stands, "{dimension}");
             assert_eq!(
-                held_disclosures(d, &sealed).await.unwrap(),
+                held_disclosures(d, &row, &sealed).await.unwrap(),
                 set,
                 "{dimension}: nothing is dropped"
             );
@@ -1308,7 +1317,7 @@ where
                 matches!(cut, Cut::Tombstoned { deleted: 1, .. }),
                 "{dimension}: {cut:?}"
             );
-            assert!(held_disclosures(d, &sealed).await.unwrap().is_empty());
+            assert!(held_disclosures(d, &row, &sealed).await.unwrap().is_empty());
         } else if want == WithdrawalDescent::Row {
             // The whole row goes with its disclosures; the withdrawal stays
             // as the record, and a re-offer is refused under the tombstone.
@@ -1323,7 +1332,7 @@ where
                 ),
                 "{dimension}: {cut:?}"
             );
-            assert!(held_disclosures(d, &sealed).await.unwrap().is_empty());
+            assert!(held_disclosures(d, &row, &sealed).await.unwrap().is_empty());
             assert!(
                 matches!(
                     crate::ask::rows::load_row(d, &row).await.unwrap(),
@@ -1366,7 +1375,7 @@ where
                 matches!(cut, Cut::Tombstoned { deleted: 1, .. }),
                 "{dimension}: {cut:?}"
             );
-            assert!(held_disclosures(d, &sealed).await.unwrap().is_empty());
+            assert!(held_disclosures(d, &row, &sealed).await.unwrap().is_empty());
             assert_eq!(
                 keep_set(d, &row, &set, Presenter::Local).await.unwrap(),
                 KeepOutcome::Withdrawn,
@@ -1424,10 +1433,7 @@ fn the_families_a_later_row_reads_through_keep_their_statement() {
 #[tokio::test(flavor = "multi_thread")]
 async fn i2610_sqlite_a_withdrawal_drops_what_its_familys_descent_names() {
     let p = person(0x96).await;
-    Box::pin(descent_body(
-        p.engine.sqlite_backend().expect("sqlite").as_ref(),
-    ))
-    .await;
+    on_backend!(p.engine, b => Box::pin(descent_body(b.as_ref())).await);
 }
 
 #[cfg(feature = "postgres")]
