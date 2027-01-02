@@ -19,7 +19,7 @@ use facts::{
 pub(super) use left::Waits;
 pub use left::{BytesLeft, WhyLeft};
 pub(super) use work::{at_open, is_held};
-use work::{NewBlob, Write};
+use work::{row_of, NewBlob, Write};
 
 use super::held::Statements;
 use super::lost::Absence;
