@@ -1,0 +1,2 @@
+--test persons_in_rooms --test erasure_room_key --test erasure_stalled --test ask_moderation --test removed_item_stays_gone --test object_to_removal --test let_in_after_a_removal --test removal_closes_the_room --test takedown_v62
+not test(/postgres/)
