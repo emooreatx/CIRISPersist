@@ -1,0 +1,2 @@
+--lib --test tables_secrets --test secrets_wiped --success-output final
+test(secrets) | test(store::ceg::tables) | test(store::ceg::lost) | test(speed_of) | binary(tables_secrets) | binary(secrets_wiped)
