@@ -654,6 +654,19 @@ async fn changes_page_over_unrelated_statements() {
         assert_eq!(pages, total, "one page per statement examined");
 
         let mine = [a, c, w];
+        // In one page too, a withdrawal comes after the row it takes back.
+        let whole = node_routes_changed_since(d.as_ref(), None, 1_000).await;
+        let whole = whole.unwrap().changes;
+        let order: Vec<RowId> = whole.iter().map(|(r, _)| *r).collect();
+        let order: Vec<RowId> = order.into_iter().filter(|r| mine.contains(r)).collect();
+        assert_eq!(order, mine, "one page");
+        // The withdrawal is among the rows of the person's list, and no reading that waits for a
+        // key's rows waits for it.
+        use ciris_persist::ask::rows::{key_lane, key_lane_of};
+        let node = [NODE.to_string()];
+        assert!(key_lane(d.as_ref(), &node).await.unwrap().contains(&w));
+        let lane = key_lane_of(d.as_ref(), &node).await.unwrap();
+        assert!(lane.contains(&a) && lane.contains(&c) && !lane.contains(&w));
         let ours: Vec<&(RowId, RouteChange)> =
             seen.iter().filter(|(r, _)| mine.contains(r)).collect();
         assert_eq!(ours.len(), 3, "seen: {seen:?}");
@@ -778,6 +791,7 @@ fn the_class_is_an_exact_match_on_the_family() {
     assert_eq!(feed_class_of("key"), FeedClass::Rest);
     assert_eq!(feed_class_of("xkey:record"), FeedClass::Rest);
     assert_eq!(feed_class_of("consent"), FeedClass::Rest);
+    assert_eq!(feed_class_of("mls:commit"), FeedClass::Membership);
     assert_eq!(feed_class_of(""), FeedClass::Rest);
     assert!(FeedClass::Identity < FeedClass::Accord && FeedClass::Accord < FeedClass::Membership);
     assert!(FeedClass::Membership < FeedClass::Chat && FeedClass::Chat < FeedClass::Rest);
