@@ -1,0 +1,45 @@
+name: rev talk
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  named:
+    name: ${{ matrix.on }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: "the new store", without: " none" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: the named tests
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/${{ matrix.without }}/}"; echo "F=$F" >> "$GITHUB_ENV"; echo "$F"
+          N="cargo nextest run --no-fail-fast --features $F --lib --test tables_graph --test tables_deferrals --test tables_correlations"
+          $N --no-run
+          C='(kind(lib) & test(/store::ceg::tables::/)) | (binary(tables_correlations) & !test(/on_sqlite/))'
+          D='(kind(lib) & test(/store::ceg::tables::/)) | (binary(tables_deferrals) & !test(/on_sqlite/))'
+          G='(kind(lib) & (test(/store::ceg::graph::/) | test(/an_agents_graph/) | test(/store::ceg::agent/) | test(/store::ceg::own_keys/))) | (binary(tables_graph) & !test(/on_sqlite/))'
+          for m in $(sed -n 1p .github/tests.txt); do
+            if [ $m -ge 40 ]; then E="$G"; elif [ $m -ge 20 ]; then E="$D"; elif [ $m -ge 7 ] && [ $m -le 9 ]; then E="$C | $D | $G"; else E="$C"; fi
+            RT_MISTAKE=$m timeout 900 $N -E "$E" --failure-output never --status-level none --final-status-level fail > out.txt 2>&1 || true
+            echo "MISTAKE $m: $(grep -E '^ *Summary' out.txt) :: $(grep -E '^ *(FAIL|SIGABRT|TIMEOUT|SIGSEGV|TRY)' out.txt | sed 's/.*) *//' | sed 's/^ciris-persist:*//' | sort -u | tr '\n' ';')"
+          done
