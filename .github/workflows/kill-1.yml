@@ -1,0 +1,31 @@
+name: the kill test, often
+on:
+  push:
+    branches: ['try/kill**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+jobs:
+  kill:
+    name: the kill test, alone and under load
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ postgres/} pyo3-sqlite"
+          cargo test --no-run --features "$F" --test move_over
+          bad=0
+          try() { cargo test --features "$F" --test move_over a_kill_from_outside -- --nocapture 2>&1 | grep -E "killed before|panicked|test result" || true; }
+          for i in 1 2 3 4 5; do try; done | tee alone.txt
+          for c in 1 2 3 4; do (while :; do sha256sum /dev/zero & p=$!; sleep 5; kill $p; sleep 3; done) & done
+          for i in 1 2 3 4 5 6 7 8; do try; done | tee load.txt
+          kill $(jobs -p) || true
+          test "$(cat alone.txt load.txt | grep -c 'test result: ok. 1 passed')" = 13
