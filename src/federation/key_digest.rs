@@ -92,7 +92,7 @@ pub const SQLITE_FN: &str = "ciris_sha256_ed25519_raw";
 ///
 /// # Errors
 /// sqlite refused the registration.
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "ceg"))]
 pub fn register_sqlite_fn(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     use rusqlite::functions::FunctionFlags;
     conn.create_scalar_function(
@@ -108,13 +108,6 @@ pub fn register_sqlite_fn(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
             }))
         },
     )
-}
-
-/// The postgres expression for the digest of a base64 pubkey column
-/// (`sha256`/`decode`/`encode` are built in and immutable).
-#[must_use]
-pub fn postgres_sql_expr(pubkey_base64_col: &str) -> String {
-    format!("encode(sha256(decode({pubkey_base64_col}, 'base64')), 'hex')")
 }
 
 #[cfg(test)]

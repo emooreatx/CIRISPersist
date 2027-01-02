@@ -4,10 +4,7 @@
 //! the withdrawn edge. A withdraw by another key is refused by the producer,
 //! and a forged one does not retire the edge. On sqlite, and on postgres when
 //! `CIRIS_PERSIST_TEST_PG_URL` is set.
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(feature = "sqlite")]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::accord_root::{
@@ -191,19 +188,4 @@ async fn run(dsn: &str, seeds: [[u8; 32]; 2]) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_withdrawn_acceptance_is_no_longer_counted() {
     run("sqlite::memory:", [[0x71; 32], [0x72; 32]]).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_withdrawn_acceptance_is_no_longer_counted() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&uuid::Uuid::new_v4().as_bytes().repeat(2));
-    let mut b = [0u8; 32];
-    b.copy_from_slice(&uuid::Uuid::new_v4().as_bytes().repeat(2));
-    run(&dsn, [a, b]).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

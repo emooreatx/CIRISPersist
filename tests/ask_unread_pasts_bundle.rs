@@ -116,11 +116,9 @@ async fn seat_reads_without_a_head_body(dsn: &str) {
 
 both!(
     sqlite_a_row_naming_a_held_bundle_and_a_room_row_is_no_part_of_the_reading,
-    postgres_a_row_naming_a_held_bundle_and_a_room_row_is_no_part_of_the_reading,
     names_bundle_and_room_row_body
 );
 both!(
     sqlite_a_bundles_seat_reads_and_an_occurrence_of_its_key_with_no_head_cannot_be_drafted,
-    postgres_a_bundles_seat_reads_and_an_occurrence_of_its_key_with_no_head_cannot_be_drafted,
     seat_reads_without_a_head_body
 );

@@ -4,7 +4,7 @@
 //! words arrive only after the withdrawal and the add. A sweep goes on past a
 //! withdrawal it cannot carry out. SQLite and PostgreSQL.
 
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
 
 #[path = "common/erase_scene.rs"]
 mod erase_scene;
@@ -245,30 +245,6 @@ async fn a_device_with_both_records_and_a_key_with_none_on_sqlite() {
     }
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_device_with_both_records_and_a_key_with_none_on_postgres() {
-    for case in [Case::Own, Case::Nobody] {
-        let Some((admin, names, d)) = pg_dbs(1).await else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        let out = tokio::task::LocalSet::new()
-            .run_until({
-                let d = d.clone();
-                async move {
-                    tokio::task::spawn_local(async move {
-                        other_body(&d[0], Scan::Tables(d[0].clone(), d[0].clone()), case).await
-                    })
-                    .await
-                }
-            })
-            .await;
-        drop_dbs(&admin, names).await;
-        out.expect("the postgres leg ran");
-    }
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_devices_withdrawal_cuts_once_its_add_arrives() {
@@ -278,26 +254,4 @@ async fn a_second_devices_withdrawal_cuts_once_its_add_arrives() {
         Scan::Disk(home.path().to_path_buf()),
     )
     .await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_second_devices_withdrawal_cuts_once_its_add_arrives_on_postgres() {
-    let Some((admin, names, d)) = pg_dbs(1).await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let out = tokio::task::LocalSet::new()
-        .run_until({
-            let d = d.clone();
-            async move {
-                tokio::task::spawn_local(async move {
-                    body(&d[0], Scan::Tables(d[0].clone(), d[0].clone())).await
-                })
-                .await
-            }
-        })
-        .await;
-    drop_dbs(&admin, names).await;
-    out.expect("the postgres leg ran");
 }

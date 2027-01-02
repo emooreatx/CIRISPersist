@@ -8,10 +8,6 @@
 #![cfg(feature = "sqlite")]
 #![allow(clippy::too_many_arguments)]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::audience::{may_receive, owned_nodes, MayReceive};
 use ciris_persist::ask::list_owed::{OwedAnswer, OwedInput, OwedRule};
@@ -843,21 +839,6 @@ async fn run(dsn_s: &str, dsn_c: &str, backend: &str) -> Vec<String> {
 fn sqlite_list_owed_contact() {
     big(|| async {
         let fails = run("sqlite::memory:", "sqlite::memory:", "sqlite").await;
-        assert!(fails.is_empty(), "{}", fails.join("\n"));
-    });
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-fn postgres_list_owed_contact() {
-    big(|| async {
-        let (Some(a), Some(b)) = (fresh_pg::fresh_pg().await, fresh_pg::fresh_pg().await) else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        let fails = run(&a.0, &b.0, "postgres").await;
-        fresh_pg::drop_pg(&a.1, &a.2).await;
-        fresh_pg::drop_pg(&b.1, &b.2).await;
         assert!(fails.is_empty(), "{}", fails.join("\n"));
     });
 }

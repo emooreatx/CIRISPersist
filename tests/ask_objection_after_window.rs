@@ -216,13 +216,3 @@ async fn body(dsn: &str) {
 async fn sqlite_an_objection_naming_an_unheld_row_is_not_skipped_when_the_window_is_over() {
     body("sqlite::memory:").await;
 }
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_an_objection_naming_an_unheld_row_is_not_skipped_when_the_window_is_over() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    body(&dsn).await;
-}

@@ -6,10 +6,6 @@
 //! (the content-grant walk's shape: `sub` the owner, one row per device).
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::key_grants::{grant_reading, ConcludedBy, GrantReading};
 use ciris_persist::ask::produce::{
@@ -257,16 +253,6 @@ macro_rules! both {
             #[tokio::test(flavor = "multi_thread")]
             async fn sqlite() {
                 $f("sqlite::memory:").await;
-            }
-            #[cfg(feature = "postgres")]
-            #[tokio::test(flavor = "multi_thread")]
-            async fn postgres() {
-                let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                    eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                    return;
-                };
-                $f(&dsn).await;
-                fresh_pg::drop_pg(&base, &name).await;
             }
         }
     };

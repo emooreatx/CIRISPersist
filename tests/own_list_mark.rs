@@ -6,10 +6,6 @@
 #![cfg(feature = "sqlite")]
 #![allow(clippy::too_many_arguments)]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::moderation::{roster_vote, VoteState};
 use ciris_persist::ask::occurrence_plan::{plan_evictions, plan_occurrences, PlannedDraft};
@@ -363,20 +359,6 @@ fn sqlite_own_list_mark() {
         if third.engine.own_list_mark().await.expect("mark") != m_again {
             fails.push("[sqlite] the mark differs between two reopenings".into());
         }
-        assert!(fails.is_empty(), "{}", fails.join("\n"));
-    });
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-fn postgres_own_list_mark() {
-    big(|| async {
-        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        let fails = run(&dsn, "postgres", fresh()).await;
-        fresh_pg::drop_pg(&base, &name).await;
         assert!(fails.is_empty(), "{}", fails.join("\n"));
     });
 }

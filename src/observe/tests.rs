@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::catalog::{self, TELEMETRY_CATALOG};
 use super::{Door, DoorReads, Fold, FoldReads, LocalCounters, StoreBackend, TelemetrySnapshot};
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 use crate::federation::read_probe;
 
 // ── I551 ─────────────────────────────────────────────────────────────────
@@ -165,19 +165,15 @@ fn i551_strip_comments_strips_both_shapes() {
 
 /// v60.0.0 (CIRISPersist#934 step 4) — the doors recorded by ONE shared fold
 /// rather than by each backend: `(Door ident, the file whose fold records it)`.
-const SHARED_FOLD_DOORS: &[(&str, &str)] = &[
-    ("ListLiveConsentGrantsBy", "federation/consent_admit.rs"),
-    ("ListLiveConsentGrantsFor", "federation/consent_admit.rs"),
-];
+const SHARED_FOLD_DOORS: &[(&str, &str)] =
+    &[("ListLiveConsentGrantsBy", "federation/consent_admit.rs")];
 
 /// Each backend file feeds the counters under its own backend label only.
 #[test]
 fn i551_each_backend_records_under_its_own_label() {
     let files = code_outside_observe();
-    for (file, own) in [
-        ("store/sqlite.rs", "Sqlite"),
-        ("store/postgres.rs", "Postgres"),
-    ] {
+    #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
+    for (file, own) in [("store/sqlite.rs", "Sqlite")] {
         let (_, code) = files
             .iter()
             .find(|(p, _)| p.ends_with(file))
@@ -712,7 +708,7 @@ fn i1164_a_read_credits_each_active_fold_exactly_once() {
 // ── I549 ─────────────────────────────────────────────────────────────────
 
 /// The probe's totals per door: (reads, rows, bytes).
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 fn probe_totals(log: &[read_probe::Read]) -> BTreeMap<&'static str, (u64, u64, u64)> {
     let mut out: BTreeMap<&'static str, (u64, u64, u64)> = BTreeMap::new();
     for r in log {
@@ -724,14 +720,14 @@ fn probe_totals(log: &[read_probe::Read]) -> BTreeMap<&'static str, (u64, u64, u
     out
 }
 
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 fn delta3(a: (u64, u64, u64), b: (u64, u64, u64)) -> (u64, u64, u64) {
     (b.0 - a.0, b.1 - a.1, b.2 - a.2)
 }
 
 /// One step of I549: `before` → `after` against the probe `log` the step
 /// produced. Returns the probe's (reads, rows) for the step.
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 fn assert_step(
     tag: &str,
     backend: StoreBackend,
@@ -777,7 +773,7 @@ fn assert_step(
 
 // ── I550 ─────────────────────────────────────────────────────────────────
 
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 pub(crate) async fn i550_the_snapshot_is_reachable_through_engine(
     dispatch: crate::engine::BackendDispatch,
     d: &dyn crate::federation::FederationDirectory,
@@ -825,7 +821,7 @@ pub(crate) async fn i550_the_snapshot_is_reachable_through_engine(
 
 // ── runners ──────────────────────────────────────────────────────────────
 
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 fn suffix() -> String {
     uuid::Uuid::new_v4().simple().to_string()[..12].to_owned()
 }
@@ -850,33 +846,6 @@ mod sqlite {
             crate::engine::BackendDispatch::Sqlite(d.clone()),
             &*d,
             StoreBackend::Sqlite,
-            &suffix(),
-        )
-        .await;
-    }
-}
-
-#[cfg(feature = "postgres")]
-mod postgres {
-    use super::*;
-    use crate::store::Backend as _;
-
-    async fn fresh() -> Option<std::sync::Arc<crate::store::postgres::PostgresBackend>> {
-        let dsn = crate::test_pg::empty_dsn()?;
-        let b = crate::store::postgres::PostgresBackend::connect(&dsn)
-            .await
-            .unwrap();
-        b.run_migrations().await.unwrap();
-        Some(std::sync::Arc::new(b))
-    }
-
-    #[tokio::test]
-    async fn i550() {
-        let Some(d) = fresh().await else { return };
-        i550_the_snapshot_is_reachable_through_engine(
-            crate::engine::BackendDispatch::Postgres(d.clone()),
-            &*d,
-            StoreBackend::Postgres,
             &suffix(),
         )
         .await;

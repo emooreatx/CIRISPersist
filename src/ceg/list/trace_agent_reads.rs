@@ -304,34 +304,3 @@ async fn agent_identity_filter_and_trace_agents_sqlite() {
     .unwrap_or_else(|e| panic!("plant the earlier-form row: {e}"));
     body(&b, &s).await
 }
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn agent_identity_filter_and_trace_agents_postgres() {
-    use crate::store::Backend as _;
-    let Some(dsn) = crate::test_pg::empty_dsn() else {
-        return;
-    };
-    let b = crate::store::postgres::PostgresBackend::connect(&dsn)
-        .await
-        .unwrap();
-    b.run_migrations().await.unwrap();
-    let s = uuid::Uuid::new_v4().simple().to_string();
-    let named = named_key(&s);
-    let (ed, mldsa) = crate::federation::tier_ingest::test_support::hybrid_pubkeys(&named);
-    b.get_client()
-        .await
-        .unwrap()
-        .execute(
-            "INSERT INTO cirislens.federation_keys (key_id, pubkey_ed25519_base64, \
-                pubkey_ml_dsa_65_base64, algorithm, identity_type, identity_ref, valid_from, \
-                registration_envelope, original_content_hash, scrub_signature_classical, \
-                scrub_key_id, scrub_timestamp, persist_row_hash, admitted_at) \
-             VALUES ($1, $2, $3, 'hybrid', 'agent', $1, '2026-01-01T00:00:00Z', '{}', '\\x00', \
-                'sig', $1, '2026-01-01T00:00:01Z', 'h', '2026-01-01T00:00:01Z')",
-            &[&named, &ed, &mldsa],
-        )
-        .await
-        .unwrap_or_else(|e| panic!("plant the earlier-form row: {e}"));
-    body(&b, &s).await
-}

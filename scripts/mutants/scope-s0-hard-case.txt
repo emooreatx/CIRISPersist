@@ -33,8 +33,7 @@
 # `store::silo_read_witnesses` (kind, recency, emitter and the unfiltered read).
 
 tests: test(/i1165|silo_read_witnesses/)
-features: postgres,sqlite
+features: sqlite
 
 src/federation/hard_case.rs project_hard_case_row hard_case_envelope
 src/store/sqlite.rs list_hard_case_events
-src/store/postgres.rs list_hard_case_events

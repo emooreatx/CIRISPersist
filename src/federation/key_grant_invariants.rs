@@ -27,7 +27,7 @@
 /// ([`carry_key_grant`](two_node::carry_key_grant),
 /// [`carry_bytes`](two_node::carry_bytes)), and one `exercise_*` per
 /// behavioural invariant.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub mod two_node {
     use crate::federation::attestation_apply::ReplicatedAttestationOutcome;
     use crate::federation::edition2::fixture_switch as e2;
