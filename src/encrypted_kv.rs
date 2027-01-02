@@ -864,27 +864,49 @@ impl ItsFile {
         }
         its.what = looks_like(&its.file).map_err(unread)?;
         // SQLite writes a first page into a file that is empty
-        if std::fs::metadata(&its.file).map_err(unread)?.len() == 0 && !crate::encrypted_kv::bad("empty_looked_at") {
+        if std::fs::metadata(&its.file).map_err(unread)?.len() == 0 {
             return Ok(its);
         }
-        match tables_in(&its.file) {
-            Ok((0, mark)) => its.mark = mark,
-            Ok(_) if crate::encrypted_kv::bad("no_look") => {}
-            Ok(_) => {
-                let why = "this file has tables that are not of sealed pairs. It was not touched";
-                return Err(says("sealed_file_shared", why));
-            }
-            Err(e) => match e.sqlite_error_code() {
-                Some(Code::DatabaseBusy | Code::DatabaseLocked) => {
-                    let why = "somebody else has this file open. It was not touched";
-                    return Err(says("sealed_file_in_use", why));
+        match tables_as_they_lie(&its.file) {
+            Ok(Tables { others, .. }) if others > 0 => return Err(is_shared()),
+            Ok(Tables { ours, mark, .. }) => {
+                its.mark = mark;
+                if ours == 0 {
+                    its.what = What::Unknown;
                 }
-                // these two alone say that the file is damaged
-                Some(Code::NotADatabase | Code::DatabaseCorrupt) if !crate::encrypted_kv::bad("no_damaged_file") => {}
-                _ => return Err(unread(e)),
-            },
+            }
+            Err(e) => is_damage(e)?,
+        }
+        if its.what == What::Ours {
+            its.mark = its.is_free()?.or(its.mark);
         }
         Ok(its)
+    }
+
+    /// **Only of a file that is ours, or whose path has a store**: an error if somebody else has it open, or if it has tables of somebody else in its write-ahead file. What the
+    /// mark says there.
+    ///
+    /// Behind a process that was killed in a write this does not play its journal back. SQLite says of such a file that it would have to, and that alone says that nobody
+    /// is writing.
+    fn is_free(&self) -> Result<Option<[u8; 32]>, KVError> {
+        use rusqlite::ErrorCode as Code;
+        let looked = match is_played_back(&self.file).map_err(unread)? {
+            true => is_being_written(&self.file).map(|is| (!is).then(Tables::default)),
+            false => tables_in(&self.file).map(Some),
+        };
+        let in_use = || {
+            let why = "somebody else has this file open. It was not touched";
+            says("sealed_file_in_use", why)
+        };
+        match looked {
+            Ok(None) => Err(in_use()),
+            Ok(Some(tables)) if tables.others > 0 => Err(is_shared()),
+            Ok(Some(tables)) => Ok(tables.mark),
+            Err(e) => match e.sqlite_error_code() {
+                Some(Code::DatabaseBusy | Code::DatabaseLocked) => Err(in_use()),
+                _ => is_damage(e).map(|()| None),
+            },
+        }
     }
 
     /// **Delete it, and what SQLite has beside it.** Whether there was anything. Zeros are written over each first; on a disk that writes elsewhere they can
@@ -897,16 +919,18 @@ impl ItsFile {
             What::NotThere if !is_known && self.link.is_some() => {
                 return Err(unread("its path is a link to a file that is not there"))
             }
-            What::NotThere if !is_known && !crate::encrypted_kv::bad("beside_nothing") => return Ok(false),
-            What::Unknown if !is_known && !crate::encrypted_kv::bad("any_file") => {
+            What::NotThere if !is_known => return Ok(false),
+            What::Unknown if !is_known => {
                 let why = "no store is known for this path, and nothing in the file says that it is one. It was not touched";
                 return Err(unread(why));
             }
+            // it was not asked for yet
+            What::Unknown => _ = self.is_free()?,
             _ => {}
         }
         let mut some = false;
         // the file itself last: as long as it is there, the same call goes on
-        for end in if crate::encrypted_kv::bad("file_first") { ["", "-journal", "-wal", "-shm"] } else { ["-journal", "-wal", "-shm", ""] } {
+        for end in ["-journal", "-wal", "-shm", ""] {
             let mut name = self.file.as_os_str().to_owned();
             name.push(end);
             some |= wiped(Path::new(&name)).map_err(not_deleted)?;
@@ -985,37 +1009,128 @@ fn looks_like(file: &Path) -> std::io::Result<What> {
         behind += n;
         is_cut_off = part[..n].iter().all(|b| *b == 0);
     }
-    if is_cut_off && (behind > 0 || !has_head) && !crate::encrypted_kv::bad("no_cut_off") {
+    if is_cut_off && (behind > 0 || !has_head) {
         Ok(What::Ours)
     } else {
         Ok(What::Unknown)
     }
 }
 
-/// How many tables this file has that are not of sealed pairs, and the store that its mark names. It holds the file alone while it looks.
-fn tables_in(file: &Path) -> rusqlite::Result<(i64, Option<[u8; 32]>)> {
+/// These two alone say that a file is damaged. Any other error says that it was not looked at.
+fn is_damage(e: rusqlite::Error) -> Result<(), KVError> {
+    use rusqlite::ErrorCode as Code;
+    match e.sqlite_error_code() {
+        Some(Code::NotADatabase | Code::DatabaseCorrupt) => Ok(()),
+        _ => Err(unread(e)),
+    }
+}
+
+fn is_shared() -> KVError {
+    let why = "this file has tables that are not of sealed pairs. It was not touched";
+    says("sealed_file_shared", why)
+}
+
+/// The tables of a file: how many are of sealed pairs and how many are not, and the store that its mark names.
+#[derive(Default)]
+struct Tables {
+    ours: i64,
+    others: i64,
+    mark: Option<[u8; 32]>,
+}
+
+impl Tables {
+    fn of(c: &Connection) -> rusqlite::Result<Self> {
+        let count = format!(
+            "SELECT count(*) FILTER (WHERE name IN ('{0}')), count(*) FILTER (WHERE name NOT IN ('{0}')) FROM sqlite_master \
+             WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'",
+            OURS.join("', '")
+        );
+        let (ours, others) = c.query_row(&count, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mark = "SELECT store FROM moved_to_the_ceg_store";
+        let mark = c.query_row(mark, [], |r| r.get(0)).ok();
+        Ok(Self { ours, others, mark })
+    }
+}
+
+/// **What the file itself has, and nothing is changed by it, whoever's it is**: no lock is taken, nothing is written, no journal is played back, and no file is made beside it. So it says
+/// nothing of what is only in a write-ahead file, and behind a write that was cut off it tells of the middle of it.
+fn tables_as_they_lie(file: &Path) -> rusqlite::Result<Tables> {
+    use rusqlite::OpenFlags;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let address = format!("{}?mode=ro&immutable=1", address_of(file));
+    Tables::of(&Connection::open_with_flags(address, flags)?)
+}
+
+/// The address by which SQLite opens this file, whose path is a whole one.
+fn address_of(file: &Path) -> String {
+    let mut path = file.as_os_str().as_encoded_bytes().to_vec();
+    if std::path::MAIN_SEPARATOR == '\\' {
+        // `\\?\C:\a` and `\\?\UNC\server\a` are how that system says it
+        if path.starts_with(br"\\?\UNC\") {
+            path.drain(..7);
+        } else if path.starts_with(br"\\?\") {
+            path.drain(..4);
+        }
+        path.iter_mut()
+            .filter(|b| **b == b'\\')
+            .for_each(|b| *b = b'/');
+        path.insert(0, b'/');
+    }
+    let mut address = String::from("file://");
+    for b in path {
+        if b.is_ascii_alphanumeric() || b"/:._-".contains(&b) {
+            address.push(char::from(b));
+        } else {
+            address.push_str(&format!("%{b:02X}"));
+        }
+    }
+    address
+}
+
+/// Whether a rollback journal is beside the file that SQLite would take for one of a write that was cut off, if nobody is writing. It goes by the first byte too.
+fn is_played_back(file: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    let mut name = file.as_os_str().to_owned();
+    name.push("-journal");
+    let mut first = [0];
+    match std::fs::File::open(name) {
+        Ok(mut journal) => Ok(journal.read(&mut first)? == 1 && first != [0]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether somebody is writing this file, which has a journal beside it. For who may only read, SQLite does not play one back: it says so.
+fn is_being_written(file: &Path) -> rusqlite::Result<bool> {
+    use rusqlite::{ffi::SQLITE_READONLY_ROLLBACK, OpenFlags};
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let c = Connection::open_with_flags(file, flags)?;
+    match c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())) {
+        // it found a lock of somebody who writes, and left the journal to them
+        Ok(()) => Ok(true),
+        Err(e) if e.sqlite_error().map(|e| e.extended_code) == Some(SQLITE_READONLY_ROLLBACK) => {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The same with what is in the write-ahead file, for a file that is ours. It holds the file alone while it looks.
+fn tables_in(file: &Path) -> rusqlite::Result<Tables> {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let c = Connection::open_with_flags(file, flags)?;
     // or its end would bring the write-ahead file into it, and delete that as it is
     c.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-        !crate::encrypted_kv::bad("look_changes"),
+        true,
     )?;
     c.execute_batch(
         "PRAGMA locking_mode = EXCLUSIVE; PRAGMA busy_timeout = 2000; BEGIN EXCLUSIVE; COMMIT",
     )?;
-    let others = c.query_row(
-        &format!(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' \
-             AND name NOT IN ('{}')",
-            OURS.join("', '")
-        ),
-        [],
-        |r| r.get(0),
-    )?;
-    let mark = "SELECT store FROM moved_to_the_ceg_store";
-    Ok((others, c.query_row(mark, [], |r| r.get(0)).ok()))
+    Tables::of(&c)
 }
 
 /// A place where a test can end the process.
@@ -1034,7 +1149,7 @@ fn wiped(file: &Path) -> std::io::Result<bool> {
     };
     let len = open.metadata()?.len();
     let (first, head) = (FIRST.min(len), (HEAD.len() as u64).min(len));
-    for (from, to) in if crate::encrypted_kv::bad("head_first") { [(0, head), (head, first), (first, len)] } else { [(first, len), (head, first), (0, head)] } {
+    for (from, to) in [(first, len), (head, first), (0, head)] {
         if from < to {
             open.seek(SeekFrom::Start(from))?;
             std::io::copy(&mut std::io::repeat(0).take(to - from), &mut open)?;
@@ -1470,10 +1585,6 @@ impl ciris_keyring::SecureBlobStorage for SoftwareRootAsSeed {
     fn diagnostics(&self) -> String {
         "persisted software content master (in-process, read-only)".into()
     }
-}
-
-pub(crate) fn bad(name: &str) -> bool {
-    std::env::var("CIRIS_BAD").is_ok_and(|v| v == name)
 }
 
 #[cfg(test)]
