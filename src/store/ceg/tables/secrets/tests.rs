@@ -152,7 +152,8 @@ impl Left {
     }
 }
 
-/// All that is read of a store, and what each secret says, as JSON.
+/// All that is read of a store, and what each secret says, as JSON. Without how often a pattern was met since yesterday: of the rows in a file that is
+/// another number on the day after.
 async fn told(s: &impl SecretsService) -> serde_json::Value {
     let mut all = serde_json::json!([
         s.list_stored_secrets(99, Default::default())
@@ -163,6 +164,7 @@ async fn told(s: &impl SecretsService) -> serde_json::Value {
         s.get_filter_config().await.expect("a filter"),
         s.is_healthy().await.expect("an answer"),
     ]);
+    all[2]["filter_matches_today"] = serde_json::Value::Null;
     for uuid in uuids(s).await {
         let recalled = s.recall_secret(&uuid, "why".into(), me(), true).await;
         let recalled = serde_json::to_value(recalled.expect("recalled")).expect("JSON");

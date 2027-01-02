@@ -35,6 +35,14 @@ jobs:
         run: |
           F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/${{ matrix.without }}/}"; echo "F=$F" >> "$GITHUB_ENV"; echo "$F"
           cargo nextest run --no-fail-fast --features "$F" $(sed -n 1p .github/tests.txt) -E "$(sed -n 2p .github/tests.txt)"
+      - name: the secrets' tests four years on
+        if: matrix.on == 'the new store'
+        run: |
+          sudo apt-get install -y faketime > /dev/null
+          for d in "+2days" "+4years"; do
+          FAKETIME_DONT_FAKE_MONOTONIC=1 faketime -f "$(date -u -d "$d" '+@%Y-%m-%d %H:%M:%S')" bash -c 'date; for b in target/debug/deps/ciris_persist-*; do [ -x "$b" ] && [ -f "$b" ] && "$b" --list 2>/dev/null | grep -q "tables::secrets::tests" && "$b" --test-threads 1 left_ twice lists_by order times_are written_as older; done; true' > later.txt 2>&1; grep -E "^test |test result|20[23][0-9]|panicked" later.txt | head -60
+          ! grep -qE "FAILED|panicked" later.txt && grep -q "test result: ok" later.txt
+          done
       - name: Clippy
         if: always()
         run: cargo clippy --all-targets --features "$F" -- -D warnings
