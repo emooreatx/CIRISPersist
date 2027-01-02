@@ -790,7 +790,9 @@ mod in_the_store {
         let engine = on_ceg(Path::new(&home).join("store")).await;
         let path = std::env::var("CIRIS_SEALED_PATH").unwrap_or("rooms.db".into());
         let path = Path::new(&home).join(path);
-        if std::env::var_os("CIRIS_SEALED_DELETE").is_some() {
+        if std::env::var_os("CIRIS_SEALED_JUDGE").is_some() {
+            assert!(engine.copy_was_judged().await.unwrap());
+        } else if std::env::var_os("CIRIS_SEALED_DELETE").is_some() {
             assert!(engine.delete_mls_state(&path).await.unwrap().was_there);
         } else {
             open(&engine, &path).await;
@@ -3118,36 +3120,276 @@ mod in_the_store {
         assert_eq!(*steps.lock().unwrap(), ["a commit of a deletion"]);
     }
 
-    /// **A copy of the main store has these keys too**, as they were when it was made: they are in the store itself. A path that got its store later begins empty in the copy, or says that
-    /// its file's keys were moved.
+    /// The store is taken away, and this copy is in its place.
+    fn put_back(home: &Path, copy: &str) {
+        let store = home.join("store");
+        std::fs::rename(&store, home.join(format!("newer than {copy}"))).unwrap();
+        std::fs::rename(home.join(copy), &store).unwrap();
+    }
+
+    /// How many states came with the copy and are held, how many were deleted, and whether it is judged.
+    fn of_the_copy(engine: &Engine) -> (u64, u64, bool) {
+        let from = engine.store_news().unwrap().from_a_copy;
+        let from = from.expect("it came from a copy");
+        (from.room_states_held, from.room_states_deleted, from.judged)
+    }
+
+    async fn is_held(engine: &Engine, path: &Path) {
+        let said = why(engine, path).await;
+        let words = ["sealed_store_of_a_copy", "copy_was_judged"];
+        assert!(words.iter().all(|word| said.contains(word)), "{said}");
+    }
+
+    /// The host's word about the copy, in a process that ends at this step.
+    fn judges_to_its_end(home: &Path, step: &str) -> bool {
+        let ended = a_child(home)
+            .env("CIRIS_SEALED_JUDGE", "1")
+            .env("CIRIS_MOVE_DIES_AT", step)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout).into_owned();
+        assert!(!said.contains("FAILED"), "{step}: {said}");
+        ended.status.success()
+    }
+
+    /// **A copy of the main store has these keys too, in an older state, and that one does not open**: not at the first start and not later, until the host has judged the copy. Then they are
+    /// gone, each path begins anew, and the news say how many it were. What was made since the start stays all the time. The host's word is cut off at each of its steps.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_copy_of_the_main_store_has_an_older_state() {
+    async fn the_states_of_a_copy_do_not_open_and_go_when_it_is_judged() {
+        for cut in [
+            "",
+            "what came with the copy is found",
+            "what came with the copy is deleted",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            with_a_file(home.path(), 30).await;
+            let store = home.path().join("store");
+            let path = |name: &str| home.path().join(name);
+            std::fs::copy(path("rooms.db"), path("moved later.db")).unwrap();
+            let engine = on_ceg(&store).await;
+            // one whose record is lost, one from a file, one that began here
+            fill(&open(&engine, &path("lost.db")).await, 3).await;
+            lose_records(&engine, &[], false).await;
+            let kv = open(&engine, &path("rooms.db")).await;
+            _ = engine.delete_mls_state(path("calls.db")).await.unwrap();
+            fill(&open(&engine, &path("calls.db")).await, 9).await;
+            engine.copy_store(path("copy")).await.unwrap().unwrap();
+            kv.put(SPACES[0], b"later", b"1").await.unwrap();
+            drop(open(&engine, &path("moved later.db")).await);
+            drop((kv, engine));
+            put_back(home.path(), "copy");
+
+            for start in 0..2 {
+                let engine = on_ceg(&store).await;
+                assert_eq!(of_the_copy(&engine), (3, 0, false), "start {start}");
+                let before = bytes_in(home.path());
+                for name in ["rooms.db", "calls.db", "rooms.db"] {
+                    is_held(&engine, &path(name)).await;
+                }
+                assert!(bytes_in(home.path()) == before);
+                let many = ceg(&engine).for_tests().fact_keys("SEALED_PAIRS").await;
+                assert!(many.unwrap().len() >= 31 + 10 + 4);
+                // a new path cannot be told from the one whose record is lost
+                if start == 0 {
+                    _ = engine.delete_mls_state(path("new.db")).await.unwrap();
+                }
+                let new = open(&engine, &path("new.db")).await;
+                assert_eq!(all(&new).await.len(), start * 7);
+                fill(&new, 7).await;
+            }
+
+            if !cut.is_empty() {
+                assert!(!judges_to_its_end(home.path(), cut));
+            }
+            let engine = on_ceg(&store).await;
+            let is_done = cut == "what came with the copy is deleted";
+            if is_done {
+                assert_eq!(of_the_copy(&engine), (0, 3, true), "the start ends it");
+            } else {
+                assert_eq!(of_the_copy(&engine), (3, 0, false), "{cut}");
+                is_held(&engine, &path("rooms.db")).await;
+            }
+            assert_eq!(engine.copy_was_judged().await.unwrap(), !is_done);
+            assert!(!engine.copy_was_judged().await.unwrap());
+            assert_eq!(of_the_copy(&engine), (0, 3, true), "{cut}");
+            let t = ceg(&engine).for_tests();
+            let many = t.fact_keys("SEALED_PAIRS").await.unwrap().len();
+            assert_eq!(many, 8, "the new one's");
+            assert_eq!(without_a_name(&engine), 0);
+            // where the emptied file is only its path says
+            assert!(path("rooms.db").exists());
+            assert_eq!(being_deleted(&engine), 1);
+            for name in ["rooms.db", "calls.db", "lost.db"] {
+                assert!(all(&open(&engine, &path(name)).await).await.is_empty());
+                assert!(!path(name).exists());
+            }
+            assert_eq!(being_deleted(&engine), 0);
+            let said = why(&engine, &path("moved later.db")).await;
+            assert!(said.contains("sealed_store_gone"), "{said}");
+            let new = open(&engine, &path("new.db")).await;
+            assert_eq!(all(&new).await.len(), 7);
+            new.put("one", b"a", b"1").await.unwrap();
+            fill(&open(&engine, &path("rooms.db")).await, 5).await;
+            drop((new, engine));
+            let engine = on_ceg(&store).await;
+            assert_eq!(of_the_copy(&engine), (0, 3, true));
+            let news = engine.store_news().unwrap();
+            assert!(news.is_well(), "{news:?}");
+            assert_eq!(all(&open(&engine, &path("rooms.db")).await).await.len(), 5);
+        }
+    }
+
+    /// The first start on a copy that had no state: what begins behind it is no older state, at no later start. And the first start is cut off when it has written down what came.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_begins_on_a_copy_is_not_of_the_copy() {
         let home = tempfile::tempdir().unwrap();
-        let (_, pairs) = with_a_file(home.path(), 30).await;
-        let (store, copy) = (home.path().join("store"), home.path().join("copy"));
-        let path = |name: &str| home.path().join(name);
-        std::fs::copy(path("rooms.db"), path("moved later.db")).unwrap();
+        let (store, path) = (home.path().join("store"), home.path().join("rooms.db"));
         let engine = on_ceg(&store).await;
-        let kv = open(&engine, &path("rooms.db")).await;
-        drop(open(&engine, &path("deleted later.db")).await);
-        assert!(engine.copy_store(&copy).await.unwrap().is_some());
-        kv.put(SPACES[0], b"later", b"1").await.unwrap();
-        fill(&open(&engine, &path("made later.db")).await, 3).await;
-        drop(open(&engine, &path("moved later.db")).await);
-        let done = engine.delete_mls_state(path("deleted later.db")).await;
-        assert!(done.unwrap().was_there);
-        drop((kv, engine));
-        std::fs::rename(&store, home.path().join("the newer one")).unwrap();
-        std::fs::rename(&copy, &store).unwrap();
+        engine.copy_store(home.path().join("a")).await.unwrap();
+        drop(engine);
+        put_back(home.path(), "a");
         let engine = on_ceg(&store).await;
-        assert!(all(&open(&engine, &path("rooms.db")).await).await == pairs);
-        let said = why(&engine, &path("moved later.db")).await;
-        assert!(said.contains("sealed_store_gone"), "{said}");
-        assert!(all(&open(&engine, &path("made later.db")).await)
-            .await
-            .is_empty());
-        let done = engine.delete_mls_state(path("deleted later.db")).await;
-        assert!(done.unwrap().was_there, "it is there again");
+        fill(&open(&engine, &path).await, 5).await;
+        drop(engine);
+        let engine = on_ceg(&store).await;
+        assert_eq!(all(&open(&engine, &path).await).await.len(), 5);
+        assert_eq!(of_the_copy(&engine), (0, 0, false));
+        // a copy of this one: now it is an older state. The host's word about the first copy says nothing of the second
+        for (copy, is_judged) in [("b", false), ("c", true)] {
+            let engine = on_ceg(&store).await;
+            if is_judged {
+                assert!(engine.copy_was_judged().await.unwrap());
+                assert_eq!(of_the_copy(&engine), (0, 1, true));
+                fill(&open(&engine, &path).await, 5).await;
+            }
+            engine.copy_store(home.path().join(copy)).await.unwrap();
+            drop(engine);
+            put_back(home.path(), copy);
+            assert!(!comes_to_its_end(
+                home.path(),
+                "what came with the copy is written down"
+            ));
+            let engine = on_ceg(&store).await;
+            assert_eq!(of_the_copy(&engine), (1, 0, false), "{copy}");
+            is_held(&engine, &path).await;
+        }
+        // for one path the host can say it at once, and then there is nothing left to delete
+        let engine = on_ceg(&store).await;
+        assert!(engine.delete_mls_state(&path).await.unwrap().was_there);
+        assert_eq!(of_the_copy(&engine), (0, 0, false));
+        fill(&open(&engine, &path).await, 4).await;
+        assert!(engine.copy_was_judged().await.unwrap());
+        assert_eq!(of_the_copy(&engine), (0, 0, true));
+        assert_eq!(all(&open(&engine, &path).await).await.len(), 4);
+    }
+
+    /// A file that the newer store had marked and not emptied has an older state too, whether the copy knew nothing of it or had begun to copy it, before its mark or behind it. One that was not marked is the
+    /// newest there is, and is taken over, also where that is cut off behind its mark.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_that_the_newer_store_had_marked_is_older_too() {
+        for (before, later, opens) in [
+            (None, Some("it is told"), false),
+            (Some("all are copied"), Some("it is told"), false),
+            (Some("after the mark"), None, false),
+            (None, None, true),
+            (Some("all are copied"), None, true),
+        ] {
+            let what = format!("before {before:?}, later {later:?}");
+            let home = tempfile::tempdir().unwrap();
+            let (_, pairs) = with_a_file(home.path(), 30).await;
+            let (store, path) = (home.path().join("store"), home.path().join("rooms.db"));
+            if let Some(before) = before {
+                assert!(!comes_to_its_end(home.path(), before));
+            }
+            let engine = on_ceg(&store).await;
+            engine.copy_store(home.path().join("copy")).await.unwrap();
+            drop(engine);
+            if let Some(later) = later {
+                assert!(!comes_to_its_end(home.path(), later));
+            }
+            put_back(home.path(), "copy");
+            if opens {
+                assert!(!comes_to_its_end(home.path(), "after the mark"), "{what}");
+                let engine = on_ceg(&store).await;
+                assert!(all(&open(&engine, &path).await).await == pairs, "{what}");
+                assert!(engine.copy_was_judged().await.unwrap());
+                assert!(all(&open(&engine, &path).await).await == pairs, "{what}");
+                continue;
+            }
+            assert_eq!(lines(&path, "moved_pairs"), 31, "{what}");
+            let engine = on_ceg(&store).await;
+            for is_judged in [false, true] {
+                if is_judged {
+                    assert!(engine.copy_was_judged().await.unwrap());
+                }
+                let said = why(&engine, &path).await;
+                assert!(said.contains("sealed_store_of_a_copy"), "{what}: {said}");
+                assert_eq!(lines(&path, "moved_pairs"), 31, "{what}");
+            }
+            assert!(engine.delete_mls_state(&path).await.unwrap().was_there);
+            assert!(all(&open(&engine, &path).await).await.is_empty(), "{what}");
+        }
+    }
+
+    /// What is left of the file of a state that was deleted with the copy waits for an open of its path, and only that file goes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_file_of_a_state_of_a_copy_goes_by_its_mark() {
+        for how in ["held", "another", "moved", "cut off"] {
+            let home = tempfile::tempdir().unwrap();
+            let (a, b) = (home.path().join("a"), home.path().join("b"));
+            with_a_file(&a, 30).await;
+            let path = a.join("rooms.db");
+            // as the newer store left it: marked, and with its pairs
+            assert!(!comes_to_its_end(&a, "it is told"));
+            let engine = on_ceg(a.join("store")).await;
+            engine.copy_store(a.join("copy")).await.unwrap();
+            drop(engine);
+            put_back(&a, "copy");
+            let engine = on_ceg(a.join("store")).await;
+            assert!(engine.copy_was_judged().await.unwrap());
+            assert_eq!(being_deleted(&engine), 1);
+            match how {
+                "held" => {
+                    let somebody = Connection::open(&path).unwrap();
+                    somebody.execute_batch("BEGIN IMMEDIATE").unwrap();
+                    let said = why(&engine, &path).await;
+                    assert!(said.contains("sealed_file_in_use"), "{said}");
+                    assert_eq!(being_deleted(&engine), 1);
+                }
+                "another" => {
+                    std::fs::rename(&path, a.join("kept")).unwrap();
+                    with_a_file(&b, 30).await;
+                    std::fs::copy(b.join("rooms.db"), &path).unwrap();
+                    let whole = bytes_in(&a);
+                    let said = why(&engine, &path).await;
+                    assert!(said.contains("sealed_file_not_deleted"), "{said}");
+                    assert!(bytes_in(&a) == whole);
+                    std::fs::rename(a.join("kept"), &path).unwrap();
+                }
+                "moved" => {
+                    drop(engine);
+                    std::fs::rename(&a, &b).unwrap();
+                    let engine = on_ceg(b.join("store")).await;
+                    assert_eq!(being_deleted(&engine), 1);
+                    let path = b.join("rooms.db");
+                    assert!(all(&open(&engine, &path).await).await.is_empty());
+                    assert!(!path.exists() && being_deleted(&engine) == 0);
+                    continue;
+                }
+                _ => {
+                    drop(engine);
+                    assert!(!comes_to_its_end(&a, "a part of a file is zeros"));
+                    assert!(path.exists());
+                    let engine = on_ceg(a.join("store")).await;
+                    assert_eq!(being_deleted(&engine), 1);
+                    assert!(all(&open(&engine, &path).await).await.is_empty());
+                    assert!(!path.exists() && being_deleted(&engine) == 0);
+                    continue;
+                }
+            }
+            assert!(all(&open(&engine, &path).await).await.is_empty(), "{how}");
+            assert!(!path.exists() && being_deleted(&engine) == 0, "{how}");
+        }
     }
 
     /// One name in two folders, with the emptied files there: only the one that is named goes, wherever all of it has moved.
@@ -3777,171 +4019,4 @@ mod in_the_store {
             }
         }
     }
-}
-
-#[cfg(feature = "ceg-under-test")]
-const MUTANTS: &[(&str, &str)] = &[
-    (
-        "sign_wiped",
-        "in_the_store::a_deletion_goes_on_from_every_step",
-    ),
-    (
-        "old_untold",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    (
-        "old_untold",
-        "in_the_store::a_deletion_knows_its_file_by_every_byte",
-    ),
-    (
-        "here_untold",
-        "in_the_store::a_deletion_knows_its_file_by_every_byte",
-    ),
-    (
-        "here_untold",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    (
-        "folder_unasked",
-        "in_the_store::a_deletion_waits_for_a_folder_that_is_not_there",
-    ),
-    (
-        "folder_unasked_moved",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    (
-        "link_unasked",
-        "in_the_store::a_deletion_waits_where_its_link_is_gone",
-    ),
-    (
-        "link_anywhere",
-        "in_the_store::a_deletion_waits_where_its_link_is_gone",
-    ),
-    (
-        "gone_unwritten",
-        "in_the_store::another_file_of_the_same_length_is_not_wiped",
-    ),
-    (
-        "gone_unwritten",
-        "in_the_store::a_deletion_waits_for_a_folder_that_is_not_there",
-    ),
-    (
-        "gone_unwritten",
-        "in_the_store::a_deletion_waits_where_its_link_is_gone",
-    ),
-    ("gone_unwritten", "in_the_store::the_order_of_a_deletion"),
-    (
-        "open_orders",
-        "in_the_store::another_file_of_the_same_length_is_not_wiped",
-    ),
-    (
-        "open_orders",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    (
-        "open_orders",
-        "in_the_store::a_deletion_waits_for_a_folder_that_is_not_there",
-    ),
-    (
-        "order_is_none",
-        "in_the_store::a_deletion_waits_where_its_link_is_gone",
-    ),
-    (
-        "order_is_none_file",
-        "in_the_store::a_deletion_knows_its_file_by_every_byte",
-    ),
-    (
-        "order_is_none_file",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    (
-        "order_is_none_file",
-        "in_the_store::a_deletion_waits_for_a_folder_that_is_not_there",
-    ),
-    ("others_wait", "in_the_store::held_deletions_do_not_add_up"),
-    (
-        "own_waits_not",
-        "in_the_store::held_deletions_do_not_add_up",
-    ),
-    (
-        "unread_goes",
-        "in_the_store::a_copy_deletes_nothing_where_the_record_is_lost",
-    ),
-    (
-        "door_takes_live",
-        "in_the_store::a_store_that_is_open_keeps_its_name",
-    ),
-    (
-        "live_unmended",
-        "in_the_store::a_store_that_is_open_keeps_its_name",
-    ),
-    (
-        "live_one_goes",
-        "in_the_store::a_store_that_is_open_keeps_its_name",
-    ),
-    (
-        "live_for_ever",
-        "in_the_store::a_store_that_is_open_keeps_its_name",
-    ),
-    (
-        "live_wiped_again",
-        "in_the_store::a_store_that_is_open_keeps_its_name",
-    ),
-    (
-        "door_in_two",
-        "in_the_store::what_nobody_can_name_goes_in_one_commit",
-    ),
-    (
-        "a_name_is_enough",
-        "in_the_store::a_file_that_is_not_ours_is_not_deleted",
-    ),
-    (
-        "zeros_are_enough",
-        "in_the_store::a_file_that_is_not_ours_is_not_deleted",
-    ),
-    (
-        "bytes_name_is_enough",
-        "in_the_store::a_file_that_is_not_ours_is_not_deleted",
-    ),
-];
-#[cfg(feature = "ceg-under-test")]
-#[test]
-#[ignore = "mutants"]
-fn mutants() {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                while let Some((bad, test)) =
-                    MUTANTS.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
-                {
-                    let done = std::process::Command::new(std::env::current_exe().unwrap())
-                        .args(["--exact", test, "--nocapture", "--include-ignored"])
-                        .env("CIRIS_BAD", bad)
-                        .output()
-                        .unwrap();
-                    let out = [done.stdout, done.stderr].concat();
-                    let out = String::from_utf8_lossy(&out).into_owned();
-                    assert!(out.contains("running 1 test"), "{test}");
-                    let why = out
-                        .split("panicked at")
-                        .nth(1)
-                        .unwrap_or("")
-                        .lines()
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    println!(
-                        "MUTANT {} {bad} {test}: {}",
-                        if done.status.success() {
-                            "LIVES"
-                        } else {
-                            "red"
-                        },
-                        why.chars().take(200).collect::<String>()
-                    );
-                }
-            });
-        }
-    });
 }

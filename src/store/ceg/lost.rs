@@ -1262,6 +1262,18 @@ impl Absence {
         from.unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(super) fn from_a_copy(&self) -> Option<super::FromACopy> {
+        *self.was_a_copy()
+    }
+
+    /// So many stores of rooms' keys came with the copy and are here still, and so many were deleted when the host had judged it.
+    #[cfg(feature = "encrypted-kv")]
+    pub(super) fn room_states_of_the_copy(&self, held: u64, deleted: u64) {
+        if let Some(from) = &mut *self.was_a_copy() {
+            (from.room_states_held, from.room_states_deleted) = (held, deleted);
+        }
+    }
+
     /// The host has judged what it means that this store is an older state.
     pub(super) fn copy_is_judged(&self) {
         if let Some(from) = &mut *self.was_a_copy() {

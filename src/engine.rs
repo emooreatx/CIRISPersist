@@ -2343,7 +2343,11 @@ impl Engine {
     /// `sealed_store_unsure` (nobody can tell whether this path had a store:
     /// records were lost, or both folders have moved),
     /// `sealed_store_deleted_elsewhere` (the host has deleted it by another
-    /// path, after its folder had moved), `sealed_store_not_begun`
+    /// path, after its folder had moved), `sealed_store_of_a_copy` (this main
+    /// store was put back from a copy, so these keys are older than the rooms:
+    /// they stay shut until
+    /// [`copy_was_judged`](Self::copy_was_judged) deletes them),
+    /// `sealed_store_not_begun`
     /// (the store could not be written), `sealed_move_full`, and
     /// `sealed_move_differs` (what was copied is not what the file has). Where
     /// the host has ordered a deletion of this path and it was cut off, this

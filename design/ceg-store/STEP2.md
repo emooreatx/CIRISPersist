@@ -383,7 +383,7 @@ damaged is `KVError::AuthFailure`, and this store's news names it. Where facts w
 Where nobody can tell whether a path had a store (its record is lost or cannot be read, or both folders have moved), the open is the error `sealed_store_unsure` and not an
 empty store, and it is counted as `sealed_store`. **A store ends only by the host's word**, `Engine::delete_mls_state(path)`, which needs no key: the pairs in one commit, and the
 SQLite file with what is beside it, if it is one of ours. It takes only what is proven to be that path's; what nobody can name has a door of its own, `Engine::delete_unnamed_mls_states()`. A deletion
-is written down first, so one that was cut off goes on at the next start. What a host does with each error of it and of the open is in `SEALED.md`. The hardware's seed is run with a stand-in, not with hardware.
+is written down first, so one that was cut off goes on at the next start, with the same file and no other: it is known by all its bytes, or by a number that the deletion wrote into it. Where that is not certain it waits for the host. What a host does with each error of it and of the open is in `SEALED.md`. The hardware's seed is run with a stand-in, not with hardware.
 
 **A node starts also where a whole log is lost** (`begin_lost_anew` is on). The store sets the files of that log aside in its folder and begins it anew.
 `Signal::LogLost` and `News::logs_lost` say which log, which files, and what it means: with the statements every erasure is forgotten, so an erased

@@ -1006,8 +1006,7 @@ impl ItsFile {
         }
         let mut some = false;
         for file in self.all() {
-            let keeps =
-                !crate::encrypted_kv::bad("sign_wiped") && sign.is_some() && file == self.file;
+            let keeps = sign.is_some() && file == self.file;
             some |= wiped(&file, keeps).map_err(not_deleted)?;
         }
         folder_synced(&self.file);
@@ -1057,12 +1056,9 @@ pub(crate) fn is_the_one(
         let (mut file, mut there) = (std::fs::File::open(file)?, vec![]);
         file.seek(SeekFrom::Start(SIGN.start))?;
         file.take(SIGN.end - SIGN.start).read_to_end(&mut there)?;
-        Ok(there == sign && !crate::encrypted_kv::bad("sign_unasked"))
+        Ok(there == sign)
     };
-    Ok(has_sign().map_err(unread)?
-        || !crate::encrypted_kv::bad("hash_unasked")
-            && hash == Some(&hash_of(file).map_err(unread)?)
-        || crate::encrypted_kv::bad("any_is_it"))
+    Ok(has_sign().map_err(unread)? || hash == Some(&hash_of(file).map_err(unread)?))
 }
 
 /// Take the link away whose file is gone. Whether it was there. One that leads to something stays.
@@ -1141,12 +1137,7 @@ fn looks_like(file: &Path) -> std::io::Result<(What, bool)> {
     let has_head = first.starts_with(HEAD);
     let has = |name: &str| first.windows(name.len()).any(|w| w == name.as_bytes());
     // the words that made the table have its columns
-    if has_head
-        && (has(MARK)
-            || has(OURS[0].0)
-                && (crate::encrypted_kv::bad("bytes_name_is_enough")
-                    || PAIR.iter().all(|column| has(column))))
-    {
+    if has_head && (has(MARK) || has(OURS[0].0) && PAIR.iter().all(|column| has(column))) {
         return Ok((What::Ours, has_head));
     }
     // what [`wiped`] leaves where it is cut off: zeros, with the first page or its head as the last that is there
@@ -1207,16 +1198,11 @@ impl Tables {
         let is = |(name, has): &(String, Option<String>)| {
             let has: Vec<_> = has.iter().flat_map(|has| has.split(' ')).collect();
             let ours = OURS.iter().find(|ours| ours.0 == name);
-            ours.filter(|ours| {
-                crate::encrypted_kv::bad("a_name_is_enough")
-                    || ours.1.iter().all(|column| has.contains(column))
-            })
+            ours.filter(|ours| ours.1.iter().all(|column| has.contains(column)))
         };
         let ours: Vec<_> = tables.iter().filter_map(is).map(|ours| ours.0).collect();
         // the zeros are of a file that is being emptied, and that one has its mark
-        let zeros_alone = !crate::encrypted_kv::bad("zeros_are_enough")
-            && ours.contains(&"moved_zeros")
-            && !ours.contains(&MARK);
+        let zeros_alone = ours.contains(&"moved_zeros") && !ours.contains(&MARK);
         let ours = ours.len() - usize::from(zeros_alone);
         let others = tables.len() - ours;
         let mark = "SELECT store, number FROM moved_to_the_ceg_store";
@@ -1275,12 +1261,17 @@ fn is_played_back(file: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// So long this connection waits for who has the file. It reads nothing for that.
+fn waits_for(c: &Connection, time: Duration) -> rusqlite::Result<()> {
+    c.execute_batch(&format!("PRAGMA busy_timeout = {}", time.as_millis()))
+}
+
 /// Whether somebody is writing this file, which has a journal beside it. For who may only read, SQLite does not play one back: it says so.
 fn is_being_written(file: &Path, waits: Duration) -> rusqlite::Result<bool> {
     use rusqlite::{ffi::SQLITE_READONLY_ROLLBACK, OpenFlags};
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let c = Connection::open_with_flags(file, flags)?;
-    c.busy_timeout(waits)?;
+    waits_for(&c, waits)?;
     match c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())) {
         // it found a lock of somebody who writes, and left the journal to them
         Ok(()) => Ok(true),
@@ -1296,7 +1287,7 @@ fn tables_in(file: &Path, waits: Duration) -> rusqlite::Result<Tables> {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let c = Connection::open_with_flags(file, flags)?;
-    c.busy_timeout(waits)?;
+    waits_for(&c, waits)?;
     // or its end would bring the write-ahead file into it, and delete that as it is
     c.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -1323,9 +1314,6 @@ fn signed(file: &Path, sign: &[u8; 32]) -> std::io::Result<()> {
     open.seek(SeekFrom::Start(SIGN.start))?;
     open.write_all(sign)?;
     step("a file has its sign");
-    if crate::encrypted_kv::bad("sign_unsynced") {
-        return Ok(());
-    }
     synced(&open)
 }
 
@@ -1790,10 +1778,6 @@ impl ciris_keyring::SecureBlobStorage for SoftwareRootAsSeed {
     fn diagnostics(&self) -> String {
         "persisted software content master (in-process, read-only)".into()
     }
-}
-
-pub(crate) fn bad(name: &str) -> bool {
-    std::env::var("CIRIS_BAD").is_ok_and(|v| v == name)
 }
 
 #[cfg(test)]
