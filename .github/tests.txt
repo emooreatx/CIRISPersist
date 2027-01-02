@@ -1,0 +1,2 @@
+--lib --success-output immediate
+test(tests::rev::m24) | test(tests::rev::m28) | test(tests::rev::rev2_)
