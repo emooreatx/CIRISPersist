@@ -1,0 +1,2 @@
+--lib --test tables_audit --test tables_traces --test ceg_traces --test ceg_more_cuts
+all()
