@@ -48,7 +48,7 @@ pub use crate::store::Backend;
 // cohort_scope admission primitive: scope variant, substrate-built
 // admission set + its sole builder, the §4.3 SQL predicate emitter, and
 // the structured refusal reason Commit E folds into the read `Error`.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub use crate::scope::build_caller_admission;
 pub use crate::scope::{CallerAdmission, CallerScope, ScopeRefusalReason};
 

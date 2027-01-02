@@ -289,7 +289,7 @@ impl Error {
 /// v54.0.0 (CIRISPersist#996) — fold `(status, count)` rows from a
 /// `GROUP BY status` into the typed map. An unknown status is an error, never
 /// dropped: a count that silently loses a status under-reports the depth.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub(crate) fn counts_from_rows(
     rows: Vec<(String, i64)>,
 ) -> Result<std::collections::HashMap<OutboundStatus, u64>, Error> {

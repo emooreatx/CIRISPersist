@@ -10,4 +10,3 @@ rule:
     regex: '(^|::|\.)resolve_persisted_content_master_cached$'
 files:
   - src/store/sqlite.rs
-  - src/store/postgres.rs

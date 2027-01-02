@@ -38,6 +38,17 @@ use crate::federation::{BlobStorage, FederationDirectory};
 use crate::signing::LocalSigner;
 use crate::Engine;
 
+/// The backend of an engine by its address, whichever store that is.
+macro_rules! on_backend {
+    ($engine:expr, $b:ident => $do:expr) => {
+        match $engine.backend() {
+            crate::BackendDispatch::Sqlite($b) => $do,
+            #[cfg(feature = "ceg")]
+            crate::BackendDispatch::Ceg($b) => $do,
+        }
+    };
+}
+
 struct Person {
     signer: Arc<LocalSigner>,
     engine: Engine,
@@ -88,12 +99,8 @@ async fn put(node: &Engine, st: &[u8]) {
 
 /// A device's content-KEM keys: those of the engine that IS the device.
 async fn kem_of(device_node: &Engine) -> (Vec<u8>, Vec<u8>) {
-    let id = device_node
-        .sqlite_backend()
-        .expect("sqlite")
-        .load_or_init_content_kem_identity()
-        .await
-        .expect("kem");
+    let id =
+        on_backend!(device_node, b => b.load_or_init_content_kem_identity().await).expect("kem");
     (
         B64.decode(id.x25519_pubkey_b64).unwrap(),
         B64.decode(id.ml_kem_768_pubkey_b64).unwrap(),
@@ -285,18 +292,8 @@ async fn self_body(node: &Engine, p: &Person, d: &Person, e: &Person, x: &Person
         live_devices(node, &p.pen.iss).await.contains(&d.pen.iss),
         "the Kernel reads the device as live"
     );
-    let backend_grant = match node.sqlite_backend() {
-        Some(b) => b.get_at_rest_grant(&addr1, &d.pen.iss).await.unwrap(),
-        #[cfg(feature = "postgres")]
-        None => node
-            .postgres_backend()
-            .expect("pg")
-            .get_at_rest_grant(&addr1, &d.pen.iss)
-            .await
-            .unwrap(),
-        #[cfg(not(feature = "postgres"))]
-        None => unreachable!("a sqlite-only build has a sqlite backend"),
-    };
+    let backend_grant =
+        on_backend!(node, b => b.get_at_rest_grant(&addr1, &d.pen.iss).await).unwrap();
     assert!(
         backend_grant.is_some(),
         "the device holds a grant on the envelope"
@@ -310,17 +307,8 @@ async fn self_body(node: &Engine, p: &Person, d: &Person, e: &Person, x: &Person
     let (bare, st, row, _set) = self_note(p, "cut short", 3500).await;
     put(node, &bare).await;
     let local = crate::ask::disclosures::Presenter::Local;
-    match node.sqlite_backend() {
-        Some(b) => crate::ask::disclosures::keep(b.as_ref(), &st, local).await,
-        #[cfg(feature = "postgres")]
-        None => {
-            let b = node.postgres_backend().expect("pg");
-            crate::ask::disclosures::keep(b.as_ref(), &st, local).await
-        }
-        #[cfg(not(feature = "postgres"))]
-        None => unreachable!("a sqlite-only build has a sqlite backend"),
-    }
-    .expect("sealed");
+    on_backend!(node, b => crate::ask::disclosures::keep(b.as_ref(), &st, local).await)
+        .expect("sealed");
     let served = || async {
         let got = node.fetch_disclosures(&d.pen.iss, &row).await;
         matches!(got.expect("fetch"), Fetched::Sealed(_))
@@ -368,9 +356,11 @@ async fn self_body(node: &Engine, p: &Person, d: &Person, e: &Person, x: &Person
         "{kept:?}"
     );
     let (_, payload1) = crate::federation::edition2::liveness::statement_parts(&bare1).unwrap();
-    let dd = d.engine.sqlite_backend().expect("sqlite");
     assert_eq!(
-        held_disclosures(dd.as_ref(), &payload1).await.unwrap(),
+        on_backend!(d.engine, b => {
+            held_disclosures(b.as_ref(), &RowId::of_statement(&bare1).unwrap(), &payload1).await
+        })
+        .unwrap(),
         set1,
         "the seal opens to its digest on the second device"
     );
@@ -440,18 +430,7 @@ async fn self_body(node: &Engine, p: &Person, d: &Person, e: &Person, x: &Person
     let (_, st2, row2, set2) = self_note(p, "after the eviction", 5000).await;
     put(node, &st2).await;
     let addr2 = address_of(dir.as_ref(), &set2).await;
-    let g2 = match node.sqlite_backend() {
-        Some(b) => b.get_at_rest_grant(&addr2, &d.pen.iss).await.unwrap(),
-        #[cfg(feature = "postgres")]
-        None => node
-            .postgres_backend()
-            .expect("pg")
-            .get_at_rest_grant(&addr2, &d.pen.iss)
-            .await
-            .unwrap(),
-        #[cfg(not(feature = "postgres"))]
-        None => unreachable!("a sqlite-only build has a sqlite backend"),
-    };
+    let g2 = on_backend!(node, b => b.get_at_rest_grant(&addr2, &d.pen.iss).await).unwrap();
     assert!(g2.is_none(), "nothing new is granted to an evicted device");
     assert_eq!(
         node.fetch_disclosures(&d.pen.iss, &row2)
@@ -539,18 +518,7 @@ async fn family_body(
     put(node, &st1).await;
     let addrs1 = addresses_of(dir.as_ref(), &set1).await;
     let grant = |addr: [u8; 32], who: String| async move {
-        match node.sqlite_backend() {
-            Some(b) => b.get_at_rest_grant(&addr, &who).await.unwrap(),
-            #[cfg(feature = "postgres")]
-            None => node
-                .postgres_backend()
-                .expect("pg")
-                .get_at_rest_grant(&addr, &who)
-                .await
-                .unwrap(),
-            #[cfg(not(feature = "postgres"))]
-            None => unreachable!("a sqlite-only build has a sqlite backend"),
-        }
+        on_backend!(node, b => b.get_at_rest_grant(&addr, &who).await).unwrap()
     };
     for a1 in &addrs1 {
         assert!(
@@ -595,6 +563,7 @@ async fn family_body(
         &prop_row.0,
         None,
         &RoomVoice::Public,
+        &[],
         3100,
     )
     .expect("accept");
@@ -610,6 +579,7 @@ async fn family_body(
             group: &group,
             member: &c.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: 3200,
             asserted_at_ms: 3200,
             voice: RoomVoice::Public,
@@ -678,6 +648,7 @@ async fn family_body(
             group: &group,
             member: &c.pen.iss,
             head: &head.0,
+            further_heads: &[],
             effective_at_ms: 4000,
             asserted_at_ms: 4000,
             voice: RoomVoice::Public,
@@ -730,26 +701,7 @@ async fn cascade_sqlite_a_self_note_reaches_the_second_device() {
         person(0xA7).await,
         person(0xA3).await,
     );
-    self_body(&p.engine, &p, &d, &e, &x).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn cascade_postgres_a_self_note_reaches_the_second_device() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let (p, d, e, x) = (
-        person(0xA4).await,
-        person(0xA5).await,
-        person(0xA8).await,
-        person(0xA6).await,
-    );
-    let node = Engine::with_signer_pre_genesis(p.signer.clone(), &dsn)
-        .await
-        .expect("pg engine");
-    self_body(&node, &p, &d, &e, &x).await;
+    Box::pin(self_body(&p.engine, &p, &d, &e, &x)).await;
 }
 
 /// Content is shared first; the second device's add arrives INCOMPLETE (it is
@@ -816,25 +768,6 @@ async fn cascade_sqlite_a_device_whose_add_completes_later_reads_what_was_shared
     late_add_body(&p.engine, &p, &d, &e, &x).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn cascade_postgres_a_device_whose_add_completes_later_reads_what_was_shared_first() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let (p, d, e, x) = (
-        person(0xB4).await,
-        person(0xB5).await,
-        person(0xB8).await,
-        person(0xB6).await,
-    );
-    let node = Engine::with_signer_pre_genesis(p.signer.clone(), &dsn)
-        .await
-        .expect("pg engine");
-    late_add_body(&node, &p, &d, &e, &x).await;
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn cascade_sqlite_a_family_note_reaches_a_newly_seated_member() {
     let a = person(0xB1).await;
@@ -846,27 +779,6 @@ async fn cascade_sqlite_a_family_note_reaches_a_newly_seated_member() {
         person(0xB6).await,
     );
     family_body(&a.engine, &a, &b, &bd, &c, &cd, &x, false).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn cascade_postgres_a_family_note_reaches_a_newly_seated_member() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let a = person(0xB7).await;
-    let (b, bd, c, cd, x) = (
-        person(0xB8).await,
-        person(0xB9).await,
-        person(0xBA).await,
-        person(0xBB).await,
-        person(0xBC).await,
-    );
-    let node = Engine::with_signer_pre_genesis(a.signer.clone(), &dsn)
-        .await
-        .expect("pg engine");
-    family_body(&node, &a, &b, &bd, &c, &cd, &x, false).await;
 }
 
 /// A real chat row blinds `text` and `note` together (CC 2.6.1.10): its two
@@ -883,27 +795,6 @@ async fn cascade_sqlite_a_row_with_text_and_note_carries_both_disclosures() {
         person(0xC6).await,
     );
     family_body(&a.engine, &a, &b, &bd, &c, &cd, &x, true).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn cascade_postgres_a_row_with_text_and_note_carries_both_disclosures() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let a = person(0xC7).await;
-    let (b, bd, c, cd, x) = (
-        person(0xC8).await,
-        person(0xC9).await,
-        person(0xCA).await,
-        person(0xCB).await,
-        person(0xCC).await,
-    );
-    let node = Engine::with_signer_pre_genesis(a.signer.clone(), &dsn)
-        .await
-        .expect("pg engine");
-    family_body(&node, &a, &b, &bd, &c, &cd, &x, true).await;
 }
 
 /// `p` removes `d` (an eviction of the key that took effect) and shares a note;
@@ -1042,20 +933,6 @@ async fn cascade_sqlite_a_returned_device_is_not_given_earlier_content_by_itself
     returned_body(&p.engine, &p, &d).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn cascade_postgres_a_returned_device_is_not_given_earlier_content_by_itself() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let (p, d) = (person(0xD3).await, person(0xD4).await);
-    let node = Engine::with_signer_pre_genesis(p.signer.clone(), &dsn)
-        .await
-        .expect("pg engine");
-    returned_body(&node, &p, &d).await;
-}
-
 /// A removal signed by a key that is no device of the person never took
 /// effect: the device stays on the list, and it has not "returned".
 async fn void_removal_body(node: &Engine, p: &Person, d: &Person, thief: &Person) {
@@ -1106,18 +983,4 @@ async fn void_removal_body(node: &Engine, p: &Person, d: &Person, thief: &Person
 async fn cascade_sqlite_a_removal_that_never_took_effect_makes_no_key_returned() {
     let (p, d, t) = (person(0xD5).await, person(0xD6).await, person(0xD7).await);
     void_removal_body(&p.engine, &p, &d, &t).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn cascade_postgres_a_removal_that_never_took_effect_makes_no_key_returned() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let (p, d, t) = (person(0xD8).await, person(0xD9).await, person(0xDA).await);
-    let node = Engine::with_signer_pre_genesis(p.signer.clone(), &dsn)
-        .await
-        .expect("pg engine");
-    void_removal_body(&node, &p, &d, &t).await;
 }

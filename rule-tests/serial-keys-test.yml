@@ -2,7 +2,7 @@ id: serial-keys
 valid:
   - |
     #[tokio::test]
-    #[serial_test::serial(postgres)]
+    #[serial_test::serial(engine_singleton)]
     async fn t() {}
   - |
     #[test]
@@ -31,7 +31,7 @@ invalid:
     fn t() {}
   - |
     #[test]
-    #[serial(postgres)]
+    #[serial(engine_singleton)]
     fn t() {}
   - |
     #[test]

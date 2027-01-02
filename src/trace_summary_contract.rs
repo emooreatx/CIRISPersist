@@ -15,7 +15,7 @@
 //! - [`TRACE_SUMMARY_EXTRACTION`] — the manifest of
 //!   `(event_type, flat_path, alias, agg, min_tier)` tuples;
 //! - both backends DERIVE their SELECT payload sections from it
-//!   ([`sqlite_payload_select_fragment`] / [`postgres_payload_select_fragment`])
+//!   ([`sqlite_payload_select_fragment`])
 //!   — the dialect differs (CASE WHEN vs FILTER, MIN/MAX-over-0/1 vs
 //!   BOOL_AND/OR, dynamic typing vs `::casts`), the CONTRACT cannot;
 //! - [`extraction_manifest_json`] + [`TRACE_SUMMARY_EXTRACTION_SHA256`]
@@ -512,31 +512,6 @@ pub fn sqlite_payload_select_fragment(fields: &[ExtractionField]) -> String {
                 et = f.event_type,
                 gate = tier_gate(f.min_tier),
                 path = f.flat_path,
-                alias = f.alias,
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Derive the Postgres payload-extraction SELECT fragment. Postgres
-/// dialect: `FILTER (WHERE …)` gates, `payload->>`, real `BOOL_AND`/
-/// `BOOL_OR` with `::bool`, `::float8`/`::int` casts.
-pub fn postgres_payload_select_fragment(fields: &[ExtractionField]) -> String {
-    fields
-        .iter()
-        .map(|f| {
-            let expr = match f.agg {
-                Agg::AvgF64 => format!("AVG((payload->>'{}')::float8)", f.flat_path),
-                Agg::MaxText => format!("MAX(payload->>'{}')", f.flat_path),
-                Agg::MaxInt => format!("MAX((payload->>'{}')::int)", f.flat_path),
-                Agg::BoolAnd => format!("BOOL_AND((payload->>'{}')::bool)", f.flat_path),
-                Agg::BoolOr => format!("BOOL_OR((payload->>'{}')::bool)", f.flat_path),
-            };
-            format!(
-                "{expr} FILTER (WHERE event_type = '{et}'{gate}) AS {alias}",
-                et = f.event_type,
-                gate = tier_gate(f.min_tier),
                 alias = f.alias,
             )
         })

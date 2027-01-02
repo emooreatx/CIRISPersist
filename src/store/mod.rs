@@ -8,23 +8,25 @@
 //! Phase 1; later phases fill in surfaces, never restructure the
 //! contract.
 
-/// v62.0.0 (FSD §6.4, P10): I1813–I1814. The attestation page in its order,
-/// postgres (the sqlite twins sit in `sqlite.rs`'s tests).
-#[cfg(all(test, feature = "postgres"))]
-mod attestation_page_order_pg_invariants;
 pub mod backend;
 /// v61 (CIRISPersist#934, S4a) — the `Backend` trait's gated doors (the two
 /// trace erasures, the two fountain writes), decided once, with the
 /// per-backend `BackendStore` executor.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub(crate) mod backend_plan;
+/// CIRISPersist#1389 — the backend on the CEG store (`ceg-store/`).
+#[cfg(feature = "ceg")]
+pub mod ceg;
 pub mod decompose;
 /// v8.0.0 (CIRISPersist#227) — the shared fountain read assembler.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub(crate) mod fountain_read;
+/// CIRISPersist#1389, step 4 — moving an SQLite store into the CEG store.
+#[cfg(feature = "ceg")]
+pub mod moving;
 /// In-library witnesses of the hard-case listing and the lifecycle views
 /// (the mutation scopes' witnesses; the mutants build runs the lib only).
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 mod silo_read_witnesses;
 // v3.12.x (CIRISPersist#156) — always-compiled migration-timing
 // diagnostic. Sibling to the `debug-tools`-gated panic hook in
@@ -47,17 +49,17 @@ pub mod edition_upgrade;
 mod edition_upgrade_invariants;
 /// v62.0.0 (CC 2.7) — I3604, I3605: a foreign-key refusal from either
 /// driver is the one wait, `federation_link_not_held`.
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 mod link_not_held_invariants;
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 mod manifest_blobs;
 /// #840 (I43/I44) — the migration-immutability gate and V070's repair.
 mod migration_immutability;
 /// v62.0.0 (WASM_UEFI_READINESS P6) — persist applies its own migrations:
 /// refinery's decisions, rows and checksums, with the instant the caller's.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub(crate) mod migration_runner;
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub mod migration_timing;
 /// v31.2.0 (CIRISPersist#670) — **the backend-parity gate.**
 ///
@@ -68,13 +70,6 @@ pub mod migration_timing;
 /// checks is compiled goes dark exactly where this class of defect lives.
 #[cfg(test)]
 mod parity;
-#[cfg(feature = "postgres")]
-pub mod postgres;
-/// v52.0.2 (CIRISServer#705, CIRISPersist#354) — the pool connector that
-/// runs a new connection on persist's own runtime when the polling thread has
-/// none of persist's (a foreign tokio copy's thread).
-#[cfg(feature = "postgres")]
-pub(crate) mod postgres_runtime_connect;
 // v54.0.0 (Codex round 2 on PR #1050) — every door on a one-connection pool.
 /// v61.1.0 (CIRISPersist#1231): I1550–I1557. No raw tokio runtime type
 /// built in persist's `.so` is walked by a foreign copy of persist's code.
@@ -89,6 +84,8 @@ mod host_seams_gate;
 /// v63.1.0 — from disk: link material is never record content.
 #[cfg(test)]
 mod link_material_gate;
+#[cfg(any(feature = "sqlite", feature = "ceg"))]
+pub(crate) mod old_sqlite;
 /// v61 (CIRISPersist#1166) — from disk: every Postgres checkout is the
 /// bounded one.
 #[cfg(test)]
@@ -96,8 +93,7 @@ mod pool_checkout_gate;
 /// v54.0.0 (Codex on PR #1050) — the striped per-record lock a wire-index
 /// re-index holds from its read through its replacement.
 pub(crate) mod record_locks;
-mod schema_parity;
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub(crate) mod scope_bind;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
@@ -111,7 +107,7 @@ pub mod sqlite_conn_model;
 /// door after an erasure write (`SqliteBackend::write_erasing`).
 #[cfg(feature = "sqlite")]
 pub(crate) mod sqlite_erasure_floor;
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "ceg"))]
 pub(crate) mod sqlite_temp;
 #[cfg(all(test, feature = "sqlite"))]
 mod sqlite_upgrade_invariants;
@@ -160,8 +156,6 @@ pub use decompose::{
     decompose, dedup_key, trace_dedup_shard_key, trace_dedup_shard_key_parts, Decomposed,
     TRACE_DEDUP_SHARD_COUNT,
 };
-#[cfg(feature = "postgres")]
-pub use postgres::PostgresBackend;
 #[cfg(feature = "sqlite")]
 pub use sqlite::SqliteBackend;
 pub use types::{
@@ -314,6 +308,12 @@ pub enum Error {
     /// [`crate::store::edition_upgrade`].
     #[error("{0}")]
     EarlierStore(crate::store::edition_upgrade::EarlierStoreRefusal),
+
+    /// CIRISPersist#1389 — the store of SQLite beside the folder could not be moved into it, and nothing was opened. The older store is as it was,
+    /// unless the reason says otherwise.
+    #[cfg(feature = "ceg")]
+    #[error("the older store was not moved: {0}")]
+    NotMoved(Box<crate::store::moving::over::Refused>),
 }
 
 // Bridge schema errors into the store layer.
@@ -352,6 +352,8 @@ impl Error {
             Error::Migration { .. } => "store_migration",
             Error::MigrationLockTimeout { .. } => "store_migration_lock_timeout",
             Error::EarlierStore(r) => r.kind(),
+            #[cfg(feature = "ceg")]
+            Error::NotMoved(_) => "store_not_moved",
             Error::FountainAdmit(e) => e.kind(),
             Error::FountainIntegrity(_) => "fountain_integrity",
             Error::AggregationMetaRejected(e) => e.kind(),
