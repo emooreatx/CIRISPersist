@@ -1,0 +1,2 @@
+--lib
+test(all_names_were_made_anew)
