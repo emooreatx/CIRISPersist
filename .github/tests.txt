@@ -1,0 +1,8 @@
+test(/store::ceg::probe::p2/)
+none
+F:nomerging
+F:askbefore
+F:endafter
+H:never
+H:early
+F:prefetch
