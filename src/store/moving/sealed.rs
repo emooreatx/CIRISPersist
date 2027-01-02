@@ -14,7 +14,7 @@ use super::look::{beside, file_of, itself};
 use super::old::{with_zeros, Old};
 use super::over::point;
 pub(crate) use super::over::Refused;
-use crate::encrypted_kv::{Keys, Sealed};
+use crate::encrypted_kv::{is_somebodys, Keys, Sealed, Tables};
 
 /// The pairs' table before the mark, and behind it.
 const BEFORE: &str = "encrypted_kv";
@@ -133,9 +133,20 @@ impl KeyFile {
             // nothing is in it, as if it were not there, and SQLite would write into it
             Ok(m) if m.is_file() && m.len() == 0 => Ok(None),
             Ok(m) if m.is_file() => {
+                let somebodys = || {
+                    Refused::Unclear("nothing in the file at its path says that it is one of sealed pairs. It was not touched")
+                };
+                if is_somebodys(&file).map_err(super::look::Error::Io)? {
+                    return Err(somebodys());
+                }
                 let file = Old::take_within(&file, millis)?;
                 // a file that is only looked at keeps its write-ahead file as it is
                 file.with(|c| c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true))?;
+                // with what is in its write-ahead file
+                let tables = file.with(Tables::of)?;
+                if tables.ours == 0 && tables.others > 0 {
+                    return Err(somebodys());
+                }
                 Ok(Some(Self(file)))
             }
             Ok(_) => Err(Refused::Unclear(

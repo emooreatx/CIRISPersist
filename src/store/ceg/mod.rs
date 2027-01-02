@@ -598,6 +598,11 @@ impl CegBackend {
             open.folder = folder;
             open.path = path.canonicalize()?;
             open._place = Some(place);
+            #[cfg(feature = "encrypted-kv")]
+            {
+                let (store, state) = (&open.store, &open.held);
+                tables::sealed_pairs::at_open(&held::Statements { store, state }, &open.path);
+            }
             Ok::<_, NotOpened>(open)
         };
         let open = shared::store_of(path, open);

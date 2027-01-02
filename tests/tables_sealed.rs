@@ -271,11 +271,15 @@ mod in_the_store {
         let kv = open(&engine, &home.path().join("a-name-of-rooms.db")).await;
         fill(&kv, 50).await;
         kv.put("a-namespace-in-clear", WORD, WORD).await.unwrap();
-        let keys = ceg(&engine)
-            .for_tests()
-            .fact_keys("SEALED_PAIRS")
-            .await
-            .unwrap();
+        // and of a file that is taken over the store keeps where it is
+        let old = on_sqlite(&master(&engine).await).await;
+        let moved = home.path().join("a-moved-file.db");
+        let t = ceg(&engine).for_tests();
+        let before = t.fact_keys("SEALED_PAIRS").await.unwrap();
+        drop(open(&old, &moved).await);
+        open(&engine, &moved).await;
+        let mut keys = t.fact_keys("SEALED_PAIRS").await.unwrap();
+        keys.retain(|key| before.contains(key));
         assert_eq!(keys.len(), 52, "51 and the one that tells the key");
         assert!(keys.iter().all(|k| k.len() == 96));
         drop((kv, engine));
@@ -287,6 +291,7 @@ mod in_the_store {
                     WORD,
                     b"a-namespace-in-clear",
                     b"a-name-of-rooms",
+                    b"a-moved-file",
                     b"group_state",
                 ] {
                     assert!(!has(&bytes, word), "{}", file.display());
@@ -810,6 +815,18 @@ mod in_the_store {
         ended.status.success()
     }
 
+    /// The same of a deletion.
+    fn deletes_to_its_end(home: &Path, step: &str) -> bool {
+        let ended = a_child(home)
+            .env("CIRIS_SEALED_DELETE", "1")
+            .env("CIRIS_MOVE_DIES_AT", step)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout).into_owned();
+        assert!(!said.contains("FAILED"), "{step}: {said}");
+        ended.status.success()
+    }
+
     fn is_marked(path: &Path) -> bool {
         let c = Connection::open(path).unwrap();
         let mark = "SELECT count(*) FROM sqlite_master WHERE name = 'moved_to_the_ceg_store'";
@@ -1196,11 +1213,11 @@ mod in_the_store {
             let before = t.fact_keys("SEALED_PAIRS").await.unwrap();
             let done = engine.delete_mls_state(&path).await.unwrap();
             let after = t.fact_keys("SEALED_PAIRS").await.unwrap();
-            // one that no record claims goes with it, and one whose record is there is another path's
+            // nothing says that one of them is this path's, so all stay, and those without a record are counted
             let is_nobodys = ["damaged", "no record"].contains(&how);
-            assert_eq!(done.was_there, is_nobodys, "{how}");
-            assert_eq!(after.is_empty(), is_nobodys, "{how}");
-            assert!(is_nobodys || after == before, "{how}");
+            assert!(!done.was_there, "{how}");
+            assert_eq!(done.without_record, usize::from(is_nobodys), "{how}");
+            assert!(after == before, "{how}");
             for _ in 0..2 {
                 let kv = open(&engine, &path).await;
                 assert_eq!(kv.get("one", b"a").await.unwrap(), None, "{how}");
@@ -1472,24 +1489,32 @@ mod in_the_store {
         }
     }
 
-    /// Cut off between the file and the pairs: all is there as before, and the same call ends it.
+    /// The host has ordered it, so nobody has to ask again: behind the word that it is being deleted, the next open of the store goes on to the end. Before that word all is as it was.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_deletion_that_was_cut_off_is_made_again() {
-        let home = tempfile::tempdir().unwrap();
-        let (_, pairs) = with_a_file(home.path(), 30).await;
-        let (path, store) = (home.path().join("rooms.db"), home.path().join("store"));
-        open(&on_ceg(&store).await, &path).await;
-        let ended = a_child(home.path())
-            .env("CIRIS_SEALED_DELETE", "1")
-            .env("CIRIS_MOVE_DIES_AT", "its file is deleted")
-            .output()
-            .unwrap();
-        assert!(!ended.status.success());
-        assert!(!path.exists());
-        let engine = on_ceg(&store).await;
-        assert!(all(&open(&engine, &path).await).await == pairs);
-        assert!(engine.delete_mls_state(&path).await.unwrap().was_there);
-        assert!(all(&open(&engine, &path).await).await.is_empty());
+    async fn a_deletion_that_was_cut_off_goes_on_by_itself() {
+        for at in [
+            "what is deleted is found",
+            "it is written down",
+            "its file is deleted",
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let (_, pairs) = with_a_file(home.path(), 30).await;
+            let (path, store) = (home.path().join("rooms.db"), home.path().join("store"));
+            open(&on_ceg(&store).await, &path).await;
+            assert!(!deletes_to_its_end(home.path(), at));
+            assert_eq!(path.exists(), at != "its file is deleted", "{at}");
+            let engine = on_ceg(&store).await;
+            if at == "what is deleted is found" {
+                assert!(all(&open(&engine, &path).await).await == pairs);
+                assert!(engine.delete_mls_state(&path).await.unwrap().was_there);
+            }
+            assert!(!path.exists(), "{at}");
+            let t = ceg(&engine).for_tests();
+            assert!(t.fact_keys("SEALED_PAIRS").await.unwrap().is_empty());
+            let records = t.fact_keys("SEALED_PAIRS_LISTED").await.unwrap();
+            assert!(records.is_empty(), "{at}");
+            assert!(all(&open(&engine, &path).await).await.is_empty(), "{at}");
+        }
     }
 
     /// A put at the time of a deletion is there before it and goes, or comes behind it and is an error. No pair is left without a store.
@@ -1826,18 +1851,30 @@ mod in_the_store {
                 ("head", head.to_vec()),
                 ("head and more", [&head[..], &[1; 9_000]].concat()),
                 ("no main-wal", b"somebody's".to_vec()),
+                // what a deletion leaves that was cut off, where none was
+                ("zeros", vec![0; 9_000]),
+                ("a zero", vec![0]),
+                ("head and zeros", [&head[..], &[0; 9_000]].concat()),
             ] {
                 std::fs::write(dir.join(file), bytes).unwrap();
             }
             let before = bytes_in(&dir);
             assert!(before["main.db-wal"].len() > 4_000);
-            for file in before.keys() {
+            for file in before.keys().filter(|f| *f != "empty") {
                 let said = engine.delete_mls_state(dir.join(file)).await;
                 let said = said.expect_err("it is not ours").to_string();
                 let is = ["sealed_file_unread", "sealed_file_shared"];
                 assert!(is.iter().any(|is| said.contains(is)), "{file}: {said}");
                 assert!(bytes_in(&dir) == before, "{name}: {file}");
+                if name == "new" {
+                    let said = why(engine, &dir.join(file)).await;
+                    assert!(said.contains("sealed_file_unread"), "{file}: {said}");
+                    assert!(bytes_in(&dir) == before, "an open changed {file}");
+                }
             }
+            // nothing is in it, so it is as if it were not there
+            let done = engine.delete_mls_state(dir.join("empty")).await.unwrap();
+            assert!(!done.was_there && bytes_in(&dir) == before, "{name}");
             if name == "new" {
                 open(engine, &dir.join("empty")).await;
                 assert!(bytes_in(&dir) == before, "an open has written into it");
@@ -1854,8 +1891,6 @@ mod in_the_store {
             for (how, bytes) in [
                 ("whole", ours.clone()),
                 ("all but the first page", zeros_behind(4096)),
-                ("all but the head", zeros_behind(16)),
-                ("all", zeros_behind(0)),
             ] {
                 let path = dir.join("rooms.db");
                 std::fs::write(&path, bytes).unwrap();
@@ -1916,6 +1951,16 @@ mod in_the_store {
                 let said = said.expect_err("it is somebody's").to_string();
                 assert!(said.contains("sealed_file_shared"), "{name}: {said}");
                 assert!(bytes_in(&left) == before, "{name}, known: {is_known}");
+                // one with our table is taken over, as each release before read it
+                if name == "new" && !has_ours {
+                    if is_known {
+                        drop(open(engine, &path).await);
+                    } else {
+                        let said = why(engine, &path).await;
+                        assert!(said.contains("sealed_file_unread"), "{said}");
+                    }
+                    assert!(bytes_in(&left) == before, "open, known: {is_known}");
+                }
             }
             // and it was one that is played back
             let c = Connection::open(&path).unwrap();
@@ -1995,33 +2040,35 @@ mod in_the_store {
         }
     }
 
-    /// Behind a link, and cut off at either place: the same call goes on, and the link is the last that goes.
+    /// Behind a link, and cut off anywhere: it goes on, and nothing is left, neither the file nor the link nor a pair.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_deletion_behind_a_link_is_made_again() {
-        for at in ["its file is deleted", "its pairs are deleted"] {
+    async fn a_deletion_behind_a_link_goes_on() {
+        for at in [
+            "it is written down",
+            "its file is deleted",
+            "its link is deleted",
+            "its pairs are deleted",
+        ] {
             let home = tempfile::tempdir().unwrap();
-            let (_, pairs) = with_a_file(home.path(), 30).await;
+            with_a_file(home.path(), 30).await;
             let (path, store) = (home.path().join("rooms.db"), home.path().join("store"));
-            std::fs::rename(&path, home.path().join("itself.db")).unwrap();
+            let itself = home.path().join("itself.db");
+            std::fs::rename(&path, &itself).unwrap();
             std::os::unix::fs::symlink("itself.db", &path).unwrap();
             open(&on_ceg(&store).await, &path).await;
-            let ended = a_child(home.path())
-                .env("CIRIS_SEALED_DELETE", "1")
-                .env("CIRIS_MOVE_DIES_AT", at)
-                .output()
-                .unwrap();
-            assert!(!ended.status.success());
-            assert!(path.is_symlink() && !path.exists(), "{at}");
+            // so that an open could not tell of either path
+            for_tests::say_facts_were_lost(&store).unwrap();
+            assert!(!deletes_to_its_end(home.path(), at));
+            let has_link = ["it is written down", "its file is deleted"].contains(&at);
+            assert_eq!(path.is_symlink(), has_link, "{at}");
             let engine = on_ceg(&store).await;
-            if at == "its file is deleted" {
-                assert!(all(&open(&engine, &path).await).await == pairs);
-            }
-            assert!(engine.delete_mls_state(&path).await.unwrap().was_there);
-            assert!(!path.is_symlink(), "{at}");
+            assert!(!path.is_symlink() && !itself.exists(), "{at}");
             let t = ceg(&engine).for_tests();
             assert!(t.fact_keys("SEALED_PAIRS").await.unwrap().is_empty());
-            assert!(all(&open(&engine, &path).await).await.is_empty(), "{at}");
+            for path in [&path, &itself] {
+                assert!(all(&open(&engine, path).await).await.is_empty(), "{at}");
+            }
         }
         // a link whose file may come back with its volume is not ours to delete
         let home = tempfile::tempdir().unwrap();
@@ -2033,106 +2080,474 @@ mod in_the_store {
         assert!(path.is_symlink());
     }
 
-    /// Ended at each step, of a file that no store knows, and of one that a store does: the same call goes on, and nothing is left, neither a file nor a pair.
+    /// **Ended at each step**, of a file that no store knows, of one that a store does, and of one with a journal; and nobody calls again. The path has all that it had, or nothing:
+    /// never an older state, and never a part. The other store beside it has its own, and no pair is left without a record.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_deletion_goes_on_from_every_step() {
-        for is_known in [false, true] {
-            let mut cuts = 0;
+        for how in ["not moved", "known", "a journal"] {
+            let (mut before, mut cuts, mut gone) = (0, 0, 0);
             loop {
                 let home = tempfile::tempdir().unwrap();
                 let (first, left) = (home.path().join("first"), home.path().join("left"));
-                with_a_file(&first, 60).await;
-                as_a_kill_leaves_it(&first, &left);
+                let (row, mut pairs) = with_a_file(&first, 60).await;
+                let file = first.join("rooms.db");
+                let calls = on_ceg(first.join("store")).await;
+                fill(&open(&calls, &first.join("calls.db")).await, 9).await;
+                drop(calls);
+                let c = Connection::open(&file).unwrap();
+                if how == "a journal" {
+                    c.execute_batch(
+                        "PRAGMA cache_size = 2; BEGIN; UPDATE encrypted_kv SET value_ct = randomblob(length(value_ct))",
+                    )
+                    .unwrap();
+                } else {
+                    // the newest pairs are in the write-ahead file alone
+                    c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0")
+                        .unwrap();
+                    let kv = open(&on_sqlite(&row).await, &file).await;
+                    kv.put(SPACES[0], b"newer", b"1").await.unwrap();
+                    pairs.insert((SPACES[0].into(), b"newer".to_vec()), b"1".to_vec());
+                }
+                copy_folder(&first, &left);
+                drop(c);
                 let (path, store) = (left.join("rooms.db"), left.join("store"));
-                if is_known {
+                if how == "known" {
                     drop(open(&on_ceg(&store).await, &path).await);
                 }
-                let ended = a_child(&left)
-                    .env("CIRIS_SEALED_DELETE", "1")
-                    .env("CIRIS_MOVE_DIES_AT", (cuts + 1).to_string())
-                    .output()
-                    .unwrap();
-                if ended.status.success() {
+                let whole = bytes_in(&left);
+                assert!(how == "known" || whole.len() > 1, "{how}");
+                if deletes_to_its_end(&left, &(cuts + 1).to_string()) {
                     break;
                 }
                 cuts += 1;
-                assert!(cuts < 60, "it does not come to its end");
+                assert!(cuts < 80, "it does not come to its end");
                 let engine = on_ceg(&store).await;
-                let done = engine.delete_mls_state(&path).await;
-                assert!(done.is_ok(), "{is_known}, step {cuts}: {done:?}");
-                let files = bytes_in(&left);
-                assert!(
-                    files.is_empty(),
-                    "{is_known}, step {cuts}: {:?}",
-                    files.keys()
-                );
                 let t = ceg(&engine).for_tests();
-                assert!(t.fact_keys("SEALED_PAIRS").await.unwrap().is_empty());
-                assert!(all(&open(&engine, &path).await).await.is_empty());
+                let many = t.fact_keys("SEALED_PAIRS").await.unwrap().len();
+                let files = bytes_in(&left);
+                if files.is_empty() {
+                    gone += 1;
+                    assert_eq!(many, 10, "{how}, step {cuts}: the other store's");
+                    assert!(all(&open(&engine, &path).await).await.is_empty());
+                } else {
+                    before += 1;
+                    assert_eq!(gone, 0, "{how}, step {cuts}: {:?}", files.keys());
+                    assert!(files == whole, "{how}, step {cuts}");
+                    assert!(
+                        all(&open(&engine, &path).await).await == pairs,
+                        "{how}, {cuts}"
+                    );
+                }
+                let calls = open(&engine, &left.join("calls.db")).await;
+                assert_eq!(all(&calls).await.len(), 9, "{how}, step {cuts}");
+                let done = engine.delete_mls_state(&path).await.unwrap();
+                assert_eq!(done.without_record, 0, "{how}, step {cuts}");
+                assert!(bytes_in(&left).is_empty(), "{how}, step {cuts}");
             }
-            println!("{cuts} steps, known: {is_known}");
-            assert!(cuts >= if is_known { 7 } else { 12 }, "{cuts}");
+            println!("{how}: {before} cuts before the word, {gone} behind it");
+            assert!(before >= 1 && gone >= 12, "{how}: {before} {gone}");
         }
     }
 
-    /// Pairs whose record is lost: one store of them goes with a path that none is known for, and with several nobody can say which, so they stay and are counted.
+    /// Each sync of the wiping comes behind its zeros and before the name goes, the folder's behind all names, and the pairs go with their records, in one commit.
     #[tokio::test(flavor = "multi_thread")]
-    async fn pairs_without_a_record_go_or_are_counted() {
-        for (many, lost) in [(1, "gone"), (1, "damaged"), (2, "gone"), (2, "damaged")] {
-            let home = tempfile::tempdir().unwrap();
-            let engine = on_ceg(home.path().join("store")).await;
-            let path = |n: usize| home.path().join(format!("{n}.db"));
-            for n in 0..many {
-                let kv = open(&engine, &path(n)).await;
-                kv.put("one", b"a", b"1").await.unwrap();
-            }
-            let t = ceg(&engine).for_tests();
-            for at in t.fact_keys("SEALED_PAIRS_LISTED").await.unwrap() {
-                if lost == "gone" {
-                    t.delete_fact("SEALED_PAIRS_LISTED", &at).await.unwrap();
-                } else {
-                    t.put_fact("SEALED_PAIRS_LISTED", &at, b"{").await.unwrap();
-                }
-            }
-            let counted = || {
-                let all = ceg(&engine).news().unfinished;
-                let ours = all.iter().find(|u| u.work == "sealed_pairs_without_record");
-                ours.map_or(0, |u| u.left)
-            };
-            let said = why(&engine, &path(0)).await;
-            assert!(said.contains("sealed_store_unsure"), "{said}");
-            assert_eq!(counted(), many as u64);
+    async fn the_order_of_a_deletion() {
+        let home = tempfile::tempdir().unwrap();
+        with_a_file(home.path(), 30).await;
+        let path = home.path().join("rooms.db");
+        let engine = on_ceg(home.path().join("store")).await;
+        drop(open(&engine, &path).await);
+        assert_eq!(bytes_in(home.path()).len(), 1, "the file alone");
+        let steps = Arc::new(Mutex::new(vec![]));
+        let to = steps.clone();
+        at_each_point(move |at| to.lock().unwrap().push(at));
+        let done = here(engine.delete_mls_state(&path));
+        at_each_point(|_| ());
+        assert!(done.unwrap().was_there);
+        let (zeros, synced) = ("a part of a file is zeros", "a file is synced");
+        assert_eq!(
+            *steps.lock().unwrap(),
+            [
+                "what is deleted is found",
+                "a commit of a deletion",
+                "it is written down",
+                zeros,
+                synced,
+                zeros,
+                synced,
+                zeros,
+                synced,
+                "a file is gone",
+                "a folder is synced",
+                "its file is deleted",
+                "a commit of a deletion",
+                "its pairs are deleted",
+            ]
+        );
+    }
 
-            let done = engine.delete_mls_state(&path(0)).await.unwrap();
-            let left = if many == 1 { 0 } else { many };
-            assert_eq!((done.was_there, done.without_record), (many == 1, left));
-            assert_eq!(t.fact_keys("SEALED_PAIRS").await.unwrap().len(), left * 2);
-            assert_eq!(counted(), left as u64);
-            let kv = open(&engine, &path(0)).await;
-            assert!(all(&kv).await.is_empty(), "the host has said it");
-            kv.put("one", b"b", b"2").await.unwrap();
-            // whose it was nobody knew, so no other path begins empty in silence
-            let said = why(&engine, &path(1)).await;
-            assert!(said.contains("sealed_store_unsure"), "{said}");
-            // a path whose own store is known takes only that one
-            let done = engine.delete_mls_state(&path(0)).await.unwrap();
-            assert_eq!((done.was_there, done.without_record), (true, left));
-            assert_eq!(t.fact_keys("SEALED_PAIRS").await.unwrap().len(), left * 2);
+    /// What holds a deletion up is in the news and in the open of that path. Another path opens, and when the cause is gone the next call goes on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_that_cannot_go_on_is_told() {
+        let home = tempfile::tempdir().unwrap();
+        with_a_file(home.path(), 30).await;
+        let (path, other) = (home.path().join("rooms.db"), home.path().join("calls.db"));
+        assert!(!deletes_to_its_end(home.path(), "it is written down"));
+        let somebody = Connection::open(&path).unwrap();
+        somebody.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let engine = on_ceg(home.path().join("store")).await;
+        let counted = || {
+            let all = ceg(&engine).news().unfinished;
+            let ours = all.iter().find(|u| u.work == "sealed_pairs_being_deleted");
+            ours.map_or(0, |u| u.left)
+        };
+        assert_eq!(counted(), 1);
+        let said = why(&engine, &path).await;
+        assert!(said.contains("sealed_file_in_use"), "{said}");
+        let said = engine.delete_mls_state(&path).await.unwrap_err();
+        assert!(said.to_string().contains("sealed_file_in_use"), "{said}");
+        open(&engine, &other).await;
+        assert_eq!(counted(), 1);
+        somebody.execute_batch("ROLLBACK").unwrap();
+        drop(somebody);
+        open(&engine, &other).await;
+        assert_eq!(counted(), 0);
+        assert!(!path.exists());
+        assert!(all(&open(&engine, &path).await).await.is_empty());
+    }
+
+    /// Between the cut and the next start all files have moved, or something else came to the path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_goes_on_where_things_have_changed() {
+        // a phone: its files are in another folder now
+        let home = tempfile::tempdir().unwrap();
+        let (a, b) = (home.path().join("a"), home.path().join("b"));
+        with_a_file(&a, 30).await;
+        assert!(!deletes_to_its_end(&a, "it is written down"));
+        std::fs::rename(&a, &b).unwrap();
+        // and at the old place is one of somebody else's
+        std::fs::create_dir(&a).unwrap();
+        std::fs::write(a.join("rooms.db"), b"a letter").unwrap();
+        let engine = on_ceg(b.join("store")).await;
+        assert!(bytes_in(&b).is_empty(), "{:?}", bytes_in(&b).keys());
+        assert_eq!(bytes_in(&a).len(), 1);
+        assert!(all(&open(&engine, &b.join("rooms.db")).await)
+            .await
+            .is_empty());
+
+        // the store alone has moved, to where another old file lies to it as the one that is deleted did: that one is not it
+        let (a, b) = (home.path().join("f"), home.path().join("g"));
+        with_a_file(&a, 30).await;
+        let (_, others) = with_a_file(&b, 90).await;
+        assert!(!deletes_to_its_end(&a, "its file is deleted"));
+        std::fs::remove_dir_all(b.join("store")).unwrap();
+        std::fs::rename(a.join("store"), b.join("store")).unwrap();
+        let whole = bytes_in(&b);
+        let engine = on_ceg(b.join("store")).await;
+        assert!(whole.len() == 1 && bytes_in(&b) == whole);
+        assert!(ceg(&engine).news().unfinished.is_empty());
+        assert_eq!(others.len(), 90);
+
+        // the store alone has moved: nobody can say whose the file at the old place is, until the host names it
+        let (a, b) = (home.path().join("c"), home.path().join("d/e"));
+        with_a_file(&a, 30).await;
+        assert!(!deletes_to_its_end(&a, "it is written down"));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::rename(a.join("store"), b.join("store")).unwrap();
+        let engine = on_ceg(b.join("store")).await;
+        assert!(ceg(&engine)
+            .news()
+            .unfinished
+            .iter()
+            .any(|u| u.work == "sealed_pairs_being_deleted"));
+        assert!(a.join("rooms.db").exists());
+        assert!(all(&open(&engine, &a.join("rooms.db")).await)
+            .await
+            .is_empty());
+        assert!(!a.join("rooms.db").exists() && ceg(&engine).news().unfinished.is_empty());
+
+        // a letter is at the path since: it stays. And a damaged file of ours, which says nothing, goes though a part of it is zeros
+        for (bytes, goes) in [(&b"a letter"[..], false), (&[7; 16][..], true)] {
+            let home = tempfile::tempdir().unwrap();
+            with_a_file(home.path(), 30).await;
+            let (path, store) = (home.path().join("rooms.db"), home.path().join("store"));
+            drop(open(&on_ceg(&store).await, &path).await);
+            if goes {
+                std::fs::write(&path, [7; 9_000]).unwrap();
+            }
+            assert!(!deletes_to_its_end(home.path(), "a file is synced"));
+            let mut left = std::fs::read(&path).unwrap();
+            assert!(left.ends_with(&[0; 4_000]), "it was not begun");
+            if goes {
+                left[16..].fill(0);
+                assert!(left[..16] == *bytes);
+            } else {
+                left = bytes.to_vec();
+            }
+            std::fs::write(&path, &left).unwrap();
+            let engine = on_ceg(&store).await;
+            assert_eq!(path.exists(), !goes);
+            let t = ceg(&engine).for_tests();
+            assert!(t.fact_keys("SEALED_PAIRS").await.unwrap().is_empty());
+            assert!(ceg(&engine).news().unfinished.is_empty());
         }
-        // one that nobody claims, beside a path that has its own
+    }
+
+    /// Both records of each store are damaged or gone.
+    async fn lose_records(engine: &Engine, but: &[Vec<u8>], gone: bool) {
+        let t = ceg(engine).for_tests();
+        for at in t.fact_keys("SEALED_PAIRS_LISTED").await.unwrap() {
+            if but.contains(&at) {
+                continue;
+            }
+            if gone {
+                t.delete_fact("SEALED_PAIRS_LISTED", &at).await.unwrap();
+            } else {
+                t.put_fact("SEALED_PAIRS_LISTED", &at, b"{").await.unwrap();
+            }
+        }
+    }
+
+    fn without_a_name(engine: &Engine) -> u64 {
+        let all = ceg(engine).news().unfinished;
+        let ours = all.iter().find(|u| u.work == "sealed_pairs_without_record");
+        ours.map_or(0, |u| u.left)
+    }
+
+    /// **A deletion takes no store because it is the only one without a record**: it may be another path's, whose emptied file heals it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_store_without_a_record_is_not_deleted_by_a_path() {
+        for (from_a_file, gone) in [(true, true), (true, false), (false, true), (false, false)] {
+            let what = format!("from a file {from_a_file}, gone {gone}");
+            let home = tempfile::tempdir().unwrap();
+            let (rooms, never) = (home.path().join("rooms.db"), home.path().join("never.db"));
+            if from_a_file {
+                with_a_file(home.path(), 30).await;
+            }
+            let engine = on_ceg(home.path().join("store")).await;
+            let kv = open(&engine, &rooms).await;
+            if !from_a_file {
+                fill(&kv, 30).await;
+            }
+            let pairs = all(&kv).await;
+            assert_eq!(pairs.len(), 30);
+            drop(kv);
+            lose_records(&engine, &[], gone).await;
+            let said = why(&engine, &never).await;
+            let order = ["open every path", "delete_mls_state", "delete_unnamed"];
+            let order = order.map(|word| said.find(word).expect("both ways are named"));
+            assert!(
+                said.contains("sealed_store_unsure") && order.is_sorted(),
+                "{said}"
+            );
+            for _ in 0..2 {
+                let done = engine.delete_mls_state(&never).await.unwrap();
+                assert_eq!((done.was_there, done.without_record), (false, 1), "{what}");
+                assert_eq!(without_a_name(&engine), 1, "{what}");
+            }
+            assert!(all(&open(&engine, &never).await).await.is_empty(), "{what}");
+            let t = ceg(&engine).for_tests();
+            if from_a_file {
+                assert!(all(&open(&engine, &rooms).await).await == pairs, "{what}");
+                let done = engine.delete_mls_state(&rooms).await.unwrap();
+                assert_eq!((done.was_there, done.without_record), (true, 0), "{what}");
+                continue;
+            }
+            // nothing says it is this path's
+            let said = why(&engine, &rooms).await;
+            assert!(said.contains("sealed_store_unsure"), "{what}: {said}");
+            let done = engine.delete_mls_state(&rooms).await.unwrap();
+            assert_eq!((done.was_there, done.without_record), (false, 1), "{what}");
+            assert_eq!(
+                t.fact_keys("SEALED_PAIRS").await.unwrap().len(),
+                32,
+                "{what}"
+            );
+        }
+        // two, and one of them is healed: the other one is the only one then
+        let home = tempfile::tempdir().unwrap();
+        let (x, y) = (home.path().join("x.db"), home.path().join("rooms.db"));
+        let (_, pairs) = with_a_file(home.path(), 30).await;
+        std::fs::copy(&y, &x).unwrap();
+        let engine = on_ceg(home.path().join("store")).await;
+        for path in [&x, &y] {
+            open(&engine, path).await;
+        }
+        lose_records(&engine, &[], false).await;
+        for (never, healed) in [("one", &x), ("two", &y)] {
+            let never = engine.delete_mls_state(home.path().join(never)).await;
+            assert!(!never.unwrap().was_there);
+            assert!(all(&open(&engine, healed).await).await == pairs);
+        }
+        assert_eq!(without_a_name(&engine), 0);
+    }
+
+    /// **The door for what nobody can name**: those stores and no other, and from then on an unknown path begins empty, until more is lost.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stores_that_nobody_can_name_are_deleted_by_their_own_door() {
+        for many in [1, 2, 3] {
+            for gone in [false, true] {
+                let what = format!("{many}, gone {gone}");
+                let home = tempfile::tempdir().unwrap();
+                let store = home.path().join("store");
+                let path = |n: usize| home.path().join(format!("{n}.db"));
+                let engine = on_ceg(&store).await;
+                for n in 0..many {
+                    fill(&open(&engine, &path(n)).await, 3).await;
+                }
+                lose_records(&engine, &[], gone).await;
+                // the host has said it of these, and they stay
+                for n in 0..many {
+                    let done = engine.delete_mls_state(path(n)).await.unwrap();
+                    assert_eq!(
+                        (done.was_there, done.without_record),
+                        (false, many),
+                        "{what}"
+                    );
+                }
+                let named = open(&engine, &path(0)).await;
+                fill(&named, 5).await;
+                let old = why(&engine, &path(10)).await;
+                assert!(old.contains("sealed_store_unsure"), "{what}: {old}");
+                drop((engine, named));
+                // facts were lost besides, and nobody knows which
+                for_tests::say_facts_were_lost(&store).unwrap();
+                let engine = on_ceg(&store).await;
+                let done = engine.delete_unnamed_mls_states().await.unwrap();
+                // each with the pair that tells its key
+                let (stores, pairs) = (many as u64, many as u64 * 4);
+                assert_eq!((done.stores, done.pairs), (stores, pairs), "{what}");
+                assert_eq!(without_a_name(&engine), 0, "{what}");
+                let done = engine.delete_unnamed_mls_states().await.unwrap();
+                assert_eq!((done.stores, done.pairs), (0, 0), "{what}");
+                drop(engine);
+                let engine = on_ceg(&store).await;
+                let t = ceg(&engine).for_tests();
+                assert!(!t.absence_is_sure());
+                assert_eq!(
+                    t.fact_keys("SEALED_PAIRS").await.unwrap().len(),
+                    6,
+                    "{what}"
+                );
+                assert_eq!(all(&open(&engine, &path(0)).await).await.len(), 5, "{what}");
+                assert!(all(&open(&engine, &path(11)).await).await.is_empty());
+                // more is lost: a count, or one more record
+                t.count_one_more_loss();
+                let said = why(&engine, &path(12)).await;
+                assert!(said.contains("sealed_store_unsure"), "{what}: {said}");
+                let done = engine.delete_unnamed_mls_states().await.unwrap();
+                assert_eq!((done.stores, done.pairs), (0, 0), "{what}");
+                open(&engine, &path(12)).await;
+                lose_records(&engine, &[], gone).await;
+                let said = why(&engine, &path(13)).await;
+                assert!(said.contains("sealed_store_unsure"), "{what}: {said}");
+            }
+        }
+        // no loss, no word about one; and on SQLite there is nothing to do
         let home = tempfile::tempdir().unwrap();
         let engine = on_ceg(home.path().join("store")).await;
-        let (one, two) = (home.path().join("one.db"), home.path().join("two.db"));
-        open(&engine, &one).await;
-        let t = ceg(&engine).for_tests();
-        let of_one = t.fact_keys("SEALED_PAIRS_LISTED").await.unwrap();
-        open(&engine, &two).await;
-        for at in of_one {
-            t.delete_fact("SEALED_PAIRS_LISTED", &at).await.unwrap();
+        let old = on_sqlite(&master(&engine).await).await;
+        for engine in [&engine, &old] {
+            let done = engine.delete_unnamed_mls_states().await.unwrap();
+            assert_eq!((done.stores, done.pairs), (0, 0));
         }
-        let done = engine.delete_mls_state(&two).await.unwrap();
-        assert_eq!((done.was_there, done.without_record), (true, 1));
-        assert_eq!(t.fact_keys("SEALED_PAIRS").await.unwrap().len(), 1);
+        let t = ceg(&engine).for_tests();
+        assert!(t.fact_keys("SEALED_PAIRS_LISTED").await.unwrap().is_empty());
+    }
+
+    /// An empty file at a path of which nobody can tell: the host's word is enough, and the file stays as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_file_is_no_dead_end() {
+        let home = tempfile::tempdir().unwrap();
+        let store = home.path().join("store");
+        drop(on_ceg(&store).await);
+        for_tests::say_facts_were_lost(&store).unwrap();
+        let engine = on_ceg(&store).await;
+        let path = home.path().join("rooms.db");
+        std::fs::write(&path, b"").unwrap();
+        let said = why(&engine, &path).await;
+        assert!(said.contains("sealed_store_unsure"), "{said}");
+        let done = engine.delete_mls_state(&path).await.unwrap();
+        assert!(!done.was_there && path.exists());
+        assert!(all(&open(&engine, &path).await).await.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+    }
+
+    /// A copy of the emptied file leads to the store of the other path, and that one is not deleted by it, wherever the copy is. Where only the folders have moved it is no copy.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copy_of_the_emptied_file_deletes_nothing() {
+        for (moved, has_word) in [(false, false), (true, false), (true, true)] {
+            let home = tempfile::tempdir().unwrap();
+            let (mut at, b) = (home.path().join("a"), home.path().join("b"));
+            let (_, pairs) = with_a_file(&at, 30).await;
+            open(&on_ceg(at.join("store")).await, &at.join("rooms.db")).await;
+            if moved {
+                std::fs::rename(&at, &b).unwrap();
+                at = b;
+            }
+            let engine = on_ceg(at.join("store")).await;
+            let path = at.join("rooms.db");
+            if has_word {
+                open(&engine, &path).await;
+            }
+            std::fs::create_dir(at.join("kept")).unwrap();
+            for copy in [at.join("rooms.bak"), at.join("kept/rooms.db")] {
+                std::fs::copy(&path, &copy).unwrap();
+                let said = engine.delete_mls_state(&copy).await.unwrap_err();
+                let said = said.to_string();
+                assert!(
+                    said.contains("sealed_file_copied") && said.contains("by its own path"),
+                    "{said}"
+                );
+                assert!(copy.exists() && path.exists());
+            }
+            assert!(all(&open(&engine, &path).await).await == pairs);
+            assert!(engine.delete_mls_state(&path).await.unwrap().was_there);
+            assert!(!path.exists());
+        }
+        // the file itself has gone to another place, where the store finds it by its mark alone
+        let home = tempfile::tempdir().unwrap();
+        with_a_file(home.path(), 30).await;
+        let engine = on_ceg(home.path().join("store")).await;
+        open(&engine, &home.path().join("rooms.db")).await;
+        let to = home.path().join("other.db");
+        std::fs::rename(home.path().join("rooms.db"), &to).unwrap();
+        assert!(engine.delete_mls_state(&to).await.unwrap().was_there);
+        assert!(!to.exists());
+    }
+
+    /// One name in two folders, with the emptied files there: only the one that is named goes, wherever all of it has moved.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn of_one_name_in_two_folders_one_goes() {
+        for moved in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let (mut at, to) = (home.path().join("p"), home.path().join("q"));
+            with_a_file(&at, 30).await;
+            for folder in ["r1", "r2"] {
+                std::fs::create_dir(at.join(folder)).unwrap();
+                std::fs::copy(at.join("rooms.db"), at.join(folder).join("s.db")).unwrap();
+            }
+            let engine = on_ceg(at.join("store")).await;
+            for folder in ["r1", "r2"] {
+                let kv = open(&engine, &at.join(folder).join("s.db")).await;
+                kv.put(SPACES[0], b"whose", folder.as_bytes())
+                    .await
+                    .unwrap();
+            }
+            drop(engine);
+            if moved {
+                std::fs::rename(&at, &to).unwrap();
+                at = to;
+            }
+            let engine = on_ceg(at.join("store")).await;
+            let (one, two) = (at.join("r1/s.db"), at.join("r2/s.db"));
+            assert!(engine.delete_mls_state(&one).await.unwrap().was_there);
+            assert!(!one.exists() && two.exists());
+            let kv = open(&engine, &two).await;
+            assert_eq!(kv.get(SPACES[0], b"whose").await.unwrap().unwrap(), b"r2");
+            assert_eq!(all(&kv).await.len(), 31);
+            assert!(all(&open(&engine, &one).await).await.is_empty());
+        }
     }
 
     /// Somebody holds what is left of the file: no change of a pair waits for that, and none tries again before the pause is over.

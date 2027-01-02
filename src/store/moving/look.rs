@@ -241,7 +241,7 @@ pub(super) fn beside(path: &Path, end: &str) -> PathBuf {
 }
 
 /// Is something in the write-ahead file, which a read of the database alone would not see?
-pub(super) fn has_wal(path: &Path) -> std::io::Result<bool> {
+pub(crate) fn has_wal(path: &Path) -> std::io::Result<bool> {
     match std::fs::metadata(beside(&itself(path), "-wal")) {
         Ok(m) => Ok(m.len() > 0),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
