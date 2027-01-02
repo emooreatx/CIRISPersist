@@ -1,0 +1,2 @@
+--lib --no-capture
+test(what_the_graph_costs)
