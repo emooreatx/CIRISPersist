@@ -1,0 +1,2 @@
+--test planted_traces
+all()
