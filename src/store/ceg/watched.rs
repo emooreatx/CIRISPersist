@@ -60,6 +60,7 @@ pub enum Step {
     Feed,
     /// A write of facts.
     Change,
+    /// The lock.
     Lock,
 }
 
