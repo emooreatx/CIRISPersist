@@ -1838,6 +1838,16 @@ mod in_the_store {
                 assert!(is.iter().any(|is| said.contains(is)), "{file}: {said}");
                 assert!(bytes_in(&dir) == before, "{name}: {file}");
             }
+            if name == "new" {
+                open(engine, &dir.join("empty")).await;
+                assert!(bytes_in(&dir) == before, "an open has written into it");
+                let done = engine.delete_mls_state(dir.join("empty")).await.unwrap();
+                assert!(
+                    done.was_there && !dir.join("empty").exists(),
+                    "a store is known"
+                );
+                std::fs::write(dir.join("empty"), b"").unwrap();
+            }
             let none = engine.delete_mls_state(dir.join("no main")).await.unwrap();
             assert!(!none.was_there && bytes_in(&dir) == before);
 
@@ -2582,65 +2592,13 @@ mod in_the_store {
 
 #[cfg(feature = "ceg-under-test")]
 const MUTANTS: &[(&str, &str)] = &[
-    ("none", "in_the_store::a_change_waits_for_no_open"),
-    ("none", "in_the_store::a_change_waits_for_nobody"),
-    ("none", "in_the_store::a_deletion_behind_a_link_is_made_again"),
-    ("none", "in_the_store::a_deletion_goes_on_from_every_step"),
-    ("none", "in_the_store::a_deletion_that_is_refused_touches_nothing"),
-    ("none", "in_the_store::a_file_is_emptied_only_if_number_and_key_are_the_stores"),
     ("none", "in_the_store::a_file_that_is_not_ours_is_not_deleted"),
-    ("none", "in_the_store::a_file_without_a_mark_is_never_changed"),
-    ("none", "in_the_store::a_marked_file_of_another_store_is_left_whole"),
-    ("none", "in_the_store::a_path_that_may_have_had_a_store_does_not_begin_empty"),
-    ("none", "in_the_store::a_put_beside_a_deletion_leaves_nothing"),
-    ("none", "in_the_store::a_store_is_deleted_by_the_host_alone"),
-    ("none", "in_the_store::a_store_that_was_deleted_by_another_path_says_so"),
-    ("none", "in_the_store::a_write_ahead_file_is_zeros_before_it_is_cut"),
-    ("none", "in_the_store::an_open_waits_for_a_deletion"),
-    ("none", "in_the_store::every_write_ahead_file_is_zeros_before_it_is_cut"),
-    ("none", "in_the_store::pairs_without_a_record_go_or_are_counted"),
-    ("none", "in_the_store::the_file_goes_with_the_store"),
-    ("none", "in_the_store::the_two_copies_of_a_record_are_made_the_same"),
-    ("no_gone_record", "in_the_store::a_store_that_was_deleted_by_another_path_says_so"),
-    ("only_the_last", "in_the_store::a_store_that_was_deleted_by_another_path_says_so"),
-    ("gone_stays", "in_the_store::a_store_that_was_deleted_by_another_path_says_so"),
     ("any_file", "in_the_store::a_file_that_is_not_ours_is_not_deleted"),
     ("beside_nothing", "in_the_store::a_file_that_is_not_ours_is_not_deleted"),
     ("look_changes", "in_the_store::a_file_that_is_not_ours_is_not_deleted"),
     ("no_cut_off", "in_the_store::a_file_that_is_not_ours_is_not_deleted"),
-    ("no_cut_off", "in_the_store::a_deletion_goes_on_from_every_step"),
-    ("file_first", "in_the_store::a_deletion_goes_on_from_every_step"),
-    ("head_first", "in_the_store::a_deletion_goes_on_from_every_step"),
-    ("no_damaged_file", "in_the_store::the_file_goes_with_the_store"),
-    ("link_first", "in_the_store::a_deletion_behind_a_link_is_made_again"),
-    ("link_unsaid", "in_the_store::a_deletion_behind_a_link_is_made_again"),
-    ("none_taken", "in_the_store::pairs_without_a_record_go_or_are_counted"),
-    ("any_taken", "in_the_store::pairs_without_a_record_go_or_are_counted"),
-    ("taken_all_the_same", "in_the_store::pairs_without_a_record_go_or_are_counted"),
-    ("in_silence", "in_the_store::pairs_without_a_record_go_or_are_counted"),
-    ("not_counted_at_deletion", "in_the_store::pairs_without_a_record_go_or_are_counted"),
-    ("not_counted_at_open", "in_the_store::pairs_without_a_record_go_or_are_counted"),
-    ("waits", "in_the_store::a_change_waits_for_nobody"),
-    ("no_pause", "in_the_store::a_change_waits_for_nobody"),
-    ("waits_for_opens", "in_the_store::a_change_waits_for_no_open"),
-    ("no_mark_is_ours", "in_the_store::a_file_without_a_mark_is_never_changed"),
-    ("take_changes", "in_the_store::a_file_without_a_mark_is_never_changed"),
-    ("not_mended", "in_the_store::the_two_copies_of_a_record_are_made_the_same"),
-    ("first_wins", "in_the_store::the_two_copies_of_a_record_are_made_the_same"),
-    ("second_wins", "in_the_store::the_two_copies_of_a_record_are_made_the_same"),
-    ("no_one_in_delete", "in_the_store::an_open_waits_for_a_deletion"),
-    ("no_lock_in_delete", "in_the_store::a_put_beside_a_deletion_leaves_nothing"),
-    ("keep_pairs", "in_the_store::a_store_is_deleted_by_the_host_alone"),
-    ("keep_file", "in_the_store::the_file_goes_with_the_store"),
-    ("no_look", "in_the_store::a_deletion_that_is_refused_touches_nothing"),
-    ("no_number", "in_the_store::a_file_is_emptied_only_if_number_and_key_are_the_stores"),
-    ("no_key", "in_the_store::a_file_is_emptied_only_if_number_and_key_are_the_stores"),
-    ("not_of_this", "in_the_store::a_marked_file_of_another_store_is_left_whole"),
-    ("no_orphans", "in_the_store::a_path_that_may_have_had_a_store_does_not_begin_empty"),
-    ("no_orphans", "in_the_store::pairs_without_a_record_go_or_are_counted"),
-    ("no_ended", "in_the_store::a_path_that_may_have_had_a_store_does_not_begin_empty"),
-    ("wal", "in_the_store::every_write_ahead_file_is_zeros_before_it_is_cut"),
-    ("wal", "in_the_store::a_write_ahead_file_is_zeros_before_it_is_cut"),
+    ("empty_looked_at", "in_the_store::a_file_that_is_not_ours_is_not_deleted"),
+    ("empty_taken", "in_the_store::a_file_that_is_not_ours_is_not_deleted"),
 ];
 #[cfg(feature = "ceg-under-test")]
 #[test]

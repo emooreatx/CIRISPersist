@@ -863,6 +863,10 @@ impl ItsFile {
             Err(e) => return Err(unread(e)),
         }
         its.what = looks_like(&its.file).map_err(unread)?;
+        // SQLite writes a first page into a file that is empty
+        if std::fs::metadata(&its.file).map_err(unread)?.len() == 0 && !crate::encrypted_kv::bad("empty_looked_at") {
+            return Ok(its);
+        }
         match tables_in(&its.file) {
             Ok((0, mark)) => its.mark = mark,
             Ok(_) if crate::encrypted_kv::bad("no_look") => {}
