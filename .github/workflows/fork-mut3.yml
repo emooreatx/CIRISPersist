@@ -1,0 +1,24 @@
+name: the move, a line taken out
+on:
+  push:
+    branches: ['try/smove**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_MIN_STACK: "67108864"
+jobs:
+  line:
+    name: the line of the thoughts taken out
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: the tests
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"
+          if cargo nextest run --no-fail-fast --features "$F" --lib --test move_look -E 'test(/every_table_of_facts_has_its_part/) | test(/a_store_with_something_in_every_table_is_moved/) | test(/a_row_in_any_table_is_told/)' > /tmp/out.txt 2>&1; then echo "RESULT GREEN the line"; else echo "RESULT RED the line"; grep -E "^ +FAIL" /tmp/out.txt | sort -u | head; fi
