@@ -441,8 +441,7 @@ impl Looker<'_> {
         let opened = || marker.mark("opened-1");
         let traced = std::env::var_os("TRACE").is_some();
         if traced {
-            fs::write("/sys/kernel/tracing/trace", "").unwrap();
-            fs::write("/sys/kernel/tracing/trace_marker", "second").unwrap();
+            fs::write("/sys/kernel/tracing/trace_marker", format!("second {name} {}", device.display())).unwrap();
         }
         let shown = self.mounted(&device, |m| work.open_only(m, steps, &opened));
         logged.end();
@@ -465,10 +464,9 @@ impl Looker<'_> {
                 let to = format!("{keep}/astray-{seed}");
                 fs::create_dir_all(&to).unwrap();
                 fs::write(format!("{to}/trace"), fs::read("/sys/kernel/tracing/trace").unwrap()).unwrap();
-                sys::run(
-                    "tar",
-                    &["-C", words(&self.dir), "-S", "--zstd", "-cf", &format!("{to}/log.tar.zst"), "before", "log"],
-                );
+                sys::run("zstd", &["-q", "--rm", &format!("{to}/trace")]);
+                let kept = format!("{to}/log.tar.zst");
+                sys::run("tar", &["-C", words(&self.dir), "-S", "--zstd", "-cf", &kept, "before", "disk", "log"]);
             }
             count.astray += 1;
             println!("   a second log does not lead to its disk, at block {}: {:?}", at / 4096, log.done_to(at));
