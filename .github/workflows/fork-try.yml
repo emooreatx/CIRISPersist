@@ -1,0 +1,31 @@
+name: the crate
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+defaults:
+  run:
+    working-directory: ceg-store
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - run: cargo test --release --locked --test store_copied --no-run
+      - name: as it is, warm and cold, then with a disk of 100 MB/s
+        run: |
+          df -h /tmp /mnt; lsblk; nproc
+          T=$(ls target/release/deps/store_copied-* | grep -v '\.d$' | head -1)
+          for cold in 0 1; do echo "== COLD=$cold"; COLD=$cold $T --ignored --nocapture how_long; done
+          D=/dev/$(lsblk -no pkname "$(findmnt -no SOURCE /)" | head -1); echo "$D"
+          echo "== COLD=1, $D at 100 MB/s"
+          sudo systemd-run --scope -p "IOReadBandwidthMax=$D 100M" -p "IOWriteBandwidthMax=$D 100M" --uid="$(id -u)" env COLD=1 TMPDIR=/tmp "$PWD/$T" --ignored --nocapture how_long
+      - name: the size
+        if: always()
+        run: cargo test --release --locked --test proof_size -- --nocapture --include-ignored
