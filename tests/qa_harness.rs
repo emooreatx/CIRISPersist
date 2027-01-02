@@ -33,7 +33,7 @@
 //!   so `BatchSummary::trace_events_inserted` counts 0 for it; the scenarios
 //!   count the stored rows instead ([`events`]).
 
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -283,47 +283,6 @@ fn sqlite() -> Arc<ciris_persist::store::sqlite::SqliteBackend> {
     Arc::new(ciris_persist::store::test_backend::test_backend())
 }
 
-/// Run `body` over a migrated postgres backend in a database of ITS OWN
-/// (created here, dropped after, as scenario H does): the scenarios count
-/// every stored row. Skipped when `CIRIS_PERSIST_TEST_PG_URL` is unset.
-#[cfg(feature = "postgres")]
-async fn on_fresh_pg<F, Fut>(tag: &str, body: F)
-where
-    F: FnOnce(Arc<ciris_persist::store::PostgresBackend>) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    let Some(base) = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok() else {
-        eprintln!("{tag} skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let name = format!("ciris_qa_{tag}_{}", uuid::Uuid::new_v4().simple());
-    let cut = base.rfind('/').expect("dsn has a database");
-    let dsn = format!("{}/{name}", &base[..cut]);
-    let (admin, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect to the base test database");
-    tokio::spawn(conn);
-    admin
-        .batch_execute(&format!(r#"CREATE DATABASE "{name}""#))
-        .await
-        .expect("create this scenario's database");
-    let outcome = tokio::spawn(async move {
-        let b = ciris_persist::store::PostgresBackend::connect(&dsn)
-            .await
-            .expect("connect");
-        b.run_migrations().await.expect("migrations");
-        body(Arc::new(b)).await;
-    })
-    .await;
-    admin
-        .batch_execute(&format!(r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#))
-        .await
-        .expect("drop this scenario's database");
-    if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
-    }
-}
-
 // ─── Scenario A: high-volume concurrent agents ─────────────────────
 
 /// THREAT_MODEL.md AV-9 stress: N parallel agents each submit M
@@ -412,16 +371,6 @@ async fn high_volume_concurrent_agents() {
     high_volume_concurrent_agents_on(sqlite()).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn high_volume_concurrent_agents_postgres() {
-    on_fresh_pg(
-        "a",
-        high_volume_concurrent_agents_on::<ciris_persist::store::PostgresBackend>,
-    )
-    .await;
-}
-
 // ─── Scenario B: AV-5 schema-version flood ─────────────────────────
 
 /// THREAT_MODEL.md AV-5 stress: 10k malformed bodies, assert pipeline
@@ -459,16 +408,6 @@ async fn av5_schema_version_flood_on<B: QaBackend>(backend: Arc<B>) {
 #[tokio::test]
 async fn av5_schema_version_flood() {
     av5_schema_version_flood_on(sqlite()).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn av5_schema_version_flood_postgres() {
-    on_fresh_pg(
-        "b",
-        av5_schema_version_flood_on::<ciris_persist::store::PostgresBackend>,
-    )
-    .await;
 }
 
 // ─── Scenario C: AV-6 JSON-bomb depth ──────────────────────────────
@@ -585,16 +524,6 @@ async fn av9_cross_agent_dedup() {
     av9_cross_agent_dedup_on(sqlite()).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn av9_cross_agent_dedup_postgres() {
-    on_fresh_pg(
-        "d",
-        av9_cross_agent_dedup_on::<ciris_persist::store::PostgresBackend>,
-    )
-    .await;
-}
-
 // ─── Scenario E: AV-24 scrub facts on every row, signed by none ────
 
 /// Every persisted row carries the scrub FACTS (what the scrubber saw and
@@ -676,16 +605,6 @@ async fn av24_scrub_facts_on_every_row() {
     av24_scrub_facts_on_every_row_on(sqlite()).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn av24_scrub_facts_on_every_row_postgres() {
-    on_fresh_pg(
-        "e",
-        av24_scrub_facts_on_every_row_on::<ciris_persist::store::PostgresBackend>,
-    )
-    .await;
-}
-
 // ─── Scenario E2: an earlier-form trace is refused under EVERY mode ──
 
 /// v62.0.5 (CC P1: every classical-only signature moves under the composite)
@@ -742,18 +661,6 @@ async fn earlier_form_trace_is_refused_under_every_verify_mode_on<B: QaBackend>(
 #[tokio::test]
 async fn earlier_form_trace_is_refused_under_every_verify_mode() {
     earlier_form_trace_is_refused_under_every_verify_mode_on(sqlite()).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn earlier_form_trace_is_refused_under_every_verify_mode_postgres() {
-    on_fresh_pg(
-        "e2",
-        earlier_form_trace_is_refused_under_every_verify_mode_on::<
-            ciris_persist::store::PostgresBackend,
-        >,
-    )
-    .await;
 }
 
 // ─── Scenario G: AV-17 attempt_index out-of-range ──────────────────
@@ -813,170 +720,7 @@ async fn av17_attempt_index_out_of_range() {
     av17_attempt_index_out_of_range_on(sqlite()).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn av17_attempt_index_out_of_range_postgres() {
-    on_fresh_pg(
-        "g",
-        av17_attempt_index_out_of_range_on::<ciris_persist::store::PostgresBackend>,
-    )
-    .await;
-}
-
 // ─── Scenario H: AV-26 multi-worker boot race (v0.1.5) ─────────────
-
-/// Multi-worker boot race regression. v0.1.5 added a session-scoped
-/// `pg_advisory_lock(MIGRATION_LOCK_ID)` on a dedicated single-use
-/// connection at the top of `run_migrations`; this scenario spawns
-/// N concurrent `PostgresBackend::connect + run_migrations` calls
-/// against a freshly-truncated DB and asserts every one returns
-/// `Ok(())`.
-///
-/// Pre-v0.1.5 this raced on Postgres catalog inserts (`pg_type` for
-/// hypertable types, `IF NOT EXISTS` over the V001+V003 set) and
-/// surfaced as `Error::Backend("migrations: error asserting
-/// migrations table — db error")` with no SQLSTATE handle. v0.1.5
-/// the second worker blocks on the advisory lock until the first
-/// worker's session closes, then sees "no migrations to apply" and
-/// returns clean.
-///
-/// Gated on `CIRIS_PERSIST_TEST_PG_URL` like the other postgres
-/// integration tests, but it boots in a database of its own. It used to
-/// `DROP SCHEMA` every application schema of the shared database to simulate
-/// a cold start, which pulled `cirislens` out from under whichever direct-DSN
-/// neighbour was running. The test-group serializer only covered neighbours
-/// named `postgres_*`, so `i1152_member_commitment_unique_postgres` reported
-/// `relation "cirislens.content_manifest" does not exist` on a loaded run
-/// (certify, v61.0.1). A database nobody else has ever touched is also the
-/// truer cold start: nothing can survive a drop that never happens.
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn av26_concurrent_boot_advisory_lock() {
-    let Some(base) = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok() else {
-        eprintln!("scenario H skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let name = format!("ciris_av26_{}", uuid::Uuid::new_v4().simple());
-    let cut = base.rfind('/').expect("dsn has a database");
-    let dsn = format!("{}/{name}", &base[..cut]);
-    let (admin, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("scenario H setup: connect to the base test database");
-    tokio::spawn(conn);
-    admin
-        .batch_execute(&format!(r#"CREATE DATABASE "{name}""#))
-        .await
-        .expect("scenario H setup: create this test's database");
-
-    // Spawned so a failed assertion comes back as a value: the database is
-    // dropped either way, then the panic resumes.
-    let outcome = tokio::spawn(av26_cold_boot(dsn)).await;
-    admin
-        .batch_execute(&format!(r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#))
-        .await
-        .expect("scenario H teardown: drop this test's database");
-    if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
-    }
-}
-
-#[cfg(feature = "postgres")]
-async fn av26_cold_boot(dsn: String) {
-    use ciris_persist::store::{Backend, PostgresBackend};
-
-    // The precondition is CHECKED, not narrated (#704: a warm boot once ran
-    // under this test's name because one schema was dropped of five).
-    // DERIVED, not listed, so a migration that adds a schema is covered.
-    {
-        let backend = PostgresBackend::connect(&dsn)
-            .await
-            .expect("scenario H setup: connect");
-        let client = backend.pool().get().await.expect("setup: client");
-        let residual: Vec<String> = client
-            .query(
-                "SELECT nspname FROM pg_namespace \
-                 WHERE nspname NOT IN ('public', 'information_schema') \
-                   AND nspname NOT LIKE 'pg\\_%'",
-                &[],
-            )
-            .await
-            .expect("setup: enumerate application schemas")
-            .iter()
-            .map(|r| r.get(0))
-            .collect();
-        assert!(
-            residual.is_empty(),
-            "scenario H is a COLD start: {residual:?} already exist, so the \
-             workers below would migrate over existing objects and this test \
-             would measure a warm boot under a cold boot's name"
-        );
-    }
-
-    const N_WORKERS: usize = 10;
-    let start = Instant::now();
-    let mut tasks = Vec::with_capacity(N_WORKERS);
-    for w in 0..N_WORKERS {
-        let dsn = dsn.clone();
-        tasks.push(tokio::spawn(async move {
-            let backend = PostgresBackend::connect(&dsn)
-                .await
-                .map_err(|e| format!("worker {w}: connect: kind={} {e}", e.kind()))?;
-            backend
-                .run_migrations()
-                .await
-                .map_err(|e| format!("worker {w}: migrate: kind={} {e}", e.kind()))?;
-            Ok::<_, String>(())
-        }));
-    }
-    let mut errors = Vec::new();
-    for (i, t) in tasks.into_iter().enumerate() {
-        match t.await {
-            Ok(Ok(())) => {}
-            Ok(Err(msg)) => errors.push(msg),
-            Err(je) => errors.push(format!("worker {i}: join: {je}")),
-        }
-    }
-    let elapsed = start.elapsed();
-
-    assert!(
-        errors.is_empty(),
-        "scenario H: {} of {N_WORKERS} workers failed:\n  {}",
-        errors.len(),
-        errors.join("\n  ")
-    );
-
-    // Sanity: schema_history table should have one row per embedded
-    // migration script — exactly one set, not N_WORKERS sets — proving
-    // the lock serialized correctly. v3.11.0: count comes from the
-    // backend's `embedded_lens_migration_count()` helper instead of a
-    // hardcoded number, so the test doesn't drift each time a
-    // migration is added.
-    let backend = PostgresBackend::connect(&dsn).await.unwrap();
-    let client = backend.pool().get().await.unwrap();
-    let row = client
-        .query_one(
-            "SELECT COUNT(*)::BIGINT FROM ciris_persist_schema_history",
-            &[],
-        )
-        .await
-        .expect("schema_history count");
-    let count: i64 = row.get(0);
-    let expected = ciris_persist::store::postgres::embedded_lens_migration_count() as i64;
-    assert_eq!(
-        count,
-        expected,
-        "schema_history has {count} rows; expected exactly {expected} (one per \
-         embedded migration). Any other value means either an unexpected migration \
-         landed (count > expected) or the advisory lock didn't hold (would yield \
-         N_WORKERS×{expected} = {} rows).",
-        N_WORKERS as i64 * expected
-    );
-
-    println!(
-        "scenario H: {N_WORKERS} concurrent boots all OK in {elapsed:?}, \
-         schema_history has {count} migration rows"
-    );
-}
 
 // ─── v62.0.2: the local door keeps the agent's trace as emitted ──────────
 
@@ -1054,16 +798,6 @@ async fn local_door_keeps_the_trace_as_emitted_on<B: QaBackend>(backend: Arc<B>)
 #[tokio::test]
 async fn local_door_keeps_the_trace_as_emitted() {
     local_door_keeps_the_trace_as_emitted_on(sqlite()).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn local_door_keeps_the_trace_as_emitted_postgres() {
-    on_fresh_pg(
-        "qa_local_door",
-        local_door_keeps_the_trace_as_emitted_on::<ciris_persist::store::PostgresBackend>,
-    )
-    .await;
 }
 
 // ─── Scenario F: a trace body over the inline cap ───────────────────
@@ -1164,10 +898,4 @@ async fn a_trace_over_the_inline_cap_on<B: QaBackend>(backend: Arc<B>, body_byte
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trace_over_the_inline_cap() {
     a_trace_over_the_inline_cap_on(sqlite(), 1_230_000).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_trace_over_the_inline_cap_postgres() {
-    on_fresh_pg("f", |b| a_trace_over_the_inline_cap_on(b, 1_230_000)).await;
 }

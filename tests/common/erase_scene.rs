@@ -4,6 +4,10 @@
 
 #![allow(dead_code)]
 
+#[path = "on_disk.rs"]
+pub mod on_disk;
+pub use on_disk::found_on_disk;
+
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
     content_row, content_withdraw, found_room, further_voice, key_record, occurrence, BindingScope,
@@ -17,7 +21,6 @@ use ciris_persist::signing::LocalSigner;
 use ciris_persist::Engine;
 use ciris_verify_core::cde::Value;
 use ed25519_dalek::SigningKey;
-use std::path::Path;
 use std::sync::Arc;
 
 pub struct Person {
@@ -57,35 +60,6 @@ pub async fn typed_person(seed: u8, dsn: &str, identity_type: &str) -> Person {
     }
 }
 
-pub fn found_on_disk(root: &Path, marks: &[Vec<u8>]) -> Vec<(String, String)> {
-    let mut hits = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&p) else {
-                continue;
-            };
-            for m in marks {
-                if bytes.windows(m.len()).any(|w| w == m.as_slice()) {
-                    hits.push((
-                        p.display().to_string(),
-                        String::from_utf8_lossy(m).into_owned(),
-                    ));
-                }
-            }
-        }
-    }
-    hits
-}
-
 /// `head`: the place the occurrence names as the person's record. `None`
 /// names the person's own record; `Some(id)` names a row that may not be
 /// held, so the person cannot be read from it.
@@ -96,6 +70,20 @@ pub async fn add_device_at(
     at_ms: u64,
     concluded: bool,
     head: Option<[u8; 32]>,
+) {
+    add_device_with(store, p, dev, at_ms, concluded, head, None).await;
+}
+
+/// [`add_device_at`] with the content keys the device states,
+/// `(x25519, ml_kem_768)`.
+pub async fn add_device_with(
+    store: &Engine,
+    p: &Person,
+    dev: &Person,
+    at_ms: u64,
+    concluded: bool,
+    head: Option<[u8; 32]>,
+    keys: Option<(&[u8], &[u8])>,
 ) {
     let rec = key_record(&KeyRecord {
         key: &dev.key,
@@ -129,7 +117,7 @@ pub async fn add_device_at(
             asserted_at_ms: at_ms,
             valid_until_ms: None,
             hardware_attestation: None,
-            encryption_pubkeys: None,
+            encryption_pubkeys: keys,
             transport: None,
             dial_hints: &[],
             head: &head.0,
@@ -169,13 +157,6 @@ impl Scan {
     pub async fn places(&self, mark: &[u8]) -> String {
         match self {
             Scan::Disk(root) => format!("{:?}", found_on_disk(root, &[mark.to_vec()])),
-            #[cfg(feature = "postgres")]
-            Scan::Tables(d, x) => format!(
-                "device {:?}; stranger {:?}",
-                table_places(d, mark).await,
-                table_places(x, mark).await
-            ),
-            #[cfg(not(feature = "postgres"))]
             Scan::Tables(..) => unreachable!("tables are scanned only with postgres"),
         }
     }
@@ -189,67 +170,9 @@ impl Scan {
                 let on = |n: &str| hits.iter().filter(|(f, _)| f.contains(n)).count();
                 (on("device.db"), on("other.db"))
             }
-            #[cfg(feature = "postgres")]
-            Scan::Tables(d, x) => (table_hits(d, mark).await, table_hits(x, mark).await),
-            #[cfg(not(feature = "postgres"))]
             Scan::Tables(..) => unreachable!("tables are scanned only with postgres"),
         }
     }
-}
-
-#[cfg(feature = "postgres")]
-pub async fn table_hits(dsn: &str, mark: &[u8]) -> usize {
-    table_places(dsn, mark).await.iter().map(|(_, n)| n).sum()
-}
-
-/// Where the marker is held: (`schema.table.column`, rows), non-empty ones.
-#[cfg(feature = "postgres")]
-pub async fn table_places(dsn: &str, mark: &[u8]) -> Vec<(String, usize)> {
-    let (c, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
-        .await
-        .expect("connect to the node's database");
-    tokio::spawn(conn);
-    let cols = c
-        .query(
-            "SELECT table_schema, table_name, column_name, data_type \
-             FROM information_schema.columns \
-             WHERE table_schema NOT IN ('pg_catalog','information_schema') \
-               AND data_type IN ('bytea','text','jsonb') \
-               AND table_name IN (SELECT table_name FROM information_schema.tables \
-                                  WHERE table_type = 'BASE TABLE')",
-            &[],
-        )
-        .await
-        .expect("list the columns");
-    assert!(!cols.is_empty(), "the column listing finds the tables");
-    let mut places: Vec<(String, usize)> = Vec::new();
-    for r in cols {
-        let (sch, tab, col, ty): (String, String, String, String) =
-            (r.get(0), r.get(1), r.get(2), r.get(3));
-        let q = match ty.as_str() {
-            "bytea" => format!(
-                r#"SELECT count(*) FROM "{sch}"."{tab}" WHERE position($1::bytea in "{col}") > 0"#
-            ),
-            "jsonb" => format!(
-                r#"SELECT count(*) FROM "{sch}"."{tab}" WHERE position(convert_to($1::text,'UTF8') in convert_to("{col}"::text,'UTF8')) > 0"#
-            ),
-            _ => format!(
-                r#"SELECT count(*) FROM "{sch}"."{tab}" WHERE position($1::text in "{col}") > 0"#
-            ),
-        };
-        let n: i64 = if ty == "bytea" {
-            c.query_one(&q, &[&mark]).await
-        } else {
-            let t = String::from_utf8_lossy(mark).into_owned();
-            c.query_one(&q, &[&t]).await
-        }
-        .unwrap_or_else(|e| panic!("search {sch}.{tab}.{col}: {e}"))
-        .get(0);
-        if n > 0 {
-            places.push((format!("{sch}.{tab}.{col}"), n as usize));
-        }
-    }
-    places
 }
 
 /// Founds a community by `by` and puts a chat row carrying `text` from
@@ -343,38 +266,6 @@ pub async fn withdraw_chat(author: &Person, chat: &[u8], head: &[u8; 32]) -> Vec
     )
     .expect("withdraw draft");
     author.engine.sign_draft(&w).await.expect("author signs")
-}
-
-/// `n` databases of the test's own on `CIRIS_PERSIST_TEST_PG_URL`'s server:
-/// (admin client, names, dsns). `None` when the URL is unset.
-#[cfg(feature = "postgres")]
-pub async fn pg_dbs(n: usize) -> Option<(tokio_postgres::Client, Vec<String>, Vec<String>)> {
-    let base = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok()?;
-    let (admin, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect to the base test database");
-    tokio::spawn(conn);
-    let cut = base.rfind('/').expect("dsn has a database");
-    let (mut names, mut dsns) = (Vec::new(), Vec::new());
-    for _ in 0..n {
-        let name = format!("ciris_erase_{}", uuid::Uuid::new_v4().simple());
-        admin
-            .batch_execute(&format!(r#"CREATE DATABASE "{name}""#))
-            .await
-            .expect("create");
-        dsns.push(format!("{}/{name}", &base[..cut]));
-        names.push(name);
-    }
-    Some((admin, names, dsns))
-}
-
-#[cfg(feature = "postgres")]
-pub async fn drop_dbs(admin: &tokio_postgres::Client, names: Vec<String>) {
-    for name in names {
-        let _ = admin
-            .batch_execute(&format!(r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#))
-            .await;
-    }
 }
 
 /// A withdrawal of `chat` signed by `by` although `by` did not author it:
@@ -495,20 +386,6 @@ pub async fn cut_report(e: &Engine, row: &RowId) -> String {
     let at = chrono::Utc::now();
     let none = || Some(std::collections::BTreeSet::new());
     if let Some(b) = e.sqlite_backend() {
-        let d = with_device_keys(
-            none(),
-            ciris_persist::ask::disclosures::cut_if_withdrawn(b.as_ref(), row, &node, at),
-        )
-        .await;
-        let f = with_device_keys(
-            none(),
-            ciris_persist::ask::blobs::cut_if_withdrawn(b.as_ref(), row, &node),
-        )
-        .await;
-        return format!("disclosures: {d:?}; bytes: {f:?}");
-    }
-    #[cfg(feature = "postgres")]
-    if let Some(b) = e.postgres_backend() {
         let d = with_device_keys(
             none(),
             ciris_persist::ask::disclosures::cut_if_withdrawn(b.as_ref(), row, &node, at),

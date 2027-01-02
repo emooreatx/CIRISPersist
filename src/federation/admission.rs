@@ -1307,6 +1307,14 @@ pub fn is_owner_binding_envelope(envelope: &serde_json::Value) -> bool {
             && !dim.is_some_and(is_agent_owner_binding_dimension))
 }
 
+/// v63.12.0 — an owner binding of any key: a node's ([`is_owner_binding_envelope`]) or an
+/// agent's with its own leaf. What both are: they name a key and its one owner, and confer
+/// nothing to act under.
+pub(crate) fn binds_a_key_to_its_owner(envelope: &serde_json::Value) -> bool {
+    is_owner_binding_envelope(envelope)
+        || envelope_dimension(envelope).is_some_and(is_agent_owner_binding_dimension)
+}
+
 /// v62.0.0 (BIND-1) — is `dimension` an agent owner binding's
 /// (`ownership:{relation}:agent:{version}`)?
 #[must_use]
@@ -5791,63 +5799,6 @@ fn check_envelope_canonical_size(envelope: &serde_json::Value) -> Result<(), Err
         });
     }
     Ok(())
-}
-
-/// v13.2.0 (CIRISPersist#383) — run `body` against an **isolated, freshly-created
-/// postgres database** derived from `base_dsn`, then drop it. The v13.2.0
-/// canonical tests seed the accord family (A1/B1/C1) under their real key_ids
-/// with TEST hybrid keys to satisfy the strict-majority ADD gate; on the SHARED test db
-/// that squats the real anchor and breaks concurrent Engine-constructing pg
-/// tests. A throwaway db (`ciris_isol_<uuid>`) gives full pg coverage with zero
-/// shared-anchor pollution. `CREATE`/`DROP DATABASE` run over a bare admin
-/// connection (they cannot execute inside the pool's transactioned session);
-/// `DROP … WITH (FORCE)` terminates any lingering pool session.
-#[cfg(all(test, feature = "postgres"))]
-pub(crate) async fn run_in_isolated_pg_db<F, Fut>(base_dsn: &str, body: F)
-where
-    F: FnOnce(crate::store::postgres::PostgresBackend) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    use crate::store::backend::Backend as _;
-    use crate::store::postgres::PostgresBackend;
-    use tokio_postgres::NoTls;
-
-    let (base, _cur_db) = base_dsn.rsplit_once('/').expect("dsn has a db path");
-    let db = format!("ciris_isol_{}", uuid::Uuid::new_v4().simple());
-    let admin_dsn = format!("{base}/postgres");
-    let temp_dsn = format!("{base}/{db}");
-
-    let (admin, conn) = tokio_postgres::connect(&admin_dsn, NoTls)
-        .await
-        .expect("admin connect");
-    let admin_task = tokio::spawn(conn);
-    admin
-        .execute(&format!("CREATE DATABASE {db}"), &[])
-        .await
-        .expect("create throwaway db");
-    drop(admin);
-    let _ = admin_task.await;
-
-    {
-        let backend = PostgresBackend::connect(&temp_dsn)
-            .await
-            .expect("connect throwaway db");
-        backend
-            .run_migrations()
-            .await
-            .expect("migrate throwaway db");
-        body(backend).await;
-    } // backend (pool) dropped → connections released
-
-    let (admin, conn) = tokio_postgres::connect(&admin_dsn, NoTls)
-        .await
-        .expect("admin reconnect");
-    let admin_task = tokio::spawn(conn);
-    let _ = admin
-        .execute(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"), &[])
-        .await;
-    drop(admin);
-    let _ = admin_task.await;
 }
 
 /// v62.0.0 (JSON-cut slice E4) — `canonical_gate_tests` (#372/#383/#513/

@@ -218,7 +218,7 @@ pub(crate) struct KeyPlaneHoldingsRead {
 /// The wire kind the key-plane rows are indexed under.
 pub(crate) const HOLDINGS_WIRE_KIND: &str = "Attestation";
 
-#[cfg_attr(not(any(feature = "postgres", feature = "sqlite")), allow(dead_code))]
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 impl KeyPlaneHoldingsRead {
     /// The one statement, for `dialect`: the family's rows seek the
     /// `dimension`-leading index (V190), each joins its index entry on the
@@ -852,7 +852,7 @@ pub(crate) enum OnHeld {
 /// re-asserted by every guard.
 // The supersede, replace and rehydrate shapes are written only by doors
 // the SQL backends compile (`cfg(any(postgres, sqlite))`).
-#[cfg_attr(not(any(feature = "postgres", feature = "sqlite")), allow(dead_code))]
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RewriteGuard {
     /// The held row is still self-signed (the scrub upgrade).
@@ -869,7 +869,7 @@ pub(crate) enum RewriteGuard {
 /// executor stores. Every refusal has already been made.
 // The supersede, replace and rehydrate shapes are written only by doors
 // the SQL backends compile (`cfg(any(postgres, sqlite))`).
-#[cfg_attr(not(any(feature = "postgres", feature = "sqlite")), allow(dead_code))]
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 #[derive(Debug, Clone)]
 pub(crate) enum PlannedKeyRecord {
     /// A fresh row: `persist_row_hash` computed, `consent_role` in wire form.
@@ -1114,10 +1114,7 @@ pub fn occurrence_projection_rebuild(
 // the plane directly; the served-row reads are the SQL tests' fixtures.
 // Under `test-anchor` without `test`, only the consumer-driven invariants
 // call in, and they read occurrences alone.
-#[cfg_attr(
-    any(not(test), not(any(feature = "sqlite", feature = "postgres"))),
-    allow(dead_code)
-)]
+#[cfg_attr(any(not(test), not(feature = "sqlite")), allow(dead_code))]
 pub(crate) mod test_support {
     use super::super::types::ServedIdentityOccurrence;
     use super::super::{Error, FederationDirectory};

@@ -7,10 +7,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::moderation::{
     content_class_flag, moderation_ballot, objection_raised, quarantine_release,
@@ -176,6 +172,7 @@ async fn every_room_act_names_one_voice(dsn: &str) {
             &a.pen,
             &act,
             &Flag {
+                after: &[],
                 item: &head.0,
                 author: &b.pen.iss,
                 class: "reported",
@@ -214,7 +211,8 @@ async fn every_room_act_names_one_voice(dsn: &str) {
     assert_eq!(voice_rows(&withhold), None, "public: none");
 }
 
-/// A resignation in a public room names the head of the signer's own list.
+/// A resignation in a public room names the head of the signer's own list, where the caller gives
+/// one.
 async fn a_public_resignation_names_the_voice(dsn: &str) {
     let a = person(dsn).await;
     let b = person(dsn).await;
@@ -227,15 +225,14 @@ async fn a_public_resignation_names_the_voice(dsn: &str) {
         .await
         .expect("record");
     let (group, head) = room(&a, &b).await;
-    let voice_head = head.0;
     let d = resign(
         &b.pen,
         GroupKind::Community,
         &group,
         &ResignRefs::PublicRoom {
             head: &head.0,
-            voice: &voice_head,
-            voice_cites: &[],
+            voice: Some(&head.0),
+            cites: &[],
             trusted_through: &[],
         },
         None,
@@ -255,17 +252,6 @@ macro_rules! both {
         #[tokio::test(flavor = "multi_thread")]
         async fn $sq() {
             $body("sqlite::memory:").await;
-        }
-
-        #[cfg(feature = "postgres")]
-        #[tokio::test(flavor = "multi_thread")]
-        async fn $pg() {
-            let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                return;
-            };
-            $body(&dsn).await;
-            fresh_pg::drop_pg(&base, &name).await;
         }
     };
 }

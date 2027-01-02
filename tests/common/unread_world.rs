@@ -12,9 +12,9 @@ use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::moderation::{window_held, window_landing, Landing, VoteState, WindowAt};
 use ciris_persist::ask::produce::{
     found_room, further_voice, key_record, occurrence, BindingScope, Change, Founder, Founding,
-    GroupKind, KeyRecord, Occurrence, OccurrenceKind, Pen, RoomVoice,
+    GroupKind, KeyRecord, Occurrence, OccurrenceKind, Pen, RoomKeyFacts, RoomVoice,
 };
-use ciris_persist::ask::seats::{concluded_room, group_id32, person_keys, AskError};
+use ciris_persist::ask::seats::{concluded_room, group_id32, group_text, person_keys, AskError};
 use ciris_persist::federation::edition2::emit::{draft_row, key_record_draft, sorted_map, Draft};
 use ciris_persist::federation::edition2::names::RowId;
 use ciris_persist::federation::edition2::produce::{composite_public_key, signer_identity};
@@ -111,6 +111,36 @@ pub async fn assert_proven(e: &Engine, st: &[u8], step: &str) {
             "{step}: the row does not read proven: {r:?}"
         );
     }
+}
+
+/// The first records `p` signs of its own key as the key of two fresh rooms. Anybody can make
+/// them: which of the two founds a list of the key, no reading outside those rooms can say.
+pub async fn records_for_two_rooms(p: &Person) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    for nonce in [[21u8; 32], [22; 32]] {
+        let room = group_text(&fresh());
+        let kid = &p.pen.kid;
+        let commitment =
+            ciris_verify_core::edition2::room::seat_commitment(&room, kid, &p.pen.iss, &nonce)
+                .expect("commitment");
+        let d = key_record(&KeyRecord {
+            key: &p.key,
+            identity_types: &["user"],
+            asserted_at_ms: 900,
+            valid_until_ms: None,
+            evidence: None,
+            room: Some(RoomKeyFacts {
+                room: &room,
+                kind: GroupKind::Community,
+                kem_xwing_pubkey: &[0x42; 1216],
+                seat_commitment: &commitment,
+                voice: None,
+            }),
+            issuer: None,
+        });
+        out.push(sign(p, &d.expect("a room key's record")).await);
+    }
+    out
 }
 
 // ----------------------------------------------------------- redrafting
@@ -424,6 +454,74 @@ impl World {
             self.keys().await.expect("the person reads"),
         )
     }
+    /// `by` and `others` take `joiner` in, over `heads`; the widening.
+    pub async fn invites(
+        &self,
+        by: &Person,
+        others: &[&Person],
+        joiner: &Person,
+        heads: &[RowId],
+        at: u64,
+    ) -> RowId {
+        self.invites_by_a_key(by, others, joiner, &[], heads, at)
+            .await
+    }
+    /// The same for a joiner who accepts by a key other than their first; `entries` are its
+    /// places on their list.
+    pub async fn invites_by_a_key(
+        &self,
+        by: &Person,
+        others: &[&Person],
+        joiner: &Person,
+        entries: &[[u8; 32]],
+        heads: &[RowId],
+        at: u64,
+    ) -> RowId {
+        use ciris_persist::ask::produce::{
+            accept_invitation, counted_widening, propose_member, Proposal, VoiceEntries,
+        };
+        let (kind, voice) = (GroupKind::Community, RoomVoice::Public);
+        let voice_entries = match entries {
+            [] => VoiceEntries::NoneCited,
+            places => VoiceEntries::Cite(places),
+        };
+        let proposal = Proposal {
+            kind,
+            group: &self.group,
+            head: &heads[0].0,
+            role: None,
+            asserted_at_ms: at,
+            expires_at_ms: at + DAY_MS,
+            voice,
+            voice_entries,
+        };
+        let d = propose_member(&by.pen, &joiner.pen.iss, &proposal).expect("a proposal");
+        let proposal = self.put(&sign(by, &d).await, "a proposal").await;
+        let (group, to) = (&self.group, &proposal.0);
+        let d = accept_invitation(&joiner.pen, kind, group, to, None, &voice, &[], at + 10);
+        let accepted = sign(joiner, &d.expect("an acceptance")).await;
+        let accepted = self.put(&accepted, "an acceptance").await;
+        let further: Vec<[u8; 32]> = heads[1..].iter().map(|h| h.0).collect();
+        let change = Change {
+            voice_entries,
+            kind,
+            group,
+            member: &joiner.pen.iss,
+            head: &heads[0].0,
+            further_heads: &further,
+            effective_at_ms: at + 20,
+            asserted_at_ms: at + 20,
+            voice,
+        };
+        let d = counted_widening(&by.pen, &change, &accepted.0, None, at + 20);
+        let st = sign(by, &d.expect("a widening")).await;
+        let row = self.put(&st, "a widening").await;
+        for o in others {
+            let more = sign(o, &further_voice(&st, &o.pen).expect("voice")).await;
+            self.put(&more, "another voice of it").await;
+        }
+        row
+    }
     /// A removal of `member` counted over the room's head, voiced by `ra` and `rc`.
     pub async fn removal_of(&self, member: &Person, at: u64) -> (Vec<u8>, Vec<u8>) {
         use ciris_persist::ask::produce::counted_removal;
@@ -433,6 +531,7 @@ impl World {
             group: &self.group,
             member: &member.pen.iss,
             head: &self.head.0,
+            further_heads: &[],
             effective_at_ms: at,
             asserted_at_ms: at,
             voice: RoomVoice::Public,
@@ -525,21 +624,12 @@ macro_rules! on_a_big_stack {
     }};
 }
 
+#[allow(unused_macros)]
 macro_rules! both {
     ($sq:ident, $pg:ident, $body:ident) => {
         #[test]
         fn $sq() {
             on_a_big_stack!($body, "sqlite::memory:".to_string());
-        }
-
-        #[cfg(feature = "postgres")]
-        #[test]
-        fn $pg() {
-            let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-                eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                return;
-            };
-            on_a_big_stack!($body, dsn);
         }
     };
     ($sq:ident, $pg:ident, $body:ident, ignore = $why:literal) => {
@@ -548,16 +638,17 @@ macro_rules! both {
         fn $sq() {
             on_a_big_stack!($body, "sqlite::memory:".to_string());
         }
+    };
+}
 
-        #[cfg(feature = "postgres")]
-        #[ignore = $why]
+/// [`both!`], on a Postgres database of its own, for a scene that copies all that its store holds, or
+/// moves the clock. The file has `mod fresh_pg`.
+#[allow(unused_macros)]
+macro_rules! both_alone {
+    ($sq:ident, $pg:ident, $body:ident) => {
         #[test]
-        fn $pg() {
-            let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-                eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                return;
-            };
-            on_a_big_stack!($body, dsn);
+        fn $sq() {
+            on_a_big_stack!($body, "sqlite::memory:".to_string());
         }
     };
 }
@@ -625,15 +716,20 @@ pub async fn two_scope_delegation(w: &World, who: &Person) -> Vec<u8> {
 /// receipt over several acts): the members of a single-act receipt, the acts
 /// under `refs.also.ack`.
 pub async fn ack_over(w: &World, who: &Person, acts: &[[u8; 32]]) -> Vec<u8> {
+    ack_as(w, who, who, acts, T0).await
+}
+
+/// The same by the key of `who` in the name of `whom`, at `at`.
+pub async fn ack_as(w: &World, who: &Person, whom: &Person, acts: &[[u8; 32]], at: u64) -> Vec<u8> {
     use ciris_persist::federation::edition2::emit::family_of_dimension;
     use ciris_verify_core::edition2::row_ref;
     let dimension = "act:ack:v1";
     let mut set: Vec<Value> = acts.iter().map(row_ref).collect();
     set.sort_by_key(cde::encode);
     let members = vec![
-        (t("author"), t(&who.pen.iss)),
+        (t("author"), t(&whom.pen.iss)),
         (t("dimension"), t(dimension)),
-        (t("asserted_at"), Value::Uint(T0)),
+        (t("asserted_at"), Value::Uint(at)),
         (t("cohort_scope"), t("community")),
         (t("community_id"), t(&w.group)),
         (
@@ -646,21 +742,12 @@ pub async fn ack_over(w: &World, who: &Person, acts: &[[u8; 32]]) -> Vec<u8> {
     ];
     let d = draft_row(
         &who.pen.kid,
-        &who.pen.iss,
-        &who.pen.iss,
+        &whom.pen.iss,
+        &whom.pen.iss,
         "scores",
         &family_of_dimension(dimension).expect("family"),
         &sorted_map(members),
     )
     .expect("the receipt drafts");
     sign(who, &d).await
-}
-
-/// Is `r` an error that stops a reading on one row (an undecided answer or a
-/// presentation fault), not a wait?
-pub fn stops_on_a_row<T>(r: &Result<T, AskError>) -> bool {
-    matches!(
-        r,
-        Err(AskError::Undecided { .. } | AskError::UndecidedAt { .. } | AskError::Present { .. })
-    )
 }

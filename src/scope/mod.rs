@@ -47,7 +47,7 @@ pub mod sql;
 pub type KeyId = String;
 
 pub use admission::CallerAdmission;
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub use admission::{build_caller_admission, AdmissionError};
 pub use caller::CallerScope;
 pub use sql::{

@@ -10,10 +10,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::accord_root::owner_of as accord_owner_of;
 use ciris_persist::ask::audience::owned_nodes;
@@ -470,6 +466,7 @@ async fn join_room(
         &prop_row.0,
         None,
         &RoomVoice::Public,
+        &[],
         at + 10,
     )
     .expect("acceptance");
@@ -482,6 +479,7 @@ async fn join_room(
             group,
             member: &m.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: at + 20,
             asserted_at_ms: at + 20,
             voice: RoomVoice::Public,
@@ -527,6 +525,7 @@ async fn grant_epoch(
             kind: GroupKind::Community,
             id: group,
             head: &head.0,
+            further_heads: &[],
         },
         "xwing_hpke_aes256_gcm_hkdf_sha256",
         b"wrapped",
@@ -1543,18 +1542,6 @@ macro_rules! both {
             fn sqlite() {
                 big(|| $body("sqlite::memory:"));
             }
-            #[cfg(feature = "postgres")]
-            #[test]
-            fn postgres() {
-                big(|| async {
-                    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                        return;
-                    };
-                    $body(&dsn).await;
-                    fresh_pg::drop_pg(&base, &name).await;
-                });
-            }
         }
     };
 }
@@ -1567,19 +1554,6 @@ macro_rules! both_ignored {
             #[test]
             fn sqlite() {
                 big(|| $body("sqlite::memory:"));
-            }
-            #[cfg(feature = "postgres")]
-            #[ignore = "owner binding reading: fixed separately"]
-            #[test]
-            fn postgres() {
-                big(|| async {
-                    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                        return;
-                    };
-                    $body(&dsn).await;
-                    fresh_pg::drop_pg(&base, &name).await;
-                });
             }
         }
     };
@@ -1602,20 +1576,6 @@ mod p_relay_carries {
     #[test]
     fn sqlite() {
         big(|| p_a_relay_carries_what_it_does_not_read("sqlite::memory:", "sqlite::memory:"));
-    }
-    #[cfg(feature = "postgres")]
-    #[test]
-    fn postgres() {
-        big(|| async {
-            let Some((a, base, na)) = fresh_pg::fresh_pg().await else {
-                eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                return;
-            };
-            let (b, _, nb) = fresh_pg::fresh_pg().await.expect("second database");
-            p_a_relay_carries_what_it_does_not_read(&a, &b).await;
-            fresh_pg::drop_pg(&base, &na).await;
-            fresh_pg::drop_pg(&base, &nb).await;
-        });
     }
 }
 both!(w1_location_proof_listed_case, w1_location_proof_listed);

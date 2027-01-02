@@ -10,10 +10,6 @@
 //! names). The producer's roster head after a renewal is a first record.
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::key_grants::{grant_reading, ConcludedBy, GrantReading};
 use ciris_persist::ask::produce::{
@@ -443,24 +439,6 @@ mod same_answers_in_every_store {
             same_answers([&a, &b, &c]).await;
         });
     }
-    #[cfg(feature = "postgres")]
-    #[test]
-    fn postgres() {
-        big(|| async {
-            let mut made = Vec::new();
-            for _ in 0..3 {
-                let Some(m) = fresh_pg::fresh_pg().await else {
-                    eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                    return;
-                };
-                made.push(m);
-            }
-            same_answers([&made[0].0, &made[1].0, &made[2].0]).await;
-            for (_, base, name) in &made {
-                fresh_pg::drop_pg(base, name).await;
-            }
-        });
-    }
 }
 
 /// The Constitution, 2026-12-18, on the handle: for a person with no binds,
@@ -576,24 +554,6 @@ mod a_grant_citing_either_record_reads_the_same {
             a_grant_citing_either_record([&a, &b, &c]).await;
         });
     }
-    #[cfg(feature = "postgres")]
-    #[test]
-    fn postgres() {
-        big(|| async {
-            let mut made = Vec::new();
-            for _ in 0..3 {
-                let Some(m) = fresh_pg::fresh_pg().await else {
-                    eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                    return;
-                };
-                made.push(m);
-            }
-            a_grant_citing_either_record([&made[0].0, &made[1].0, &made[2].0]).await;
-            for (_, base, name) in &made {
-                fresh_pg::drop_pg(base, name).await;
-            }
-        });
-    }
 }
 
 /// The producer's head for a device's first bind (`current_roster_heads`)
@@ -664,20 +624,6 @@ mod the_producer_after_a_renewal {
                     home.path().join(format!("p{i}.db")).display()
                 );
                 producer_after_a_renewal(&dsn, two).await;
-            }
-        });
-    }
-    #[cfg(feature = "postgres")]
-    #[test]
-    fn postgres() {
-        big(|| async {
-            for two in [false, true] {
-                let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                    eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                    return;
-                };
-                producer_after_a_renewal(&dsn, two).await;
-                fresh_pg::drop_pg(&base, &name).await;
             }
         });
     }
@@ -869,18 +815,6 @@ macro_rules! cases {
                         let home = tempfile::tempdir().expect("home");
                         let dsn = format!("sqlite:///{}", home.path().join("node.db").display());
                         case(&dsn, "sqlite::memory:", $order, $dev).await;
-                    });
-                }
-                #[cfg(feature = "postgres")]
-                #[test]
-                fn postgres() {
-                    big(|| async {
-                        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                            return;
-                        };
-                        case(&dsn, &dsn, $order, $dev).await;
-                        fresh_pg::drop_pg(&base, &name).await;
                     });
                 }
             }

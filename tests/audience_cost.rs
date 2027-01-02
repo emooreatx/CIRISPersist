@@ -21,10 +21,6 @@
 // The directory double is built for tests and `test-anchor` only.
 #![cfg(all(feature = "sqlite", feature = "test-anchor"))]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::audience::{may_receive_many, owned_nodes, MayReceive};
 use ciris_persist::ask::counters;
@@ -338,14 +334,5 @@ where
 fn per_row_cost_both_backends() {
     big(|| async {
         one_more_row_costs_less_than_the_peer("sqlite::memory:").await;
-        #[cfg(feature = "postgres")]
-        {
-            let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                eprintln!("postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                return;
-            };
-            one_more_row_costs_less_than_the_peer(&dsn).await;
-            fresh_pg::drop_pg(&base, &name).await;
-        }
     });
 }

@@ -245,6 +245,7 @@ async fn world(dsn: &str, owner: usize) -> World {
         &c.pen,
         &act(&group, &head, 1600),
         &Flag {
+            after: &[],
             item: &item.0,
             author: &c.pen.iss,
             class: "reported",
@@ -467,6 +468,7 @@ async fn by_moderator_body(dsn: &str) {
             pen,
             &act(&w.group, &w.head, at),
             &Flag {
+                after: &[],
                 item: &w.item.0,
                 author: &c.pen.iss,
                 class: "infohazard",
@@ -878,15 +880,6 @@ macro_rules! on_both {
         #[tokio::test(flavor = "multi_thread")]
         async fn $sq() {
             $body("sqlite::memory:").await;
-        }
-        #[cfg(feature = "postgres")]
-        #[tokio::test(flavor = "multi_thread")]
-        async fn $pg() {
-            let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-                eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                return;
-            };
-            $body(&dsn).await;
         }
     };
 }

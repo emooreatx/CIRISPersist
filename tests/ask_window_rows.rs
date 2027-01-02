@@ -293,16 +293,6 @@ macro_rules! both {
         async fn $sq() {
             $body("sqlite::memory:").await;
         }
-
-        #[cfg(feature = "postgres")]
-        #[tokio::test(flavor = "multi_thread")]
-        async fn $pg() {
-            let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-                eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                return;
-            };
-            $body(&dsn).await;
-        }
     };
 }
 

@@ -5,11 +5,8 @@
 //! blob kind are kept. On sqlite (a file shared by two nodes) and on postgres
 //! when `CIRIS_PERSIST_TEST_PG_URL` is set. One test per backend; a test clock
 //! moves the last-served minute.
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 #![allow(dead_code)]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::blobs::TreePutOutcome;
@@ -1160,34 +1157,12 @@ async fn sqlite_an_eviction_ends_the_nodes_own_receipt() {
     eviction_ends_the_nodes_receipt(&dsn, 0xEB).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_an_eviction_ends_the_nodes_own_receipt() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    eviction_ends_the_nodes_receipt(&dsn, 0xEC).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_blob_a_file_row_names_is_not_evicted() {
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("sqlite:///{}", dir.path().join("tk.db").display());
     a_blob_a_file_row_names_is_not_evicted(&dsn, 0xED).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_blob_a_file_row_names_is_not_evicted() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    a_blob_a_file_row_names_is_not_evicted(&dsn, 0xEE).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }
 
 #[cfg(feature = "sqlite")]
@@ -1198,34 +1173,12 @@ async fn sqlite_the_tree_cache_evicts_least_recently_served_and_keeps_its_own() 
     run(&dsn, 0xE5).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_the_tree_cache_evicts_least_recently_served_and_keeps_its_own() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    run(&dsn, 0xE6).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_held_tree_row_is_planned_served_and_adopted() {
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("sqlite:///{}", dir.path().join("ts.db").display());
     serve_and_plan(&dsn, 0xE7).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_held_tree_row_is_planned_served_and_adopted() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    serve_and_plan(&dsn, 0xE8).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }
 
 #[cfg(feature = "sqlite")]
@@ -1236,32 +1189,10 @@ async fn sqlite_a_file_row_is_unchanged_and_a_withdrawn_tree_row_is_not_served()
     file_regression_and_withdrawn(&dsn).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_file_row_is_unchanged_and_a_withdrawn_tree_row_is_not_served() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    file_regression_and_withdrawn(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_the_receipt_gates_and_custody_read_a_tree_row() {
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("sqlite:///{}", dir.path().join("tg.db").display());
     gates_read_tree_rows(&dsn, 0xE9).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_the_receipt_gates_and_custody_read_a_tree_row() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    gates_read_tree_rows(&dsn, 0xEA).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

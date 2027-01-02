@@ -21,11 +21,11 @@
 
 /// The version of the edition-2 baseline. An edition-1 history holds versions
 /// 1..=216 only; nothing of edition 2 is numbered below this.
-#[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(dead_code))]
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) const EDITION_TWO_BASELINE: i32 = 300;
 
 /// The highest version edition 1 ever shipped (V216, v62-int).
-#[cfg_attr(not(any(feature = "sqlite", feature = "postgres")), allow(dead_code))]
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
 pub(crate) const EDITION_ONE_HEAD: i32 = 216;
 
 /// The tables the baseline adds to edition 1's schema. Each later edition-2
@@ -88,6 +88,13 @@ pub(crate) const EDITION_TWO_ADDITIONS: &[&str] = &[
     "local_blob_received",
     // v63.4.0 (V317) — the statements proven a voice of their issuer.
     "local_voice_proofs",
+    // v63.7.0 (V318) — a room's membership records, by its group id.
+    "ceg_room_rows",
+    // v63.8.0 (V319) — what this node has read of an agent's records.
+    "local_agent_records",
+    "local_agent_record_views",
+    "local_agent_record_origins",
+    "local_agent_record_feed",
 ];
 
 /// The functions edition 2 adds to persist's schemas, in `cirislens`: the
@@ -249,7 +256,7 @@ pub(crate) const KEYS_EDITION_TWO_PG_CONSTRAINTS: &[&str] = &[
 pub(crate) const DELIVERY_SQLITE_DDL: &str = "CREATE TABLE cirisnode_federation_delivery_attestations (\n    announcement_id              TEXT NOT NULL,\n    announcement_canonical_hash  BLOB NOT NULL\n        CHECK (length(announcement_canonical_hash) = 32),\n    peer_key_id                  TEXT NOT NULL,\n    received_at                  TEXT NOT NULL,\n    transport_id                 TEXT NOT NULL\n        CHECK (transport_id IN ('reticulum', 'tcp_tls', 'http_over_tls', 'other')),\n    signature_composite          BLOB NOT NULL\n        CHECK (length(signature_composite) = 3373),\n    inserted_at                  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now')),\n    signature_verified           INTEGER NOT NULL DEFAULT 0,\n    persist_row_hash             TEXT NOT NULL,\n    PRIMARY KEY (announcement_id, peer_key_id)\n)";
 
 /// v62.0.0 (HALT-235; CIRISVerify 23.5.0) — the accord halt's stored latch:
-/// `accord_active_halt` gains `latch_json` (the whole `HaltLatch` JSON),
+/// `accord_active_halt` gains `latch_json` (the node's notes of its halts, JSON),
 /// edited in V300's edition-1 `CREATE TABLE` (V300 is unshipped; no `ALTER`).
 /// On SQLite this text replaces the frozen catalog's; on PostgreSQL the added
 /// column leaves `got`.
@@ -311,6 +318,26 @@ pub(crate) fn exact_ledger_fact(line: &str) -> bool {
     PREFIXES.iter().any(|p| line.starts_with(p))
 }
 
+/// v63.9.0 (V320; CC 3.1.2.1) — the relation of a manifest to its chunks, keyed again
+/// AFTER the baseline: its primary key names the stream too (the same file put twice is
+/// two streams under one manifest), and a second index finds a stream's manifest. I1950
+/// sets exactly these catalog facts aside on both sides and checks edition 2's own form
+/// of each.
+#[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+pub(crate) fn rekeyed_manifest_fact(line: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        // sqlite: the table's DDL, its key's index, and its two indexes.
+        "object\ttable\tfederation_dag_chunks\t",
+        "object\tindex\tfederation_dag_chunks_by_chunk\t",
+        "object\tindex\tfederation_dag_chunks_by_stream\t",
+        // postgres: the primary key, the index under it, the second index.
+        "con\tcirislens.federation_dag_chunks\tfederation_dag_chunks_pkey\t",
+        "idx\tCREATE UNIQUE INDEX federation_dag_chunks_pkey ON ",
+        "idx\tCREATE INDEX federation_dag_chunks_by_stream ON ",
+    ];
+    PREFIXES.iter().any(|p| line.starts_with(p))
+}
+
 /// The signer FKs edition 1 had and edition 2 keeps (I1950 checks them
 /// present): an edition-2 signer is projected into `federation_keys`.
 #[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
@@ -324,7 +351,7 @@ pub(crate) mod catalog {
     //! The normalized catalogs the I1950 witness compares.
 
     /// Where the frozen edition-1 catalogs live.
-    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[cfg(feature = "sqlite")]
     pub(crate) fn fixture_path(dialect: &str) -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/edition1_schema")
@@ -332,7 +359,7 @@ pub(crate) mod catalog {
     }
 
     /// One line per catalog fact, newlines escaped.
-    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[cfg(feature = "sqlite")]
     fn esc(s: &str) -> String {
         s.replace('\\', "\\\\")
             .replace('\n', "\\n")
@@ -407,184 +434,17 @@ pub(crate) mod catalog {
         out.sort();
         out
     }
-
-    /// The relations of persist's schemas and the two tables in the
-    /// connection's current schema, as a SQL predicate over `n` (namespace)
-    /// and `c` (class).
-    #[cfg(feature = "postgres")]
-    const PG_SCOPE: &str = "(n.nspname IN ('cirislens','cirislens_derived','cirislens_secrets',\
-        'cirisnode','cirisgraph') OR (n.nspname = current_schema() \
-        AND c.relname IN ('cirislens_pseudonyms')))";
-
-    /// PostgreSQL: the facts listed in the module docs, in persist's schemas
-    /// and for `cirislens_pseudonyms`; the history table and the edition-2
-    /// additions excluded.
-    #[cfg(feature = "postgres")]
-    pub(crate) async fn postgres(c: &tokio_postgres::Client) -> Vec<String> {
-        let rel = |c2: &str| {
-            format!(
-                "(SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE {PG_SCOPE} {adds} {c2})",
-                adds = super::EDITION_TWO_ADDITIONS
-                    .iter()
-                    .map(|a| format!(
-                        "AND c.relname <> '{a}' AND left(c.relname, {}) <> '{a}_'",
-                        a.len() + 1
-                    ))
-                    .collect::<String>()
-            )
-        };
-        let tables = rel("AND c.relkind IN ('r','p','v','m','f','S')");
-        let queries: Vec<(&str, String)> = vec![
-            (
-                "schema",
-                "SELECT nspname::text, coalesce(nspacl::text,'') FROM pg_namespace WHERE nspname IN \
-                 ('cirislens','cirislens_derived','cirislens_secrets','cirisnode','cirisgraph')"
-                    .to_owned(),
-            ),
-            (
-                "rel",
-                format!(
-                    "SELECT c.oid::regclass::text, c.relkind::text, c.relpersistence::text, \
-                     coalesce(c.reloptions::text,''), coalesce(c.relacl::text,''), \
-                     coalesce(obj_description(c.oid,'pg_class'),'') \
-                     FROM pg_class c WHERE c.oid IN {tables}"
-                ),
-            ),
-            (
-                "col",
-                format!(
-                    "SELECT a.attrelid::regclass::text, \
-                     (row_number() OVER (PARTITION BY a.attrelid ORDER BY a.attnum))::text, \
-                     a.attname::text, format_type(a.atttypid, a.atttypmod), a.attnotnull::text, \
-                     coalesce(pg_get_expr(d.adbin, d.adrelid),''), a.attgenerated::text, \
-                     a.attidentity::text, coalesce(co.collname::text,''), \
-                     coalesce(col_description(a.attrelid, a.attnum),''), \
-                     coalesce(a.attacl::text,'') \
-                     FROM pg_attribute a \
-                     LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
-                     LEFT JOIN pg_collation co ON co.oid = a.attcollation \
-                       AND a.attcollation <> (SELECT oid FROM pg_collation WHERE collname = 'default') \
-                     WHERE a.attrelid IN {tables} AND a.attnum > 0 AND NOT a.attisdropped"
-                ),
-            ),
-            (
-                "con",
-                format!(
-                    "SELECT conrelid::regclass::text, conname::text, contype::text, \
-                     pg_get_constraintdef(oid), convalidated::text, condeferrable::text, \
-                     condeferred::text FROM pg_constraint WHERE conrelid IN {tables}"
-                ),
-            ),
-            (
-                "idx",
-                format!(
-                    "SELECT pg_get_indexdef(i.indexrelid), \
-                     coalesce(obj_description(i.indexrelid,'pg_class'),'') \
-                     FROM pg_index i WHERE i.indrelid IN {tables}"
-                ),
-            ),
-            (
-                "trg",
-                format!(
-                    "SELECT pg_get_triggerdef(oid) FROM pg_trigger \
-                     WHERE tgrelid IN {tables} AND NOT tgisinternal"
-                ),
-            ),
-            (
-                "view",
-                format!(
-                    "SELECT c.oid::regclass::text, pg_get_viewdef(c.oid) FROM pg_class c \
-                     WHERE c.oid IN {tables} AND c.relkind IN ('v','m')"
-                ),
-            ),
-            (
-                "seq",
-                format!(
-                    "SELECT s.seqrelid::regclass::text, format_type(s.seqtypid, NULL), \
-                     s.seqstart::text, s.seqincrement::text, s.seqmax::text, s.seqmin::text, \
-                     s.seqcache::text, s.seqcycle::text, \
-                     coalesce((SELECT d.refobjid::regclass::text || '.' || d.refobjsubid::text \
-                       FROM pg_depend d WHERE d.objid = s.seqrelid AND d.classid = 'pg_class'::regclass \
-                       AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a','i') LIMIT 1),'') \
-                     FROM pg_sequence s WHERE s.seqrelid IN {tables}"
-                ),
-            ),
-            (
-                "func",
-                format!(
-                    "SELECT p.oid::regprocedure::text, pg_get_functiondef(p.oid) FROM pg_proc p \
-                     JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname IN \
-                     ('cirislens','cirislens_derived','cirislens_secrets','cirisnode','cirisgraph') \
-                     {}",
-                    super::EDITION_TWO_FUNCTIONS
-                        .iter()
-                        .map(|f| format!("AND p.proname <> '{f}'"))
-                        .collect::<String>()
-                ),
-            ),
-            (
-                "type",
-                "SELECT t.oid::regtype::text, t.typtype::text FROM pg_type t \
-                 JOIN pg_namespace n ON n.oid = t.typnamespace WHERE n.nspname IN \
-                 ('cirislens','cirislens_derived','cirislens_secrets','cirisnode','cirisgraph') \
-                 AND t.typtype IN ('e','d','r','m')"
-                    .to_owned(),
-            ),
-            (
-                "defacl",
-                "SELECT n.nspname::text, d.defaclobjtype::text, d.defaclacl::text \
-                 FROM pg_default_acl d JOIN pg_namespace n ON n.oid = d.defaclnamespace \
-                 WHERE n.nspname IN \
-                 ('cirislens','cirislens_derived','cirislens_secrets','cirisnode','cirisgraph')"
-                    .to_owned(),
-            ),
-        ];
-        let mut out = Vec::new();
-        for (tag, q) in &queries {
-            for r in c.query(q.as_str(), &[]).await.expect(tag) {
-                let mut cells = Vec::new();
-                for i in 0..r.len() {
-                    cells.push(esc(&r.get::<_, String>(i)));
-                }
-                out.push(format!("{tag}\t{}", cells.join("\t")));
-            }
-        }
-        // Every row a fresh store holds.
-        let rels = c
-            .query(
-                &format!(
-                    "SELECT c.oid::regclass::text FROM pg_class c WHERE c.oid IN {} ",
-                    rel("AND c.relkind IN ('r','p')")
-                ),
-                &[],
-            )
-            .await
-            .expect("tables");
-        for r in rels {
-            let t: String = r.get(0);
-            for row in c
-                .query(&format!("SELECT row_to_json(x)::text FROM {t} x"), &[])
-                .await
-                .expect("rows")
-            {
-                out.push(format!("row\t{t}\t{}", esc(&row.get::<_, String>(0))));
-            }
-        }
-        out.sort();
-        out
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[cfg(feature = "sqlite")]
     use super::catalog;
 
     /// The frozen edition-1 catalog; on SQLite with
     /// [`super::KEYS_EDITION_TWO_SQLITE`] applied to `federation_keys`' DDL
     /// (SQLite rewrites the stored text), executed on a scratch connection.
-    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[cfg(feature = "sqlite")]
     fn fixture(dialect: &str) -> Vec<String> {
         let text = std::fs::read_to_string(catalog::fixture_path(dialect))
             .expect("the frozen edition-1 catalog");
@@ -851,7 +711,33 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    /// Set V320's facts aside on both sides, and check edition 2's form of them: the key
+    /// names the stream, and both indexes are there.
+    #[cfg(feature = "sqlite")]
+    fn without_the_rekeyed_manifest(
+        want: Vec<String>,
+        got: Vec<String>,
+        was: (&str, usize),
+        now: (&str, usize),
+    ) -> (Vec<String>, Vec<String>) {
+        let part = |v: Vec<String>| -> (Vec<String>, Vec<String>) {
+            v.into_iter().partition(|l| super::rekeyed_manifest_fact(l))
+        };
+        let ((old, want), (new, got)) = (part(want), part(got));
+        for (side, (key, n)) in [(&old, was), (&new, now)] {
+            let joined = side.join("\n");
+            assert_eq!(side.len(), n, "I1950 (V320): {joined}");
+            assert!(joined.contains(key), "I1950 (V320): {key} in {joined}");
+        }
+        assert!(
+            new.iter()
+                .any(|l| l.contains("federation_dag_chunks_by_stream")),
+            "I1950 (V320): a stream's manifest is found by an index"
+        );
+        (want, got)
+    }
+
+    #[cfg(feature = "sqlite")]
     fn diff(want: &[String], got: &[String]) -> String {
         let (w, g): (std::collections::BTreeSet<_>, std::collections::BTreeSet<_>) =
             (want.iter().collect(), got.iter().collect());
@@ -906,6 +792,12 @@ mod tests {
             !joined.contains("REAL"),
             "I4007 (sqlite): no float ledger column"
         );
+        let (want, got) = without_the_rekeyed_manifest(
+            want,
+            got,
+            ("PRIMARY KEY (manifest_sha256, seq)", 2),
+            ("PRIMARY KEY (manifest_sha256, stream_id, seq)", 3),
+        );
         assert!(want.len() > 500, "I1950: the fixture is edition 1's");
         assert!(got == want, "I1950 (sqlite):\n{}", diff(&want, &got));
         for t in super::EDITION_TWO_ADDITIONS {
@@ -931,226 +823,6 @@ mod tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(n, 1, "I1950: the FK on {table}.{column} stays");
-        }
-    }
-
-    /// **I1950 (postgres) — the baseline builds edition 1's schema**: every
-    /// column, constraint, index, sequence, trigger, view, function, ACL,
-    /// default ACL, comment and seeded row in persist's schemas.
-    #[cfg(feature = "postgres")]
-    #[tokio::test]
-    async fn i1950_the_baseline_builds_edition_ones_schema_postgres() {
-        use crate::store::Backend as _;
-        let Some(dsn) = crate::test_pg::empty_dsn() else {
-            return;
-        };
-        let b = crate::store::postgres::PostgresBackend::connect(&dsn)
-            .await
-            .unwrap();
-        b.run_migrations().await.unwrap();
-        let c = crate::store::postgres::dedicated_connect_to(&dsn)
-            .await
-            .unwrap();
-        let all = catalog::postgres(&c).await;
-        // The federation_keys columns and constraints edition 2 adds.
-        let added = |l: &String| {
-            super::KEYS_EDITION_TWO_COLUMNS.iter().any(|col| {
-                l.starts_with("col\tcirislens.federation_keys\t")
-                    && l.split('\t').nth(3) == Some(col)
-            }) || super::KEYS_EDITION_TWO_PG_CONSTRAINTS
-                .iter()
-                .any(|k| l.starts_with(&format!("con\tcirislens.federation_keys\t{k}\t")))
-        };
-        // v62.0.0 (P8-fix14) — the restatement column and its index.
-        let restatement = |l: &String| {
-            (l.starts_with("col\tcirislens.federation_attestations\t")
-                && super::ATTESTATIONS_EDITION_TWO_COLUMNS
-                    .iter()
-                    .any(|col| l.split('\t').nth(3) == Some(col)))
-                || (l.starts_with("idx\t")
-                    && [
-                        super::ATTESTATIONS_RESTATEMENT_INDEX.0,
-                        super::ATTESTATIONS_WITHDRAWALS_INDEX.0,
-                    ]
-                    .iter()
-                    .any(|name| {
-                        l.contains(&format!(
-                            "INDEX {name} ON cirislens.federation_attestations"
-                        ))
-                    }))
-        };
-        // v62.0.0 (WD-fix1) — the restatement index and the withdrawals index.
-        assert_eq!(
-            all.iter().filter(|l| restatement(l)).count(),
-            super::ATTESTATIONS_EDITION_TWO_COLUMNS.len() + 2,
-            "I1950: the restatement column and the two edition-2 indexes are there"
-        );
-        let all: Vec<String> = all.into_iter().filter(|l| !restatement(l)).collect();
-        // v62.0.0 (HALT-235) — the halt latch column edition 2 adds.
-        let latch = |l: &String| {
-            l.starts_with(&format!("col\t{}\t", super::HALT_LATCH_PG_COLUMN.0))
-                && l.split('\t').nth(3) == Some(super::HALT_LATCH_PG_COLUMN.1)
-        };
-        assert_eq!(
-            all.iter().filter(|l| latch(l)).count(),
-            1,
-            "I1950: the halt latch column is there"
-        );
-        let all: Vec<String> = all.into_iter().filter(|l| !latch(l)).collect();
-        // A column a migration after the baseline adds to an edition-1 table.
-        let later = |l: &String| {
-            super::LATER_COLUMNS.iter().any(|(t, col, _)| {
-                l.starts_with(&format!("col\tcirislens.{t}\t")) && l.split('\t').nth(3) == Some(col)
-            })
-        };
-        assert_eq!(
-            all.iter().filter(|l| later(l)).count(),
-            super::LATER_COLUMNS.len(),
-            "I1950: each later column is there"
-        );
-        let all: Vec<String> = all.into_iter().filter(|l| !later(l)).collect();
-        // v62.0.0 (PRE4-V300-a) — the four typed membership tables'
-        // `record_row_id` column and its named check, and the two revocation
-        // tables' `leaf` column and its named check: edition 2's.
-        let row_id = |l: &String| {
-            let col_check = |t: &str, col: &str| {
-                (l.starts_with(&format!("col\tcirislens.{t}\t"))
-                    && l.split('\t').nth(3) == Some(col))
-                    || l.starts_with(&format!("con\tcirislens.{t}\t{t}_{col}_check\t"))
-            };
-            super::MEMBERSHIP_ROW_ID_TABLES
-                .iter()
-                .any(|t| col_check(t, "record_row_id"))
-                || super::MEMBERSHIP_LEAF_TABLES
-                    .iter()
-                    .any(|t| col_check(t, "leaf"))
-        };
-        assert_eq!(
-            all.iter().filter(|l| row_id(l)).count(),
-            2 * (super::MEMBERSHIP_ROW_ID_TABLES.len() + super::MEMBERSHIP_LEAF_TABLES.len()),
-            "I1950: each membership table's record_row_id (and leaf) column and check are there"
-        );
-        let all: Vec<String> = all.into_iter().filter(|l| !row_id(l)).collect();
-        let n_added = all.iter().filter(|l| added(l)).count();
-        assert_eq!(
-            n_added,
-            super::KEYS_EDITION_TWO_COLUMNS.len() + super::KEYS_EDITION_TWO_PG_CONSTRAINTS.len(),
-            "I1950: the federation_keys additions are there"
-        );
-        // v62.0.0 (F0-cp5) — the delivery attestation's change: its added
-        // column and constraint leave `got`, its dropped ones leave `want`,
-        // and its columns are compared without their position (a dropped
-        // column renumbers the ones after it).
-        let (dcol, dcon) = (
-            format!("col\t{}\t", super::DELIVERY_TABLE.1),
-            format!("con\t{}\t", super::DELIVERY_TABLE.1),
-        );
-        let delivery = |l: &String, cols: &[&str], cons: &[&str]| {
-            (l.starts_with(&dcol) && cols.iter().any(|c| l.split('\t').nth(3) == Some(c)))
-                || (l.starts_with(&dcon) && cons.iter().any(|k| l.split('\t').nth(2) == Some(k)))
-        };
-        let unposition = |l: String| -> String {
-            if l.starts_with(&dcol) {
-                let mut f: Vec<&str> = l.split('\t').collect();
-                f[2] = "_";
-                f.join("\t")
-            } else {
-                l
-            }
-        };
-        let n_delivery = all
-            .iter()
-            .filter(|l| {
-                delivery(
-                    l,
-                    super::DELIVERY_ADDED_COLUMNS,
-                    super::DELIVERY_ADDED_PG_CONSTRAINTS,
-                )
-            })
-            .count();
-        assert_eq!(
-            n_delivery,
-            super::DELIVERY_ADDED_COLUMNS.len() + super::DELIVERY_ADDED_PG_CONSTRAINTS.len(),
-            "I1950: the delivery attestation's composite column is there"
-        );
-        let mut got: Vec<String> = all
-            .into_iter()
-            .filter(|l| !added(l))
-            .filter(|l| {
-                !delivery(
-                    l,
-                    super::DELIVERY_ADDED_COLUMNS,
-                    super::DELIVERY_ADDED_PG_CONSTRAINTS,
-                )
-            })
-            .map(unposition)
-            .collect();
-        let mut want: Vec<String> = fixture("postgres")
-            .into_iter()
-            .filter(|l| {
-                !delivery(
-                    l,
-                    super::DELIVERY_DROPPED_COLUMNS,
-                    super::DELIVERY_DROPPED_PG_CONSTRAINTS,
-                )
-            })
-            .map(unposition)
-            .collect();
-        // Both sides re-sorted: the unpositioned lines no longer sort as the
-        // positioned ones did.
-        got.sort();
-        want.sort();
-        // v62.0.0 (P1-fix8, I4007) — the exact ledger facts, set aside on
-        // both sides and checked in the baseline's own form (after the delivery
-        // attestation's filter; `partition` keeps each side's sorted order).
-        let (exact, got): (Vec<String>, Vec<String>) =
-            got.into_iter().partition(|l| super::exact_ledger_fact(l));
-        let (was, want): (Vec<String>, Vec<String>) =
-            want.into_iter().partition(|l| super::exact_ledger_fact(l));
-        assert_eq!(
-            (exact.len(), was.len()),
-            (4, 4),
-            "I4007: {exact:?} / {was:?}"
-        );
-        let joined = exact.join("\n");
-        assert!(
-            exact
-                .iter()
-                .filter(|l| l.starts_with("col\t"))
-                .all(|l| l.split('\t').nth(4) == Some("numeric")),
-            "I4007 (postgres): the ledger columns are numeric: {joined}"
-        );
-        assert!(
-            !joined.contains("double precision"),
-            "I4007 (postgres): no float: {joined}"
-        );
-        assert!(want.len() > 1500, "I1950: the fixture is edition 1's");
-        assert!(got == want, "I1950 (postgres):\n{}", diff(&want, &got));
-        for t in super::EDITION_TWO_ADDITIONS {
-            let n: i64 = c
-                .query_one(
-                    "SELECT count(*) FROM pg_class k JOIN pg_namespace n ON n.oid = k.relnamespace \
-                     WHERE n.nspname = 'cirislens' AND k.relname = $1",
-                    &[t],
-                )
-                .await
-                .unwrap()
-                .get(0);
-            assert_eq!(n, 1, "I1950: the addition {t} is there");
-        }
-        for (table, column) in super::SIGNER_FKS {
-            let n: i64 = c
-                .query_one(
-                    "SELECT count(*) FROM pg_constraint k JOIN pg_attribute a \
-                     ON a.attrelid = k.conrelid AND a.attnum = ANY(k.conkey) \
-                     WHERE k.contype = 'f' AND k.conrelid = ('cirislens.' || $1)::regclass \
-                     AND k.confrelid = 'cirislens.federation_keys'::regclass AND a.attname = $2",
-                    &[table, column],
-                )
-                .await
-                .unwrap()
-                .get(0);
             assert_eq!(n, 1, "I1950: the FK on {table}.{column} stays");
         }
     }

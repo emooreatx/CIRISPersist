@@ -4,10 +4,7 @@
 //! through the statement door and read back by the read its consumer uses; a
 //! wrong signer is refused or concludes nothing. On sqlite, and on postgres
 //! when `CIRIS_PERSIST_TEST_PG_URL` is set.
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(feature = "sqlite")]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::in_force::{
@@ -1141,56 +1138,43 @@ async fn run_withdraw_placement(dsn: &str, sd: [u8; 32]) {
 
 // ------------------------------------------------------------------- lanes
 
-#[cfg(feature = "sqlite")]
-#[tokio::test(flavor = "multi_thread")]
-async fn sqlite_a_session_claim_lands_renews_and_ends() {
-    run_session("sqlite::memory:", [0x5A; 32]).await;
-}
-
-#[cfg(feature = "sqlite")]
-#[tokio::test(flavor = "multi_thread")]
-async fn sqlite_a_device_grant_lands_reads_back_and_is_revoked() {
-    run_device("sqlite::memory:", [0x5B; 32]).await;
-}
-
-#[cfg(feature = "sqlite")]
-#[tokio::test(flavor = "multi_thread")]
-async fn sqlite_a_withdrawal_states_the_placement_of_its_target() {
-    run_withdraw_placement("sqlite::memory:", [0x5C; 32]).await;
-}
-
-#[cfg(feature = "postgres")]
-async fn on_pg<F, Fut>(f: F)
+/// Run on a big stack: a debug build's body of one of these does not fit a test thread's.
+fn big<F, Fut>(f: F)
 where
-    F: FnOnce(String, [u8; 32]) -> Fut,
+    F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()>,
 {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&uuid::Uuid::new_v4().as_bytes().repeat(2));
-    f(dsn, seed).await;
-    fresh_pg::drop_pg(&base, &name).await;
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(16 << 20)
+                .build()
+                .expect("runtime")
+                .block_on(f());
+        })
+        .expect("thread")
+        .join()
+        .expect("the test body");
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_session_claim_lands_renews_and_ends() {
-    on_pg(|dsn, s| async move { run_session(&dsn, s).await }).await;
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_a_session_claim_lands_renews_and_ends() {
+    big(|| async { run_session("sqlite::memory:", [0x5A; 32]).await });
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_device_grant_lands_reads_back_and_is_revoked() {
-    on_pg(|dsn, s| async move { run_device(&dsn, s).await }).await;
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_a_device_grant_lands_reads_back_and_is_revoked() {
+    big(|| async { run_device("sqlite::memory:", [0x5B; 32]).await });
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_withdrawal_states_the_placement_of_its_target() {
-    on_pg(|dsn, s| async move { run_withdraw_placement(&dsn, s).await }).await;
+#[cfg(feature = "sqlite")]
+#[test]
+fn sqlite_a_withdrawal_states_the_placement_of_its_target() {
+    big(|| async { run_withdraw_placement("sqlite::memory:", [0x5C; 32]).await });
 }
 
 // ---------------------------------------------- the owner's side of grants
@@ -1312,13 +1296,7 @@ async fn run_grants_by(dsn: &str, sd: [u8; 32]) {
 }
 
 #[cfg(feature = "sqlite")]
-#[tokio::test(flavor = "multi_thread")]
-async fn sqlite_an_owner_reads_the_grants_it_made() {
-    run_grants_by("sqlite::memory:", [0x5D; 32]).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_an_owner_reads_the_grants_it_made() {
-    on_pg(|dsn, s| async move { run_grants_by(&dsn, s).await }).await;
+#[test]
+fn sqlite_an_owner_reads_the_grants_it_made() {
+    big(|| async { run_grants_by("sqlite::memory:", [0x5D; 32]).await });
 }

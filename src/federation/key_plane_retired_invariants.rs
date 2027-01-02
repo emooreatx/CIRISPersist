@@ -45,10 +45,10 @@
 //! slice F deletes. I1147 (from disk) stays; `seed_raw_framed_*` stay for
 //! their other caller.
 
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) mod bodies {}
 
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 mod run {
     /// **I1147** — the compat reads and the framed revocation door stay gone
     /// (from disk, comments stripped); and (v58 I1123) no hybrid-pending

@@ -13,9 +13,6 @@
 #[path = "common/unread_world.rs"]
 mod uw;
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
 #[path = "common/verdict_log.rs"]
 mod verdict_log;
 
@@ -54,27 +51,6 @@ macro_rules! alone {
             big(|| $body("sqlite::memory:"));
         }
 
-        #[cfg(feature = "postgres")]
-        $(#[ignore = $why])?
-        #[test]
-        fn $pg() {
-            verdict_log::init();
-            big(|| async {
-                let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                    eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                    return;
-                };
-                let out = tokio::task::LocalSet::new()
-                    .run_until(async move {
-                        tokio::task::spawn_local(async move { $body(&dsn).await }).await
-                    })
-                    .await;
-                fresh_pg::drop_pg(&base, &name).await;
-                if let Err(e) = out {
-                    std::panic::resume_unwind(e.into_panic());
-                }
-            });
-        }
     };
 }
 
@@ -830,8 +806,8 @@ async fn cut(l: &Listed, id: &RowId) -> Cut {
     let at = chrono::Utc::now();
     match l.reader.backend() {
         BackendDispatch::Sqlite(b) => cut_if_withdrawn(b.as_ref(), id, "node", at).await,
-        #[cfg(feature = "postgres")]
-        BackendDispatch::Postgres(b) => cut_if_withdrawn(b.as_ref(), id, "node", at).await,
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(b) => cut_if_withdrawn(b.as_ref(), id, "node", at).await,
     }
     .expect("the cut is read")
 }

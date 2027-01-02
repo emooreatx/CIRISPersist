@@ -8,10 +8,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
     accept_invitation, counted_widening, found_room, further_voice, propose_member, Change,
@@ -96,18 +92,6 @@ fn kept(what: &str, o: &StatementOutcome) -> Digest32 {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_family_is_founded_widened_and_read_on_the_seat_lane() {
     a_family_is_founded_widened_and_read_on_the_seat_lane_on("sqlite::memory:").await;
-}
-
-/// The same on postgres (`CIRIS_PERSIST_TEST_PG_URL`; skipped when unset).
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_family_is_founded_widened_and_read_on_the_seat_lane_postgres() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("a_family_is_founded_widened_and_read_on_the_seat_lane_postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    a_family_is_founded_widened_and_read_on_the_seat_lane_on(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }
 
 async fn a_family_is_founded_widened_and_read_on_the_seat_lane_on(dsn: &str) {
@@ -209,6 +193,7 @@ async fn a_family_is_founded_widened_and_read_on_the_seat_lane_on(dsn: &str) {
         &proposal,
         Some("member"),
         &RoomVoice::Public,
+        &[],
         3000,
     )
     .expect("accept");
@@ -227,6 +212,7 @@ async fn a_family_is_founded_widened_and_read_on_the_seat_lane_on(dsn: &str) {
             group: &founded.group,
             member: &c.pen.iss,
             head: &founding,
+            further_heads: &[],
             effective_at_ms: 4000,
             asserted_at_ms: 4000,
             voice: RoomVoice::Public,
@@ -308,18 +294,6 @@ async fn a_family_is_founded_widened_and_read_on_the_seat_lane_on(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_split_home_node_engine_takes_the_node_seat_from_the_agent() {
     the_split_home_node_engine_takes_the_node_seat_from_the_agent_on("sqlite::memory:").await;
-}
-
-/// The same on postgres (`CIRIS_PERSIST_TEST_PG_URL`; skipped when unset).
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn the_split_home_node_engine_takes_the_node_seat_from_the_agent_postgres() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("the_split_home_node_engine_takes_the_node_seat_from_the_agent_postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    the_split_home_node_engine_takes_the_node_seat_from_the_agent_on(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }
 
 async fn the_split_home_node_engine_takes_the_node_seat_from_the_agent_on(dsn: &str) {
