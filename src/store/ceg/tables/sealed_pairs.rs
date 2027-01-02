@@ -1025,13 +1025,10 @@ impl Deletes {
         };
         let (old, new) = (Path::new(&place.at), folder.join(&place.way));
         let file = ItsFile::look(&new, waits)?;
-        // one that cannot be read is not known to be it
+        // one that cannot be read is not known to be it. Where it is there twice the host has to say which, so the old place comes first
         let (is_new, is_old) = (is_it(&new)?, is_it(old).unwrap_or(false));
-        if is_new && is_old {
-            return waits_for_the_host("a store is being deleted, this store's folder has moved since, and what was to go is there twice: where it was, and where it lies to the folder now. Neither was touched. Engine::delete_mls_state for each path that is to go");
-        }
         if is_old || !is_new && !is_ordered && old.symlink_metadata().is_ok() {
-            return waits_for_the_host("a store is being deleted, and this store's folder has moved since without its file. Engine::delete_mls_state for the path that was named goes on");
+            return waits_for_the_host("a store is being deleted, this store's folder has moved since, and at the old place of its file is something still. Nothing was touched. Engine::delete_mls_state for the path that was named goes on");
         }
         if !is_new && !is_ordered && file.is_there() {
             return waits_for_the_host("a store is being deleted, this store's folder has moved since, and the file that lies to it now as that one did is another one. It was not touched. Engine::delete_mls_state for the path that was named ends this; for the path of this file it would delete this file");
@@ -1040,7 +1037,8 @@ impl Deletes {
             file.goes(true)?;
             return Ok(Some(file));
         }
-        if self.hash.is_some() && place.has_lost_its_folder(folder) {
+        // where all has moved together the old folder is gone too, and looks the same as one that comes back
+        if self.hash.is_some() && !(has_folder(old) && has_folder(&new)) {
             return waits_for_the_host(NO_FOLDER);
         }
         // it was wiped
@@ -1196,16 +1194,6 @@ impl Place {
     /// As it was, and as it is where all files have moved together.
     fn both(&self, folder: &Path) -> [PathBuf; 2] {
         [PathBuf::from(&self.at), folder.join(&self.way)]
-    }
-
-    /// Its folder is not there, neither as it was nor as it lies to this store's folder now. **Where all of it has moved together it has not lost it**: then the folder that both were in
-    /// is gone from its old place too.
-    fn has_lost_its_folder(&self, folder: &Path) -> bool {
-        let [old, new] = self.both(folder);
-        let way = Path::new(&self.way).components();
-        let below = way.filter(|c| matches!(c, std::path::Component::Normal(_)));
-        let of_both = old.ancestors().nth(below.count());
-        !has_folder(&new) || !has_folder(&old) && of_both.is_some_and(Path::is_dir)
     }
 }
 

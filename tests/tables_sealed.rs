@@ -1885,6 +1885,11 @@ mod in_the_store {
                 ("a name", a_name.clone()),
                 ("a mark", a_mark.clone()),
                 ("the zeros", the_zeros.clone()),
+                // it cannot be read, and has one of our names
+                (
+                    "head and a name",
+                    [&head[..], b"encrypted_kv", &[1; 9_000]].concat(),
+                ),
                 // what a deletion leaves that was cut off, where none was
                 ("zeros", vec![0; 9_000]),
                 ("a zero", vec![0]),
@@ -2396,6 +2401,32 @@ mod in_the_store {
             .await
             .is_empty());
         assert!(!a.join("rooms.db").exists() && ceg(&engine).news().unfinished.is_empty());
+
+        // all has moved together, and the file was gone by then, which nobody had written down: the host says it once more
+        let (a, b) = (home.path().join("h"), home.path().join("i"));
+        with_a_file(&a, 30).await;
+        assert!(!deletes_to_its_end(&a, "its file is deleted"));
+        std::fs::rename(&a, &b).unwrap();
+        let engine = on_ceg(b.join("store")).await;
+        assert_eq!(being_deleted(&engine), 1);
+        let path = b.join("rooms.db");
+        assert!(engine.delete_mls_state(&path).await.unwrap().was_there);
+        assert_eq!(being_deleted(&engine), 0);
+        assert!(all(&open(&engine, &path).await).await.is_empty());
+        // the store alone has moved, and the file's folder is away: its volume can come back
+        let (a, b) = (home.path().join("j"), home.path().join("k/l"));
+        let (row, _) = with_a_file(&a, 30).await;
+        assert!(!deletes_to_its_end(&a, "it is written down"));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::rename(a.join("store"), b.join("store")).unwrap();
+        std::fs::rename(&a, home.path().join("away")).unwrap();
+        let engine = on_ceg(b.join("store")).await;
+        assert_eq!(being_deleted(&engine), 1);
+        std::fs::rename(home.path().join("away"), &a).unwrap();
+        let path = a.join("rooms.db");
+        let done = engine.delete_mls_state(&path).await.unwrap();
+        assert!(done.was_there && !path.exists() && being_deleted(&engine) == 0);
+        drop(row);
 
         // a letter is at the path since: it stays, and the host hears of it until it is gone, or the host names the path once more
         for is_named in [false, true] {
