@@ -1,0 +1,20 @@
+name: f2fs, questions of a review
+permissions: {contents: read}
+concurrency: {group: 'rev-f2fs-again-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/rev-f2fs-again**']
+jobs:
+  cuts:
+    name: ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: {group: [again-phone, again-nobarrier, again-mended, again-files, again-round2]}
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - run: ./prepare.sh
+    - run: ./rev.sh ${{ matrix.group }} | tee out.txt; grep -q "^== " out.txt
