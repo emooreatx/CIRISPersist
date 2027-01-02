@@ -1261,12 +1261,17 @@ fn is_played_back(file: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// So long this connection waits for who has the file. It reads nothing for that.
+fn waits_for(c: &Connection, time: Duration) -> rusqlite::Result<()> {
+    c.execute_batch(&format!("PRAGMA busy_timeout = {}", time.as_millis()))
+}
+
 /// Whether somebody is writing this file, which has a journal beside it. For who may only read, SQLite does not play one back: it says so.
 fn is_being_written(file: &Path, waits: Duration) -> rusqlite::Result<bool> {
     use rusqlite::{ffi::SQLITE_READONLY_ROLLBACK, OpenFlags};
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let c = Connection::open_with_flags(file, flags)?;
-    c.busy_timeout(waits)?;
+    waits_for(&c, waits)?;
     match c.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())) {
         // it found a lock of somebody who writes, and left the journal to them
         Ok(()) => Ok(true),
@@ -1282,7 +1287,7 @@ fn tables_in(file: &Path, waits: Duration) -> rusqlite::Result<Tables> {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let c = Connection::open_with_flags(file, flags)?;
-    c.busy_timeout(waits)?;
+    waits_for(&c, waits)?;
     // or its end would bring the write-ahead file into it, and delete that as it is
     c.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
