@@ -1,0 +1,11 @@
+name: mounts of this machine
+permissions: {contents: read}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+    - run: cat /proc/self/mountinfo; df -h /tmp /dev/shm /mnt; cat /etc/fstab
