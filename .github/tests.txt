@@ -1,0 +1,2 @@
+--lib --no-capture
+test(how_long_reads_wait) | test(what_the_list_of_all_notes_costs)
