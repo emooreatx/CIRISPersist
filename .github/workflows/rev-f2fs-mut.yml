@@ -1,0 +1,23 @@
+name: f2fs, planted mistakes of a review
+permissions: {contents: read}
+concurrency: {group: 'rev-f2fs-mut-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/rev-f2fs-mut**']
+jobs:
+  planted:
+    name: ${{ matrix.m }}
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: {m: [none, no-after, no-before, no-touch, after-first, touch-last, fits-4096, fits-3800, block-0, kept-on-error, always-made, never-f2fs, no-fsync]}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults: {run: {shell: bash, working-directory: ceg-store}}
+    steps:
+    - uses: actions/checkout@v5
+    - uses: dtolnay/rust-toolchain@1.97.0
+    - name: plant it
+      run: python3 real-cuts/plant.py ${{ matrix.m }} && git diff --stat && git diff
+    - name: test
+      run: cargo test --locked --no-fail-fast --lib --test sim_f2fs --test sim_system 2>&1 | tee out.txt; r=${PIPESTATUS[0]}; grep -E '^test .*FAILED|^test result' out.txt; exit $r

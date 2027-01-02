@@ -5,6 +5,7 @@
 //! volume: see [`a_volume_that_is_really_full`].
 #![cfg(all(feature = "redb", any(unix, windows)))]
 mod store_common;
+mod volume_common;
 use ceg_store::{
     files::Durability,
     sim::{Disk, Rng, SimFiles},
@@ -27,7 +28,7 @@ struct Dir(PathBuf);
 
 impl Dir {
     fn new(what: &str) -> Self {
-        let d = std::env::temp_dir().join(format!("ceg-{what}-{}", std::process::id()));
+        let d = volume_common::synced_folder().join(format!("ceg-{what}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         Dir(d)
     }
@@ -81,7 +82,7 @@ fn the_workload_in_a_folder_of_the_system() {
         drop(run);
         // and an index made again from these files
         fs::remove_file(folder.0.join("index")).unwrap();
-        let (s, opening) = open_folder_soon(&folder.0, 1, settings()).unwrap();
+        let (s, opening) = open_folder(&folder.0, 1, settings()).unwrap();
         assert!(opening.index_made_again);
         assert_eq!(lists(&s).unwrap(), said);
     }
@@ -145,7 +146,7 @@ fn a_process_that_is_killed() {
 
         let files = copy(&dir.0);
         in_the_middle += usize::from(open(&files).unwrap().1.cut > 0);
-        let (s, _) = open_folder_soon(&dir.0, 1, settings()).unwrap();
+        let (s, _) = open_folder(&dir.0, 1, settings()).unwrap();
         let found = content(&s).unwrap();
         let at = (confirmed..=confirmed + 1).find(|c| after[*c] == found);
         let at = at.unwrap_or_else(|| panic!("kill {n}, seed {seed}: not as after commit {confirmed} or the next"));
@@ -156,7 +157,7 @@ fn a_process_that_is_killed() {
         let new = Put { statement: id(u64::MAX), row: id(1), first_held: 1, bytes: b"\0\0\0\0new" };
         s.put(&[new]).unwrap();
         s.close().unwrap();
-        let (s, _) = open_folder_soon(&dir.0, 1, settings()).unwrap();
+        let (s, _) = open_folder(&dir.0, 1, settings()).unwrap();
         assert_eq!(s.statement(&new.statement).unwrap().unwrap().text, Text::Whole(new.bytes.into()));
     }
     println!(
@@ -219,12 +220,16 @@ fn a_process_that_is_killed_in_a_large_commit() {
             }
         }
         assert!(confirmed == wait_for, "it ended by itself");
-        std::thread::sleep(Duration::from_micros(rng.below(took.as_micros() as u64 + 1)));
+        // Of 600 kills at any moment of a batch 82 cut a commit off, all between 20 % and 60 % of it, here. Where a
+        // sync takes longer the write is over sooner.
+        let until = if rng.below(4) == 0 { 100 } else { 60 };
+        let part = rng.below(until);
+        std::thread::sleep(took * part as u32 / 100);
         child.kill().unwrap();
         child.wait().unwrap();
         confirmed += said.filter(|l| l == "confirmed").count() as u64;
 
-        let (s, opening) = open_folder_soon(&dir.0, 1, Settings::default()).unwrap();
+        let (s, opening) = open_folder(&dir.0, 1, Settings::default()).unwrap();
         cut_off += usize::from(opening.cut > 0);
         assert!(opening.damage.is_empty(), "kill {kills}: {opening:?}");
         let held = s.feed(0, usize::MAX).unwrap();
@@ -247,18 +252,21 @@ fn a_process_that_is_killed_in_a_large_commit() {
 
 /// `FULL_DIR=<a volume of 8 to 24 MB> cargo test --test proof_system -- --ignored --nocapture really_full`
 ///
-/// The store fills it up: `Error::Full`, everything confirmed is there, and with room again it goes on.
+/// The store fills it up: `Error::Full`, as often as it is tried, everything confirmed is there and nothing of what was
+/// refused. With room again **the same store** goes on, and nobody opens it again. And a store that was dropped on the full disk
+/// opens there, or says that it is full, and loses nothing.
 #[test]
 #[ignore = "needs a small volume in FULL_DIR"]
 fn a_volume_that_is_really_full() {
     let dir = PathBuf::from(std::env::var("FULL_DIR").expect("FULL_DIR"));
     let (ballast, folder) = (dir.join("ballast"), dir.join("store"));
     let _ = fs::remove_dir_all(&folder);
-    for (round, size) in [300usize, 4500, 60_000].into_iter().enumerate() {
+    let rounds = [300usize, 4500, 60_000].into_iter().flat_map(|size| [false, true].map(|again| (size, again)));
+    for (round, (size, again)) in rounds.enumerate() {
         fs::write(&ballast, vec![1; 2 << 20]).unwrap();
         let settings = Settings { flush_every: 5, ..Settings::default() };
         let bytes = |n: u64| statement(&[1], &[2], 1, 1, &text(&mut Rng(n), size as u64));
-        let (s, _) = open_folder_soon(folder.as_ref(), 1, settings).unwrap();
+        let (s, _) = open_folder(folder.as_ref(), 1, settings).unwrap();
         let base = 1 << 32 | (round as u64) << 20;
         let mut n = 0;
         let error = loop {
@@ -270,32 +278,189 @@ fn a_volume_that_is_really_full() {
             assert!(n < 1_000_000, "this volume does not get full");
         };
         assert!(matches!(error, Error::Full), "{error}");
-        assert!(s.is_stopped());
-        drop(s);
-        let all_there = |s: &On<Folder>| {
+        let all_there = |s: &On<Folder>, n: u64| {
             for i in 0..n {
                 let voice = s.statement(&id(base + i)).unwrap().unwrap();
                 assert_eq!(voice.text, Text::Whole(bytes(i)), "{i}");
             }
+            assert!(s.statement(&id(base + n)).unwrap().is_none(), "what was refused is there");
         };
+        let put = |s: &On<Folder>, i: u64| {
+            let b = bytes(i);
+            s.put(&[Put { statement: id(base + i), row: id(base + i), first_held: 1, bytes: &b }]).map(drop)
+        };
+        all_there(&s, n);
+        for _ in 0..3 {
+            let more = put(&s, n);
+            assert!(matches!(more, Err(Error::Full)), "{more:?}");
+        }
+        assert!(!s.is_stopped());
         // still full: it opens or says that it is full, and loses nothing
-        let still = match Store::open_folder(&folder, ByBytes(1), settings) {
-            Ok((s, _)) => {
-                all_there(&s);
-                "it opens"
+        let opened_there = |s: On<Folder>| {
+            drop(s);
+            match Store::open_folder(&folder, ByBytes(1), settings) {
+                Ok((s, _)) => {
+                    all_there(&s, n);
+                    "opened on the full disk: it opens"
+                }
+                Err(Error::Full) => "opened on the full disk: Error::Full",
+                Err(e) => panic!("{e}"),
             }
-            Err(Error::Full) => "Error::Full",
-            Err(e) => panic!("{e}"),
         };
-        fs::remove_file(&ballast).unwrap();
-        let (s, _) = open_folder_soon(folder.as_ref(), 1, settings).unwrap();
-        all_there(&s);
-        println!("rows of {size} bytes: {n} were kept, then Error::Full; opened on the full disk: {still}");
-        let b = bytes(n);
-        s.put(&[Put { statement: id(base + n), row: id(base + n), first_held: 1, bytes: &b }]).unwrap();
+        // once the same store, once one that is opened on the full disk
+        let (s, still) = match again {
+            true => {
+                let still = opened_there(s);
+                fs::remove_file(&ballast).unwrap();
+                (open_folder(folder.as_ref(), 1, settings).unwrap().0, still)
+            }
+            false => {
+                fs::remove_file(&ballast).unwrap();
+                (s, "the same store goes on")
+            }
+        };
+        all_there(&s, n);
+        put(&s, n).unwrap();
         // an erasure needs a little room for its record, and there is some now
         assert_eq!(s.erase(&id(base)).unwrap(), 1);
+        s.change(&[ceg_store::log::Change { space: 1, key: b"after", value: Some(b"it") }]).unwrap();
+        // and it is all there for the next one
+        s.close().unwrap();
+        let (s, opening) = open_folder(folder.as_ref(), 1, settings).unwrap();
+        assert!(opening.damage.is_empty() && opening.cut == 0, "{opening:?}");
+        (1..=n).for_each(|i| assert_eq!(s.statement(&id(base + i)).unwrap().unwrap().text, Text::Whole(bytes(i))));
+        assert_eq!(s.statement(&id(base)).unwrap().unwrap().text, Text::Erased);
+        assert_eq!(s.fact(1, b"after").unwrap().as_deref(), Some(&b"it"[..]));
+        println!("rows of {size} bytes: {n} were kept, then Error::Full; {still}");
         s.close().unwrap();
         fs::remove_dir_all(&folder).unwrap();
     }
+}
+
+/// The same on a volume of the system with not one byte free: what erases is taken, and what adds is refused, also if messages keep
+/// coming in between. A volume gives whole blocks, so the number of erasures is another one than in the simulator.
+/// `FULL_DIR=<a volume of 8 to 24 MB> cargo test --test proof_system -- --ignored --nocapture erasing_on`
+#[test]
+#[ignore = "needs a small volume in FULL_DIR"]
+fn erasing_on_a_volume_without_a_free_byte() {
+    use std::io::Write;
+    let dir = PathBuf::from(std::env::var("FULL_DIR").expect("FULL_DIR"));
+    let (ballast, folder) = (dir.join("ballast"), dir.join("store"));
+    let mut counts = vec![];
+    for coming in [None, Some(60), Some(600), Some(4000)] {
+        let _ = (fs::remove_dir_all(&folder), fs::remove_file(&ballast));
+        let (s, _) = open_folder(folder.as_ref(), 1, Settings::default()).unwrap();
+        let put = |n: u64, size: u64| {
+            let b = statement(&[1], &[2], 1, 1, &text(&mut Rng(n), size));
+            s.put(&[Put { statement: id(n), row: id(n), first_held: 1, bytes: &b }]).map(drop)
+        };
+        (0..1000).for_each(|n| put(n, 300).unwrap());
+        s.note_the_end().unwrap();
+        let mut f = fs::File::create(&ballast).unwrap();
+        for size in [1 << 16, 1 << 12, 512, 1] {
+            while f.write_all(&vec![1; size]).is_ok() {}
+        }
+        drop(f);
+        // the last block of a file may have some room yet, which is nobody's
+        let mut more = 1000;
+        while put(more, 60).is_ok() {
+            more += 1;
+        }
+        let (mut n, mut taken) = (0, 0);
+        let refused = loop {
+            match s.erase(&id(n)) {
+                Ok(1) if n < 999 => n += 1,
+                Ok(_) => break None,
+                Err(e) => break Some(e),
+            }
+            if let Some(size) = coming {
+                for _ in 0..2 {
+                    match put(1 << 40 | taken, size) {
+                        Ok(()) => taken += 1,
+                        Err(Error::Full) => {}
+                        Err(e) => panic!("{e}"),
+                    }
+                }
+            }
+        };
+        println!("messages of {coming:?} bytes keep coming: {n} erased without a free byte, {taken} messages taken, then {refused:?}");
+        assert!(more < 1050 && matches!(refused, None | Some(Error::Full)) && !s.is_stopped());
+        (0..n).for_each(|i| assert_eq!(s.statement(&id(i)).unwrap().unwrap().text, Text::Erased));
+        assert!(matches!(s.statement(&id(n)).unwrap().unwrap().text, Text::Whole(_)));
+        fs::remove_file(&ballast).unwrap();
+        assert_eq!(s.erase(&id(n)).unwrap(), 1);
+        put(5000, 300).unwrap();
+        s.close().unwrap();
+        let (s, opening) = open_folder(folder.as_ref(), 1, Settings::default()).unwrap();
+        assert!(opening.damage.is_empty(), "{opening:?}");
+        (0..=n).for_each(|i| assert_eq!(s.statement(&id(i)).unwrap().unwrap().text, Text::Erased));
+        s.close().unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+        counts.push((n, taken));
+    }
+    assert!(counts[0].0 > 100, "{counts:?}");
+    // ext4 gives 202 or 220 in place of 256 now and then, also with no message at all: when it hands out freed blocks is its own
+    assert!(
+        counts.iter().all(|c| c.1 == 0 && c.0 * 4 >= counts[0].0 * 3),
+        "messages have taken of the reserve: {counts:?}"
+    );
+}
+
+/// Disks that a power cut can leave, made by the simulator and laid into a folder of a real volume, which is then filled to its last
+/// byte. The store opens there and has everything, or says that there is no room for its index. With room it opens in any case.
+/// `FULL_DIR=<a volume of 8 to 24 MB> cargo test --test proof_system -- --ignored --nocapture after_a_cut`
+#[test]
+#[ignore = "needs a small volume in FULL_DIR"]
+fn after_a_cut_it_opens_on_a_volume_without_a_free_byte() {
+    use std::io::Write;
+    let dir = PathBuf::from(std::env::var("FULL_DIR").expect("FULL_DIR"));
+    let (ballast, folder) = (dir.join("ballast"), dir.join("store"));
+    let files = ceg_store::sim::SimFiles::new();
+    let mut run = Run::new(&files, 1, settings(), None).unwrap();
+    // from here on the store is no new one
+    (0..6).for_each(|_| run.step().unwrap());
+    let begun = files.operations() as usize;
+    (0..40).for_each(|_| run.step().unwrap());
+    drop(run);
+    let (record, mut rng) = (files.record(), seeded(1));
+    let (mut opens, mut no_room) = (0, 0);
+    for after in (begun..=record.len()).step_by(29) {
+        for variant in 0..3 {
+            let _ = (fs::remove_dir_all(&folder), fs::remove_file(&ballast));
+            let disk = record.disk(after, variant, &mut rng);
+            for (name, bytes) in &disk.0 {
+                let path = folder.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, &bytes[..]).unwrap();
+            }
+            let want = {
+                let (s, _) = open(&ceg_store::sim::SimFiles::from_disk(disk.clone(), false)).unwrap();
+                (content(&s).unwrap(), lists(&s).unwrap())
+            };
+            // it is a new file for the store, so its lock is there before the disk is full
+            fs::write(folder.join("lock"), b"").unwrap();
+            let mut f = fs::File::create(&ballast).unwrap();
+            for size in [1 << 16, 1 << 12, 512, 1] {
+                while f.write_all(&vec![1; size]).is_ok() {}
+            }
+            drop(f);
+            let place = format!("a cut after {after}, disk {variant}");
+            let is_right = |s: &On<Folder>, when: &str| {
+                assert!((content(s).unwrap(), lists(s).unwrap()) == want, "{place}, {when}: it has something else");
+            };
+            match open_folder(folder.as_ref(), 1, settings()) {
+                Ok((s, _)) => {
+                    is_right(&s, "on the full disk");
+                    opens += 1;
+                }
+                Err(e) if format!("{e:?}").starts_with("NoRoomForIndex") => no_room += 1,
+                Err(e) => panic!("{place}: {e}"),
+            }
+            fs::remove_file(&ballast).unwrap();
+            is_right(&open_folder(folder.as_ref(), 1, settings()).unwrap().0, "with room");
+        }
+    }
+    let _ = fs::remove_dir_all(&folder);
+    println!("{opens} open without a free byte, {no_room} have no room for the index");
+    assert!(opens > 50);
 }

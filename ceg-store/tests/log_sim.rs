@@ -153,7 +153,8 @@ impl Subject for OnTheLog {
         // the same rows, places and facts as in an index made from nothing
         seen.index_right = made_again(&log).is_ok_and(|again| again == m);
         // an erased row is one the index was told of
-        let gone: BTreeSet<Number> = m.rows.values().filter(|e| m.erased.contains(&e.row)).map(|e| e.number).collect();
+        let gone: BTreeSet<Number> =
+            m.rows.values().filter(|e| m.erased.contains(&e.number)).map(|e| e.number).collect();
         let erased = seen.found.values().filter(|f| **f == Found::Erased).count();
         seen.index_right &= erased <= gone.len();
         let new = Put { statement: [0xee; 32], row: [0xee; 32], first_held: 1, bytes: b"a new row" };
@@ -181,7 +182,7 @@ fn power_cuts_on_the_simulator() {
     while disks < want {
         seed += 1;
         let r = power_cuts(&subject(seed, 50), Plan { seed, ..Plan::disks(1500) }).unwrap();
-        assert!(r.clean(), "seed {seed}: {r}");
+        assert!(r.clean() && r.different > r.disks / 4, "seed {seed}: {r}");
         disks += r.disks;
         if disks >= want {
             say(&format!("{disks} disks, the last workload"), &r);
@@ -194,6 +195,7 @@ fn faults_on_the_simulator() {
     for seed in 1..=4 {
         let r = faults(&subject(seed, 50), 4).unwrap();
         say("faults", &r);
+        assert!(r.disks > 1000 && r.different > 500, "seed {seed}: {r}");
         assert!(r.clean(), "seed {seed}: {r}");
     }
 }
@@ -203,6 +205,7 @@ fn flipped_bits_on_the_simulator() {
     for seed in 1..=4 {
         let r = flipped_bits(&subject(seed, 50), 1500, seed).unwrap();
         say("flipped bits", &r);
+        assert!(r.disks > 1000 && r.different > 50 && r.confirmed_lost > 10, "seed {seed}: {r}");
         assert!(r.served_nothing_wrong(), "seed {seed}: {r}");
         assert_eq!(r.does_not_open, 0, "seed {seed}: {r}");
     }
