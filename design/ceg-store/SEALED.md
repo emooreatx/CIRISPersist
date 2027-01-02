@@ -63,7 +63,8 @@ Not by a name, but by the kind of `KVError`:
 **What it deletes.** The store that an open of this path would give, in one commit, and the file at the path with what SQLite has beside it. The store is found by the whole path, and else by the way from the
 engine's folder to it, for an app's folder can move. Where the store had been opened by other paths before, each of those is `sealed_store_deleted_elsewhere` from then on, and never empty.
 
-A file at the path goes if a store is known for the path, or if the file itself says that it is one. Any other file stays as it is, to the last byte (`sealed_file_unread`).
+A file at the path goes if a store is known for the path, or if the file itself says that it is one. Any other file stays as it is, to the last byte (`sealed_file_unread`), and so does what is
+beside it: a journal of somebody's write that was cut off is not played back.
 
 **What it answers**, `MlsStateDeleted`:
 
