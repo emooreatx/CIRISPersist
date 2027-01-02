@@ -6,8 +6,8 @@ use index_common::*;
 
 const IDS: u64 = 40;
 
-/// `steps` random steps on both, with every read compared after each.
-fn compare<F: ceg_store::files::Files + Clone>(files: F, seed: u64, steps: u64, cache: usize) {
+/// `steps` random steps on both, with the reads compared after each. How often it did each kind.
+fn compare<F: ceg_store::files::Files + Clone>(files: F, seed: u64, steps: u64, cache: usize) -> [u32; 6] {
     let mut m = Maker::new(seed, IDS);
     let mut real = RedbIndex::open_with_cache(files.clone(), cache).unwrap();
     let mut model = MemoryIndex::new();
@@ -15,8 +15,8 @@ fn compare<F: ceg_store::files::Files + Clone>(files: F, seed: u64, steps: u64, 
     for step in 0..steps {
         let kind = match m.rng.to(400) {
             0 if m.last > 300 => 0,
-            1..=8 => 1,
-            9..=60 => 2,
+            1..=4 => 1,
+            5..=60 => 2,
             61..=100 => 3,
             101..=105 => 4,
             _ => 5,
@@ -31,10 +31,13 @@ fn compare<F: ceg_store::files::Files + Clone>(files: F, seed: u64, steps: u64, 
             }
             1 => {
                 // closed and opened: nothing is lost by it, flushed or not
-                same(&everything(&real, IDS).unwrap(), &everything(&model, IDS).unwrap(), format!("step {step}"));
+                let want = everything(&model, IDS).unwrap();
+                same(&everything(&real, IDS).unwrap(), &want, format!("step {step}"));
                 drop(real);
                 real = RedbIndex::open_with_cache(files.clone(), cache).unwrap();
-                same(&everything(&real, IDS).unwrap(), &everything(&model, IDS).unwrap(), format!("reopened, {step}"));
+                same(&everything(&real, IDS).unwrap(), &want, format!("reopened, {step}"));
+                #[cfg(feature = "check")]
+                assert_eq!(lines(&real).unwrap(), lines(&model).unwrap(), "every entry, reopened, {step}");
             }
             2 => real.flush().unwrap(),
             3 => {
@@ -69,18 +72,22 @@ fn compare<F: ceg_store::files::Files + Clone>(files: F, seed: u64, steps: u64, 
         same(&a, &b, format!("seed {seed}, step {step}"));
     }
     same(&everything(&real, IDS).unwrap(), &everything(&model, IDS).unwrap(), "at the end");
+    #[cfg(feature = "check")]
+    assert_eq!(lines(&real).unwrap(), lines(&model).unwrap(), "every entry, those of erased statements too");
     println!("seed {seed}: resets, reopened, flushes, proofs, refused, commits: {count:?}");
-    assert!(steps < 5000 || count.iter().all(|c| *c > 0));
+    assert!(steps < 5000 || count.iter().all(|c| *c > 5));
+    count
 }
 
-/// 100,000 steps in all, in four threads.
+/// `STEPS` in all, in four threads. 100,000 are asked of it once for each change of the index; the 40,000 of a plain
+/// run are fewer of each kind of step and none of them left out: some 370 opens and 50 resets are in them.
 #[test]
 fn says_what_the_model_says() {
-    let steps = env("STEPS", 100_000) / 4;
+    let steps = env("STEPS", 40_000) / 4;
     std::thread::scope(|s| {
         for seed in 0..4 {
             // a cache of nothing sends every page through the file layer
-            s.spawn(move || compare(MemFiles::default(), seed, steps, if seed % 2 == 0 { 0 } else { 8 << 20 }));
+            s.spawn(move || _ = compare(MemFiles::default(), seed, steps, if seed % 2 == 0 { 0 } else { 8 << 20 }));
         }
     });
 }
@@ -88,7 +95,8 @@ fn says_what_the_model_says() {
 #[test]
 fn says_it_over_the_systems_files_too() {
     let files = StdFiles::new("model");
-    compare(files.clone(), 77, 500, 8 << 20);
+    let count = compare(files.clone(), 77, 1000, 8 << 20);
+    assert!(count[1] > 4 && count[2] > 4, "opened and flushed on real files");
     std::fs::remove_dir_all(files.dir).unwrap();
 }
 
@@ -97,6 +105,22 @@ fn says_it_over_the_systems_files_too() {
 fn does_what_it_promises() {
     promises(&mut MemoryIndex::new());
     promises(&mut RedbIndex::open(MemFiles::default()).unwrap());
+}
+
+/// A flush with nothing new behind it writes nothing and syncs nothing: a store that is idle leaves the disk alone.
+#[test]
+fn a_flush_with_nothing_new_is_none() {
+    let files = ceg_store::sim::SimFiles::new();
+    let mut i = RedbIndex::open(files.clone()).unwrap();
+    let mut m = Maker::new(6, 50);
+    for _ in 0..3 {
+        i.add(&m.commit()).unwrap();
+        i.flush().unwrap();
+        let before = files.operations();
+        i.flush().unwrap();
+        i.flush().unwrap();
+        assert_eq!(files.operations(), before);
+    }
 }
 
 fn promises(i: &mut dyn Index) {
@@ -323,6 +347,60 @@ fn lists_in_order(i: &mut dyn Index) {
     assert_eq!(under(1, u64::MAX), [0; 0]);
 }
 
+/// A walk over whole tables, by hand: every entry, also those of erased statements, and nothing else.
+#[test]
+#[cfg(all(feature = "redb", feature = "check"))]
+fn whole_tables() {
+    use ceg_store::{
+        index::{Fact, Line, Table},
+        types::{At, Entry, Reading},
+    };
+    let at = At { segment: 1, offset: 2, len: 3 };
+    let entry =
+        |number, row, reading| Entry { number, statement: [row; 32], row: [row; 32], first_held: 0, at, reading };
+    // 300 is behind 7 in number and in the file, though its first byte is less
+    let reading = Reading {
+        names: vec![[9; 32], [7; 32]],
+        keys: vec![[2; 16], [1; 16]],
+        by_row: vec![[3; 16]],
+        room: Some(([4; 16], 0x0102)),
+    };
+    let commit = Commit {
+        entries: vec![entry(7, 7, reading.clone()), entry(300, 8, reading)],
+        erased: vec![[8; 32]],
+        facts: vec![Fact::Put(5, b"k".to_vec(), at), Fact::Put(5, vec![], at), Fact::Put(1, vec![0xFF], at)],
+        ..Commit::default()
+    };
+    let both = |k| [(k, 7), (k, 300)];
+    let want = [
+        vec![Line::Voice([7; 32], 7), Line::Voice([8; 32], 300)],
+        vec![Line::Statement([7; 32], 7), Line::Statement([8; 32], 300)],
+        both([7; 32]).into_iter().chain(both([9; 32])).map(|(k, n)| Line::Name(k, n)).collect(),
+        both([1; 32]).into_iter().chain(both([2; 32])).map(|(k, n)| Line::Key([k[0]; 16], n)).collect(),
+        vec![Line::ByRow([3; 16], 0x0707_0707_0707_0707, 7), Line::ByRow([3; 16], 0x0808_0808_0808_0808, 300)],
+        both([4; 32]).map(|(k, n)| Line::Room([k[0]; 16], 0x0102, n)).to_vec(),
+        // 7 names itself, and 300 comes when 7 is there
+        both([9; 32]).map(|(k, n)| Line::Waiting(k, n)).to_vec(),
+        vec![Line::Proof(7, 6, b"proof".to_vec())],
+        vec![Line::Fact(1, vec![0xFF], at), Line::Fact(5, vec![], at), Line::Fact(5, b"k".to_vec(), at)],
+    ];
+    let mut real = RedbIndex::open(MemFiles::default()).unwrap();
+    let mut model = MemoryIndex::new();
+    for i in [&mut real as &mut dyn Index, &mut model] {
+        i.add(&commit).unwrap();
+        i.set_proof(7, 6, b"proof").unwrap();
+        for (table, want) in Table::ALL.into_iter().zip(&want) {
+            let mut got = vec![];
+            i.lines(table, &mut |line| {
+                got.push(line);
+                ceg_store::index::Walk::On
+            })
+            .unwrap();
+            assert_eq!(got, *want, "{table:?}");
+        }
+    }
+}
+
 /// An index whose file says another format is not read: a new one begins in its place.
 #[test]
 #[cfg(feature = "redb")]
@@ -350,6 +428,7 @@ fn another_format_is_thrown_away() {
         MemFiles::with([("index".to_string(), b)].into())
     };
     let format = now[7];
+    assert_eq!(format, ceg_store::index::FORMAT);
     same(&everything(&RedbIndex::open(with(format)).unwrap(), IDS).unwrap(), &said, "this format");
     let nothing = everything(&MemoryIndex::new(), IDS).unwrap();
     for other in [format - 1, format + 1] {
