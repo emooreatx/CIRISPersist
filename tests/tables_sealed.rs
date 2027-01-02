@@ -2104,6 +2104,10 @@ mod in_the_store {
                     // the newest pairs are in the write-ahead file alone
                     c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0")
                         .unwrap();
+                    // it reads, so the other one is not the last that closes the file
+                    assert_eq!(lines(&file, "encrypted_kv"), 61);
+                    c.query_row("SELECT count(*) FROM encrypted_kv", [], |_| Ok(()))
+                        .unwrap();
                     let kv = open(&on_sqlite(&row).await, &file).await;
                     kv.put(SPACES[0], b"newer", b"1").await.unwrap();
                     pairs.insert((SPACES[0].into(), b"newer".to_vec()), b"1".to_vec());
@@ -2150,13 +2154,20 @@ mod in_the_store {
     }
 
     /// Each sync of the wiping comes behind its zeros and before the name goes, the folder's behind all names, and the pairs go with their records, in one commit.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_order_of_a_deletion() {
+    #[test]
+    fn the_order_of_a_deletion() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let home = tempfile::tempdir().unwrap();
-        with_a_file(home.path(), 30).await;
         let path = home.path().join("rooms.db");
-        let engine = on_ceg(home.path().join("store")).await;
-        drop(open(&engine, &path).await);
+        let engine = rt.block_on(async {
+            with_a_file(home.path(), 30).await;
+            let engine = on_ceg(home.path().join("store")).await;
+            drop(open(&engine, &path).await);
+            engine
+        });
         assert_eq!(bytes_in(home.path()).len(), 1, "the file alone");
         let steps = Arc::new(Mutex::new(vec![]));
         let to = steps.clone();
@@ -2460,7 +2471,7 @@ mod in_the_store {
     async fn an_empty_file_is_no_dead_end() {
         let home = tempfile::tempdir().unwrap();
         let store = home.path().join("store");
-        drop(on_ceg(&store).await);
+        _ = master(&on_ceg(&store).await).await;
         for_tests::say_facts_were_lost(&store).unwrap();
         let engine = on_ceg(&store).await;
         let path = home.path().join("rooms.db");
