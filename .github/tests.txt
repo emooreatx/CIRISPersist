@@ -1,2 +1,2 @@
---test rev_traces2 --test shared_traces --success-output immediate --failure-output immediate
-all()
+--test rev_traces2 --success-output immediate --failure-output immediate
+test(rx_)

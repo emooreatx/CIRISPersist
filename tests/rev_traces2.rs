@@ -891,3 +891,149 @@ async fn rw_old_points() {
     let p = h.shared_traces(&who, &all(), None, 1).await.unwrap();
     show(&format!("400 withdrawn, limit 1, {:?}", t0.elapsed()), &p);
 }
+
+/// A window of one kind under an order of the other kind.
+#[tokio::test]
+async fn rx_window_of_the_other_order() {
+    let a = agent(0x51, "shared-a").await;
+    let h = holder(&[&a]).await;
+    let mut traces = Vec::new();
+    for n in 0..4i64 {
+        let mut t = plain("hash-a", &format!("t-{n}"));
+        t["completed_at"] = serde_json::json!(
+            ms(AT + n * 1000).to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        );
+        traces.push(t);
+    }
+    let (b, _) = batch_of(&a.signer, &traces).await;
+    receive(&h, &b).await;
+    for order in [
+        TraceOrder::HeldOldestFirst,
+        TraceOrder::HeldNewestFirst,
+        TraceOrder::CompletedOldestFirst,
+    ] {
+        let f = SharedTracesFilter {
+            order,
+            completed_after: Some(ms(AT)),
+            completed_through: Some(ms(AT + 1000)),
+            ..all()
+        };
+        eprintln!(
+            "RV completed in (0 s, 1 s], order {order:?}: {:?}",
+            ids(&page(&h, &f).await)
+        );
+        let f = SharedTracesFilter {
+            order,
+            held_from: Some(Utc::now() + chrono::Duration::days(1)),
+            ..all()
+        };
+        eprintln!(
+            "RV held from tomorrow on, order {order:?}: {:?}",
+            ids(&page(&h, &f).await)
+        );
+    }
+}
+
+/// The first build of a store that has just been opened from disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rx_cold() {
+    let a = agent(0x51, "shared-a").await;
+    let home = tempfile::tempdir().unwrap();
+    let at = home.path().join("node");
+    #[cfg(feature = "ceg-under-test")]
+    let dsn = format!("ceg://{}", at.display());
+    #[cfg(not(feature = "ceg-under-test"))]
+    let dsn = format!("sqlite://{}", at.display());
+    let open = || async {
+        Engine::with_signer_pre_genesis(signer(0x77, "holder"), &dsn)
+            .await
+            .expect("engine")
+    };
+    let h = open().await;
+    h.put_edition2_statement(&a.record, None).await.unwrap();
+    for c in 0..20 {
+        let t: Vec<_> = (0..100)
+            .map(|n| plain("hash-a", &format!("t-{c}-{n}")))
+            .collect();
+        let (b, _) = batch_of(&a.signer, &t).await;
+        receive(&h, &b).await;
+    }
+    drop(h);
+    ciris_persist::ask::trace_rows::forget_kept_for_tests();
+    let h = open().await;
+    let t0 = Instant::now();
+    h.shared_traces_state(&sc()).await.unwrap();
+    eprintln!("RV cold build of 2000 rows from disk: {:?}", t0.elapsed());
+    ciris_persist::ask::trace_rows::forget_kept_for_tests();
+    let t0 = Instant::now();
+    h.shared_traces_state(&sc()).await.unwrap();
+    eprintln!("RV the same, proofs in memory: {:?}", t0.elapsed());
+}
+
+/// `moves` after a rebuild that a caller gave up on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rx_moves_go_back() {
+    let a = agent(0x51, "shared-a").await;
+    let h = holder(&[&a]).await;
+    let mut sealed = vec![];
+    for c in 0..5 {
+        let t: Vec<_> = (0..100)
+            .map(|n| plain("hash-a", &format!("t-{c}-{n}")))
+            .collect();
+        let (b, s) = batch_of(&a.signer, &t).await;
+        receive(&h, &b).await;
+        sealed.extend(s);
+    }
+    h.shared_traces_state(&sc()).await.unwrap();
+    for s in sealed.iter().take(3) {
+        withdraw(&a, &h, &s.statement).await;
+    }
+    eprintln!(
+        "RV before: {:?}",
+        h.shared_traces_state(&sc()).await.unwrap()
+    );
+    on!(h, d => ciris_persist::ask::trace_rows::break_log_for_tests(d).await);
+    let who = sc();
+    let gave_up = tokio::time::timeout(
+        std::time::Duration::from_millis(5),
+        h.shared_traces_state(&who),
+    )
+    .await
+    .is_err();
+    eprintln!(
+        "RV gave up {gave_up}, then: {:?}",
+        h.shared_traces_state(&sc()).await.unwrap()
+    );
+}
+
+/// How long an answer takes beside rows the caller may not see.
+#[tokio::test]
+async fn rx_hidden_rows_time() {
+    let a = agent(0x51, "shared-a").await;
+    for hidden in [0usize, 500, 2000] {
+        let h = holder(&[&a]).await;
+        let (b, _) = batch_of(&a.signer, &[plain("hash-a", "t-open")]).await;
+        receive(&h, &b).await;
+        for c in 0..hidden / 50 {
+            let mut items = vec![];
+            for n in 0..50 {
+                let (s, b, _) = self_item(&a, &format!("h-{c}-{n}")).await;
+                items.push((s, b));
+            }
+            receive(&h, &batch_raw(&items)).await;
+        }
+        page(&h, &all()).await;
+        let mut took: Vec<_> = vec![];
+        for _ in 0..50 {
+            let t0 = Instant::now();
+            let p = page(&h, &all()).await;
+            took.push(t0.elapsed());
+            assert_eq!(p.looked_at, 1);
+        }
+        took.sort();
+        eprintln!(
+            "RV {hidden} hidden rows: a page of anybody, median {:?}, least {:?}",
+            took[25], took[0]
+        );
+    }
+}
