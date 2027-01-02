@@ -1,0 +1,71 @@
+name: records of a host
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  named:
+    name: ${{ matrix.on }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: "the new store", without: " none" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: build
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ none/}"; echo "F=$F" >> "$GITHUB_ENV"
+          cargo nextest run --no-run --features "$F" --test tables_tasks --test tables_thoughts --test tables_tickets --test answers_module
+      - name: P1 delete_task: a task that is not there answers false and leaves its thoughts
+        run: |
+          python3 - <<'PY'
+          p="src/store/ceg/tables/tasks.rs"
+          s=open(p).read()
+          old='if !there && went == 0 {'
+          assert s.count(old)==1, "plant does not fit"
+          open(p,"w").write(s.replace(old,'if !there {'))
+          PY
+          git diff --stat | tail -1
+          cargo nextest run --no-fail-fast --features "$F" --test tables_tasks --test tables_thoughts -E 'test(/not_there|cannot_be_read/)' 2>&1 | grep -E "FAIL \[|Summary" | sort -u | cut -c1-200
+          git checkout -q -- src
+      - name: P2 thoughts: a kept reference is asked again
+        run: |
+          python3 - <<'PY'
+          p="src/store/ceg/tables/thoughts.rs"
+          s=open(p).read()
+          old='.is_some_and(|old| old.text_opt(column).ok().flatten() == Some(now))'
+          assert s.count(old)==1, "plant does not fit"
+          open(p,"w").write(s.replace(old,'.is_some_and(|_| false)'))
+          PY
+          git diff --stat | tail -1
+          cargo nextest run --no-fail-fast --features "$F" --test tables_tasks --test tables_thoughts -E 'test(/not_there|cannot_be_read/)' 2>&1 | grep -E "FAIL \[|Summary" | sort -u | cut -c1-200
+          git checkout -q -- src
+      - name: P3 tasks: a kept parent is asked again
+        run: |
+          python3 - <<'PY'
+          p="src/store/ceg/tables/tasks.rs"
+          s=open(p).read()
+          old='if old.is_some_and(|old| old.text_opt("parent_task_id").ok().flatten() == Some(parent)) {'
+          assert s.count(old)==1, "plant does not fit"
+          open(p,"w").write(s.replace(old,'if old.is_some_and(|_| false) {'))
+          PY
+          git diff --stat | tail -1
+          cargo nextest run --no-fail-fast --features "$F" --test tables_tasks --test tables_thoughts -E 'test(/not_there|cannot_be_read/)' 2>&1 | grep -E "FAIL \[|Summary" | sort -u | cut -c1-200
+          git checkout -q -- src
