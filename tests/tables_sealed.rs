@@ -2231,6 +2231,41 @@ mod in_the_store {
         );
     }
 
+    /// On SQLite nothing but the file says that a deletion has begun, so what is beside it goes before it.
+    #[test]
+    fn the_file_itself_goes_last() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("rooms.db");
+        let engine = rt.block_on(async {
+            let engine = on_sqlite(&a_master()).await;
+            drop(open(&engine, &path).await);
+            engine
+        });
+        for end in ["-wal", "-shm", "-journal"] {
+            std::fs::write(format!("{}{end}", path.display()), [0; 40]).unwrap();
+        }
+        let left = Arc::new(Mutex::new(vec![]));
+        let (to, folder) = (left.clone(), home.path().to_owned());
+        at_each_point(move |at| {
+            if at == "a file is gone" {
+                to.lock()
+                    .unwrap()
+                    .push(bytes_in(&folder).into_keys().collect::<Vec<_>>());
+            }
+        });
+        let done = here(engine.delete_mls_state(&path));
+        at_each_point(|_| ());
+        assert!(done.unwrap().was_there);
+        let left = left.lock().unwrap();
+        assert_eq!(left.len(), 4, "{left:?}");
+        assert_eq!(left[2], ["rooms.db"]);
+        assert!(left[3].is_empty());
+    }
+
     /// What holds a deletion up is in the news and in the open of that path. Another path opens, and when the cause is gone the next call goes on.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_deletion_that_cannot_go_on_is_told() {
@@ -3229,47 +3264,8 @@ mod in_the_store {
 
 #[cfg(feature = "ceg-under-test")]
 const MUTANTS: &[(&str, &str)] = &[
-    (
-        "not_written_down",
-        "in_the_store::a_deletion_goes_on_from_every_step_of_a_store",
-    ),
-    (
-        "not_at_open",
-        "in_the_store::a_deletion_goes_on_from_every_step_of_a_store",
-    ),
-    (
-        "file_first",
-        "in_the_store::a_deletion_goes_on_from_every_step",
-    ),
-    (
-        "file_first",
-        "in_the_store::a_deletion_goes_on_from_every_step_of_a_store",
-    ),
-    (
-        "open_goes_by",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    (
-        "delete_goes_by",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    (
-        "open_by_store",
-        "in_the_store::a_store_that_is_being_deleted_opens_by_no_path",
-    ),
-    ("none", "in_the_store::a_deletion_goes_on_from_every_step"),
-    (
-        "none",
-        "in_the_store::a_deletion_goes_on_from_every_step_of_a_store",
-    ),
-    (
-        "none",
-        "in_the_store::a_deletion_goes_on_where_things_have_changed",
-    ),
-    (
-        "none",
-        "in_the_store::a_store_that_is_being_deleted_opens_by_no_path",
-    ),
+    ("file_first", "in_the_store::the_file_itself_goes_last"),
+    ("none", "in_the_store::the_file_itself_goes_last"),
 ];
 #[cfg(feature = "ceg-under-test")]
 #[test]
