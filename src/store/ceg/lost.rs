@@ -81,6 +81,9 @@ const MENDED_BY: &[(&str, &str)] = &[
         "GRAPH_NODES",
         "GraphService::delete_node, then Engine::agent_graph_sync(true); its edges are not shown again",
     ),
+    ("SECRETS", "SecretsService::forget_secret with its uuid, or with its key as RotationResult::failures names it, and the secret stored again. Until it is forgotten no master key is put away"),
+    ("SECRETS_KEYS", "SecretsService::reencrypt_all to a new master key (rotate_master_key): once every secret is under that one, the damaged record of another is taken away"),
+    ("SECRETS_FILTER", "SecretsService::update_filter_config, the settings written again"),
     ("RECEIPTS", "the statement offered again with its receipts"),
     ("statement", "the statement offered again"),
 ];
@@ -92,6 +95,7 @@ const MENDED_BY: &[(&str, &str)] = &[
 const READS: &[(&str, Errs, Again, &str, Remedy)] = &[
     ("get_task", LetsThrough, No, "a task that is lost is not found, and a host makes it again or works on without it; its thoughts stay", None),
     ("list_tasks", LetsThrough, No, "a task that is lost or damaged is not in the list, and a host can make it or do it a second time", None),
+    ("try_claim_secret", Hint, No, "a text that was kept is kept a second time", None),
     ("try_claim_shared_task", LetsThrough, No, "a claim that was held and is lost is won by a second caller", None),
     ("get_thought", LetsThrough, No, "a thought that is lost is not found, and a host thinks it again", None),
     ("list_thoughts", LetsThrough, No, "a thought that is lost or damaged is not in the list, and a host can think it a second time", None),
@@ -126,12 +130,16 @@ const READS: &[(&str, Errs, Again, &str, Remedy)] = &[
     ("fold_slot_held", LetsThrough, No, "bytes that were held back are served", None),
     ("fold_slot_rows", HoldsBack, No, "bytes that a concluded row allows are not served", None),
     ("fold_state", LetsThrough, No, "a halt that was judged can be judged again, one whose signer has no seat any more does not halt, and a confirmation over a bundle that was replaced does not count", None),
+    ("forget_secret", LetsThrough, No, "no such secret was kept, it says, though its sealed bytes may be left in a damaged record", None),
+    ("get_access_logs", Hint, No, "a look at a secret is missing in the list, or its name that a caller gave", None),
     ("get_active_halt", LetsThrough, Partly, "a host does not see the halt; the doors read the held statements, and the node stays halted", None),
     ("get_at_rest_grant", HoldsBack, Partly, "sealed bytes stay shut for who had been given their key", Some("the grant offered again")),
     ("get_at_rest_grant_row", HoldsBack, Partly, "the same, asked with the row of the grant", Some("the grant offered again")),
     ("get_blob", HoldsBack, No, "the bytes count as not held, though they may be in their file", Some("the same bytes put again")),
     ("get_blob_range", HoldsBack, No, "the same, asked for a part of them", Some("the same bytes put again")),
+    ("get_filter_config", LetsThrough, No, "a text that comes in is not searched, and the secrets in it go on in plain", Some("the settings written again (SecretsService::update_filter_config)")),
     ("get_halt_latch", LetsThrough, Partly, "a halt whose holder has no seat any more, or whose statement is damaged, does not stand; a confirmed one can end; another begins its fuse anew", None),
+    ("get_service_stats", Hint, No, "the secrets and the keys count as fewer than they were", None),
     ("graph delete_node", LetsThrough, Partly, "nothing was there, it says, though its text may be left in a damaged record", Some("Engine::agent_graph_sync(true)")),
     ("graph get_edges_for_node", LetsThrough, Partly, "a node is forgotten and the text of its edge is not", Some("Engine::agent_graph_sync(true)")),
     ("graph get_node", LetsThrough, Partly, "a node is missing, and it may have been an objection or the end of a consent", Some("Engine::agent_graph_sync(true)")),
@@ -143,9 +151,11 @@ const READS: &[(&str, Errs, Again, &str, Remedy)] = &[
     ("list_at_rest_grant_recipients", Hint, Partly, "somebody who has a key is missing in the list", None),
     ("list_dial_hints", Hint, No, "a contact is missing in the list", Some("Engine::record_dial_hints, with the code shown again")),
     ("list_disclosure_seals", HoldsBack, No, "the key of a sealed copy is given to nobody new", None),
+    ("migrate_to_hardware_key", Hint, No, "every secret that is there is under the new key, and one that was lost is not named", None),
     ("list_hard_case_events", Hint, Partly, "a contradiction that was found is missing in the list", Some("Engine::record_equivocations")),
     ("list_open_edition2_roster_proposals", HoldsBack, No, "a proposal counts as not held, so its proposer cannot withdraw it here, and its window begins anew", None),
     ("list_purge_executions_since", LetsThrough, Partly, "a purge is not told to who asks for them", None),
+    ("list_stored_secrets", HoldsBack, No, "a secret is missing in the list, and the list looks whole", Some("the secret stored again")),
     ("list_settled_edition2_roster_proposals", LetsThrough, No, "a roster row that landed counts as not landed: its eviction can be withdrawn, and the next row names the first record as its head", None),
     ("blob_cohort_scope", HoldsBack, No, "the bytes count as not held", Some("the same bytes put again")),
     ("check_revocation", LetsThrough, No, "a service token that was revoked is let in again", None),
@@ -162,13 +172,17 @@ const READS: &[(&str, Errs, Again, &str, Remedy)] = &[
     ("purge_tombstone_notices", LetsThrough, Partly, "an erasure does not hold against a peer's copy: the bytes are served again", None),
     ("purge_tombstoned", LetsThrough, Partly, "an erasure does not hold against a peer's copy: the row is taken in again", None),
     ("purge_tombstones_of", LetsThrough, Partly, "a purge is closed, or carried out by a sweep, though something of it is still held", None),
+    ("reencrypt_all", Hint, No, "every secret that is there is under the new key, and one that was lost is not named", None),
+    ("recall_secret", HoldsBack, No, "a secret that was kept counts as not there", Some("the secret stored again")),
     ("removal_acks_among", HoldsBack, No, "the device stays silent though its person has answered", Some("the person answers again")),
     ("remove_dial_hints", LetsThrough, No, "none was held, a person hears, though its text may be left in a damaged record", None),
+    ("retrieve_secret", HoldsBack, No, "a secret that was kept counts as not there, or an older one of its name is given", Some("the secret stored again")),
     ("revocations_for_subject", LetsThrough, Partly, "a host does not see that a key is revoked; the doors read the held statements", Some("the revocation offered again")),
     ("root_edges_carried", HoldsBack, No, "an acceptance from before an upgrade does not attach its head any more: the node trusts less", None),
     ("sealed_pair", LetsThrough, No, "a host takes itself for no member of a room whose keys it kept, or does not know that a session was ended", Some("the device is added to its rooms again")),
     ("sealed_pairs", LetsThrough, No, "the same, asked for all of a kind", Some("the device is added to its rooms again")),
     ("sealed_store", HoldsBack, No, "a host's store of room keys does not open, for it may have had one that is lost", Some("Engine::delete_mls_state, and the device is added to its rooms again")),
+    ("store_detected_secret", Hint, No, "a text that was kept is kept a second time", None),
     ("stream_chunk_at", HoldsBack, Partly, "a chunk of a large file counts as not held", Some("the chunk offered again")),
     ("stream_chunks", HoldsBack, Partly, "a chunk is missing in the list, and a withdrawal leaves it in its file", Some("the chunk offered again")),
     ("stream_manifests", HoldsBack, Partly, "a large file has no list of its chunks, and is not shown", Some("the file's manifest offered again with its head")),
@@ -216,7 +230,9 @@ const SAYS_NOTHING: &[(&str, &[&str])] = &[
         "bring_back_content_master", "load_content_kem_private_halves", "load_or_init_content_kem_identity",
         "load_or_init_content_master", "load_or_init_content_master_row", "make_new_content_keys", "older_masters", "pair",
         "wrap_anew_from_old_masters",
+        "decrypt", "encrypt", "is_healthy", "test_encryption",
     ]),
+    ("no store does it yet, and it says so", &["decapsulate_secrets_in_parameters"]),
     ("it looks for what was lost or damaged", &[
         "everything_lost", "evidence_of_missing_keys",
         "bytes_left", "cuts_to_do", "cutting", "damaged_rows_are_read_again", "damaged_statements", "deleting", "halts_not_applied",
@@ -225,7 +241,7 @@ const SAYS_NOTHING: &[(&str, &[&str])] = &[
     ("it writes, and answers only what it did", &[
         "asked_to_end", "agent_record_gone", "agent_record_granted", "agent_record_note", "blackhole_prune_expired", "blackhole_record_hit",
         "blackhole_remove", "blackhole_upsert", "clear_accord_skip", "clear_active_halt",
-        "cuts_are_done", "delete_blob", "delete_blob_unless_claimed", "delete_bytes_left", "discard_trace_blob",
+        "copy_was_judged", "cuts_are_done", "delete_blob", "delete_blob_unless_claimed", "delete_bytes_left", "discard_trace_blob",
         "drop_edge", "drop_erased_row", "drop_held_row", "note_accord_skip", "note_blob_received", "note_voice_proofs", "prune", "purge_mark_finalized", "purge_put_execution", "lost_statements_were_looked_at", "purge_was_looked_at",
         "put_at_rest_grant", "put_dial_hints", "put_disclosure_seal", "put_edition2_object", "put_edition2_statement",
         "put_erasure_execution", "put_fold_record", "put_transport_destination", "record_announced_peer",
@@ -237,8 +253,10 @@ const SAYS_NOTHING: &[(&str, &[&str])] = &[
         "store_purge_execution", "store_stream_sth", "store_trace_blob", "tree_cache_delete_blob", "tree_cache_forget",
         "upsert_task", "update_task_status", "delete_task", "upsert_thought", "update_thought_status", "delete_thought",
         "upsert_ticket", "assign_ticket", "update_ticket_status",
+        "rotate_master_key", "store_secret", "update_filter_config",
         "tree_cache_note", "tree_cache_touch", "upsert_edge", "upsert_edition2_key_projection", "upsert_node", "write_back",
     ]),
+    ("it copies files, or looks at a copy of them", &["check_store_copy", "copy_store"]),
     ("it is the way to the store, or a help for tests", &[
         "content_master_kind_if_there", "keyed", "open", "open_in_memory", "open_whatever_is_beside", "open_with", "pause_after_tombstone_precheck", "seed_content_master",
         "listing", "statements", "store",
@@ -263,6 +281,9 @@ pub enum Signal {
     },
     /// **The store takes no writes any more until it is opened anew**, and goes on answering reads ([`StoppedForWrites`]).
     StoppedForWrites,
+    /// **This store was put back from a copy, and the host has not judged yet what that means** ([`super::FromACopy`]), so its state is an older one. At each
+    /// open until it calls [`crate::Engine::copy_was_judged`].
+    PutBackFromACopy,
     /// The store's index broke while it ran. The news says whether it was made again (`News::index`).
     IndexBroke,
     /// The move from the older store left out so many damaged rows, by the host's word ([`super::News::left_at_move`]). At each open, as long as nobody has
@@ -629,6 +650,7 @@ struct State {
     /// This open itself found damage in the log of facts, or in a note of it. That the log was begun anew is not among it.
     facts_damaged: bool,
     aside: Mutex<Vec<LogLost>>,
+    from_a_copy: Mutex<Option<super::FromACopy>>,
     index_broke: Option<Broke>,
     since: Option<DateTime<Utc>>,
     at_open: Vec<Place>,
@@ -743,6 +765,7 @@ impl Absence {
                 hides && d.kind != Harm::BegunAnew
             }),
             aside: Mutex::new(logs_lost(found)),
+            from_a_copy: Mutex::new(found.from_a_copy.map(Into::into)),
             index_broke: found.index_broke.clone(),
             // the store writes this file when it first finds the loss
             since: folder
@@ -765,10 +788,25 @@ impl Absence {
                  left, and some of its answers may be wrong. Ask the engine for its store_news()"
             );
         }
+        let from = found.from_a_copy.map(super::FromACopy::from);
+        if let Some(from) = from.filter(|from| from.judged) {
+            tracing::info!(made = %from.made, put_back = %from.put_back, "ceg: this store came from a copy, and the host has judged that");
+        }
+        let from = from.filter(|from| !from.judged);
+        if let Some(from) = from {
+            tracing::warn!(
+                made = %from.made, put_back = %from.put_back,
+                "ceg: THIS STORE WAS PUT BACK FROM A COPY, so its state is an older one. Let the node fetch from its peers first: until then \
+                 mint no room key, sign no head, change no seat, and do not trust that there is no halt. Then tell the engine: copy_was_judged()"
+            );
+        }
         for d in &state.at_open {
             tracing::error!("{}", d.for_the_log());
         }
         let this = Self(Arc::new(state));
+        if from.is_some() {
+            this.met().send(Signal::PutBackFromACopy);
+        }
         if records_lost || !this.0.at_open.is_empty() {
             this.met().send(Signal::AtOpen { records_lost });
         }
@@ -1219,6 +1257,18 @@ impl Absence {
         }
     }
 
+    fn was_a_copy(&self) -> MutexGuard<'_, Option<super::FromACopy>> {
+        let from = self.0.from_a_copy.lock();
+        from.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The host has judged what it means that this store is an older state.
+    pub(super) fn copy_is_judged(&self) {
+        if let Some(from) = &mut *self.was_a_copy() {
+            from.judged = true;
+        }
+    }
+
     /// From now on, and from the beginning: every message that was sent since the open is there at once.
     pub(super) fn signals(&self) -> UnboundedReceiver<Signal> {
         let (host, receiver) = unbounded_channel();
@@ -1257,6 +1307,7 @@ impl Absence {
         };
         super::News {
             opened_without_root: met.without_root.clone(),
+            from_a_copy: *self.was_a_copy(),
             halts_in_force_anew: met.halts.clone(),
             halt_records_damaged: met.halt_records.clone(),
             halt_records_not_read: met.halts_not_read.clone(),

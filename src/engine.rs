@@ -117,6 +117,10 @@ mod agent_doors;
 #[cfg(all(any(feature = "postgres", feature = "sqlite"), feature = "cirisgraph"))]
 pub use agent_doors::{agent_rows_written, AgentPut, AgentRecordsError, AgentSync, GraphNodeAt};
 
+// CIRISPersist#1389 — a copy of the CEG store while the node runs.
+#[cfg(feature = "ceg")]
+mod backup_doors;
+
 // The author's own copy: the keys this device holds and what stays.
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 mod own_copy_doors;
@@ -2403,14 +2407,21 @@ impl Engine {
     /// (`sealed_file_in_use`), where it has tables that are not this store's
     /// (`sealed_file_shared`), where it cannot be looked at, or nothing says
     /// that it is a store (`sealed_file_unread`), where it is a copy of what is
-    /// left of another path's store (`sealed_file_copied`), and where it is the
-    /// engine's own (`KVError::InvalidArgument`).
+    /// left of another path's store (`sealed_file_copied`), where it leads to a
+    /// store whose record is lost, so that nobody can tell whether it is a copy
+    /// (`sealed_store_unsure`: open the paths that the host knows first), and
+    /// where it is the engine's own (`KVError::InvalidArgument`).
     ///
     /// **A deletion that was cut off goes on by itself** on the CEG store: at
     /// its next open, and at each call of this and of `open_mls_state`. The same
     /// is so where the file could not be deleted (`sealed_file_not_deleted`).
     /// `News::unfinished` says `sealed_pairs_being_deleted` as long as one is not
-    /// at its end, and the path does not open until then. A store that is open at
+    /// at its end, and the path does not open until then. **Without a new call
+    /// only the same file goes**, known by all its bytes: where another one is at
+    /// the path by then, where the store's folder has moved without the file, or
+    /// where the file's folder or the link that led to it is not there, the
+    /// deletion waits (`sealed_file_not_deleted` at the open), and this call for
+    /// the same path is the word that ends it. A store that is open at
     /// the time answers `sealed_store_deleted` from the end on, on the CEG store;
     /// on the others its calls are errors of SQLite, for the file is zeros under
     /// it.
@@ -2466,7 +2477,8 @@ impl Engine {
     ///
     /// Delete every store of [`open_mls_state`](Self::open_mls_state) that nobody
     /// can name, for its record is lost: the keys in it can be those of any path.
-    /// It is one commit. And the host has judged the loss by it: a path that the
+    /// It is one commit. A store that a handle has open is not among them: it gets
+    /// its record again. And the host has judged the loss by it: a path that the
     /// store does not know begins empty again and is not `sealed_store_unsure`
     /// any more, until more is lost. What is refused because files have moved
     /// stays refused, for that is no loss.
