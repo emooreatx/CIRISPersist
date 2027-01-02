@@ -18,10 +18,19 @@ pub mod backend;
 /// per-backend `BackendStore` executor.
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 pub(crate) mod backend_plan;
+/// CIRISPersist#1389 — the backend on the CEG store (`ceg-store/`).
+#[cfg(feature = "ceg")]
+pub mod ceg;
 pub mod decompose;
 /// v8.0.0 (CIRISPersist#227) — the shared fountain read assembler.
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 pub(crate) mod fountain_read;
+/// CIRISPersist#1389, step 4 — moving an SQLite store into the CEG store.
+#[cfg(feature = "ceg")]
+pub mod moving;
+/// CIRISPersist#1447 — wipe a store for good.
+#[cfg(feature = "ceg")]
+pub use moving::wiping::{wipe, Left, Wiped};
 /// In-library witnesses of the hard-case listing and the lifecycle views
 /// (the mutation scopes' witnesses; the mutants build runs the lib only).
 #[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
@@ -89,6 +98,8 @@ mod host_seams_gate;
 /// v63.1.0 — from disk: link material is never record content.
 #[cfg(test)]
 mod link_material_gate;
+#[cfg(any(feature = "sqlite", feature = "ceg"))]
+pub(crate) mod old_sqlite;
 /// v61 (CIRISPersist#1166) — from disk: every Postgres checkout is the
 /// bounded one.
 #[cfg(test)]
@@ -111,7 +122,7 @@ pub mod sqlite_conn_model;
 /// door after an erasure write (`SqliteBackend::write_erasing`).
 #[cfg(feature = "sqlite")]
 pub(crate) mod sqlite_erasure_floor;
-#[cfg(feature = "sqlite")]
+#[cfg(any(feature = "sqlite", feature = "ceg"))]
 pub(crate) mod sqlite_temp;
 #[cfg(all(test, feature = "sqlite"))]
 mod sqlite_upgrade_invariants;
@@ -314,6 +325,18 @@ pub enum Error {
     /// [`crate::store::edition_upgrade`].
     #[error("{0}")]
     EarlierStore(crate::store::edition_upgrade::EarlierStoreRefusal),
+
+    /// CIRISPersist#1389 — the store of SQLite beside the folder could not be moved into it, and nothing was opened. The older store is as it was,
+    /// unless the reason says otherwise.
+    #[cfg(feature = "ceg")]
+    #[error("the older store was not moved: {0}")]
+    NotMoved(Box<crate::store::moving::over::Refused>),
+
+    /// CIRISPersist#1447 — somebody has the store open: the lock of its folder or of its older file is held, by another process or by another part of this one.
+    /// Nothing was changed. The text says which of the two.
+    #[cfg(feature = "ceg")]
+    #[error("another process, or another part of this one, has the store open: {0}")]
+    StoreLocked(&'static str),
 }
 
 // Bridge schema errors into the store layer.
@@ -352,6 +375,13 @@ impl Error {
             Error::Migration { .. } => "store_migration",
             Error::MigrationLockTimeout { .. } => "store_migration_lock_timeout",
             Error::EarlierStore(r) => r.kind(),
+            #[cfg(feature = "ceg")]
+            Error::NotMoved(r) => match **r {
+                moving::over::Refused::Unclear(_) => "store_move_unclear",
+                _ => "store_not_moved",
+            },
+            #[cfg(feature = "ceg")]
+            Error::StoreLocked(_) => "store_locked",
             Error::FountainAdmit(e) => e.kind(),
             Error::FountainIntegrity(_) => "fountain_integrity",
             Error::AggregationMetaRejected(e) => e.kind(),
