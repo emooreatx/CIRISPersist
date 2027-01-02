@@ -1,0 +1,4 @@
+none#--test persons_in_rooms --test persons_in_moderation --test acts_of_a_removed_device --test erasure_stalled --test erasure_room_key --test ask_moderation --test ask_seats|not test(/postgres/)
+left#--test persons_in_rooms|test(/sqlite_a_devices_report/)
+named#--test persons_in_rooms|test(/sqlite_a_devices_report/)
+objection#--test persons_in_rooms --test persons_in_moderation --test acts_of_a_removed_device --test ask_moderation|not test(/postgres/)
