@@ -1,2 +1,2 @@
---test rev_sealed --no-capture --test-threads 8
+--test rev_sealed --no-capture
 test(::r3) + test(::r4) + test(::r5)

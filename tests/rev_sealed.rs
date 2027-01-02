@@ -2869,12 +2869,12 @@ mod in_the_store {
                 // facts were lost besides, and nobody knows which
                 for_tests::say_facts_were_lost(&store).unwrap();
                 let engine = on_ceg(&store).await;
-                let done = _ = engine.delete_unnamed_mls_states().await.unwrap();
+                let done = engine.delete_unnamed_mls_states().await.unwrap();
                 // each with the pair that tells its key
                 let (stores, pairs) = (many as u64, many as u64 * 4);
                 assert_eq!((done.stores, done.pairs), (stores, pairs), "{what}");
                 assert_eq!(without_a_name(&engine), 0, "{what}");
-                let done = _ = engine.delete_unnamed_mls_states().await.unwrap();
+                let done = engine.delete_unnamed_mls_states().await.unwrap();
                 assert_eq!((done.stores, done.pairs), (0, 0), "{what}");
                 drop(engine);
                 let engine = on_ceg(&store).await;
@@ -2891,7 +2891,7 @@ mod in_the_store {
                 t.count_one_more_loss();
                 let said = why(&engine, &path(12)).await;
                 assert!(said.contains("sealed_store_unsure"), "{what}: {said}");
-                let done = _ = engine.delete_unnamed_mls_states().await.unwrap();
+                let done = engine.delete_unnamed_mls_states().await.unwrap();
                 assert_eq!((done.stores, done.pairs), (0, 0), "{what}");
                 open(&engine, &path(12)).await;
                 lose_records(&engine, &[], gone).await;
@@ -2904,7 +2904,7 @@ mod in_the_store {
         let engine = on_ceg(home.path().join("store")).await;
         let old = on_sqlite(&master(&engine).await).await;
         for engine in [&engine, &old] {
-            let done = _ = engine.delete_unnamed_mls_states().await.unwrap();
+            let done = engine.delete_unnamed_mls_states().await.unwrap();
             assert_eq!((done.stores, done.pairs), (0, 0));
         }
         let t = ceg(&engine).for_tests();
@@ -3029,7 +3029,7 @@ mod in_the_store {
         lose_records(&engine, &[], true).await;
         assert!(engine.delete_mls_state(&path).await.is_err());
         std::fs::remove_file(&path).unwrap();
-        let done = _ = engine.delete_unnamed_mls_states().await.unwrap();
+        let done = engine.delete_unnamed_mls_states().await.unwrap();
         assert_eq!((done.stores, done.pairs), (1, 31));
         assert!(all(&open(&engine, &path).await).await.is_empty());
     }
@@ -3053,20 +3053,20 @@ mod in_the_store {
                     let second = open(&engine, &path).await;
                     drop(kv);
                     lose_records(&engine, &[], gone).await;
-                    let done = _ = engine.delete_unnamed_mls_states().await.unwrap();
+                    let done = engine.delete_unnamed_mls_states().await.unwrap();
                     assert_eq!((done.stores, done.pairs), (1, 10), "{what}");
                     assert!(all(&second).await == pairs, "{what}");
                     drop(second);
                     // and nobody has it open now
                     lose_records(&engine, &[], gone).await;
-                    let done = _ = engine.delete_unnamed_mls_states().await.unwrap();
+                    let done = engine.delete_unnamed_mls_states().await.unwrap();
                     assert_eq!((done.stores, done.pairs), (1, 31), "{what}");
                     continue;
                 }
                 lose_records(&engine, &[], gone).await;
                 match how {
                     "the door" => {
-                        let done = _ = engine.delete_unnamed_mls_states().await.unwrap();
+                        let done = engine.delete_unnamed_mls_states().await.unwrap();
                         // the other one, which nobody has open
                         assert_eq!((done.stores, done.pairs), (1, 10), "{what}");
                         assert_eq!(without_a_name(&engine), 0, "{what}");
