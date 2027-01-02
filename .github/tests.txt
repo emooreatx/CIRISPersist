@@ -1,0 +1,2 @@
+--test rev_traces3 --test planted_traces --test shared_traces_mem --run-ignored all --success-output immediate --failure-output immediate
+test(sz_) | test(each_planted) | binary(shared_traces_mem) | test(rz_1c)
