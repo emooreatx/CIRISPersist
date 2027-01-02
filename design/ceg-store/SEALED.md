@@ -32,6 +32,7 @@ whoever shows the error: one word for all of them hides what has to be done.
 | `sealed_store_gone` | The file says that its keys were moved, and this store does not have them: another store, or an older copy of it. | Bring back the store that belongs to the file. If it is lost: `delete_mls_state`. |
 | `sealed_store_damaged` | The keys are here, and the record that tells the right key is lost, with its copy. | Bring back a copy of the whole store, if there is one. If not: `delete_mls_state`. |
 | `sealed_store_deleted_elsewhere` | The host has deleted this path's store by another path, after the folder had moved. The text says when. Its keys are gone. | If the path is used still: `delete_mls_state` for it too, and it begins anew. If not: nothing. |
+| `sealed_store_of_a_copy` | The main store was put back from a copy, and these keys came with it, or are in a file that the newer store had moved. They are older than the rooms. | Judge the copy, and call `Engine::copy_was_judged`. Or `delete_mls_state` for this path alone, at once. See "A copy of the main store". |
 | `sealed_store_unsure` | Nobody can tell whether this path had keys: records of the store were lost or are damaged, or the store's folder has moved. | See below. |
 
 **`sealed_store_unsure` after a loss.** The store has lost records (`News::records_lost`), and that of this path may be among them. This does not pass by itself: from then on every path that the
@@ -140,18 +141,28 @@ loss is judged all the same.
 ## A copy of the main store
 
 What `Engine::copy_store` makes **has these keys, as they were at that moment**, for they are in the store itself (`COPY.md` has the rest). The files at the paths are not in it. Where the node has a software key, who has the copy can read them.
-What a host finds at its paths when it has put a copy back:
+
+**When a copy is put back, its keys are older than the rooms**: what was sent since used some of them, and to go on with them would use those a second time. So:
+
+1. **They do not open.** Each open of such a path says `sealed_store_of_a_copy`, at every start, until the copy is judged. `News::from_a_copy` counts them in `room_states_held`. Do not work around it.
+2. **`Engine::copy_was_judged()` deletes them all.** From then on their paths begin anew, and `room_states_deleted` says how many it were. **Have the device added to those rooms again.** Keys that were no room's, such as sessions, are gone too.
+3. `delete_mls_state(path)` does the same for one path, without waiting for the rest.
+
+What a host finds at its paths after a start on a copy:
 
 | The path | What the open gives |
 |---|---|
-| had its store when the copy was made | It opens, **in the older state**: what came since is not there, and keys that were used up or deleted are there again |
-| its old file was taken over after the copy was made | `sealed_store_gone`: the emptied file is there, and its keys are not. They are only in the newer store, if that one can be had still |
-| got its store later, without a file | **It opens empty**, and nothing says that there was one |
-| was deleted since | It opens, with the keys that were to be gone. Delete it again |
+| had its store when the copy was made, also if that was deleted since | `sealed_store_of_a_copy` until the copy is judged, then empty |
+| its old file was taken over after the copy was made | `sealed_store_gone`: the emptied file is there, and its keys are only in the newer store. `delete_mls_state`, and it begins anew. If the file could not be emptied: `sealed_store_of_a_copy`, also when the copy is judged, and the same call |
+| got its store later, without a file | **It opens empty**, and nothing says that there was one. The device has to be added to those rooms again too |
 | its old file was not taken over yet | The file is taken over, as at any first open |
+| is new | It opens. What is made on the copy is not of the copy, and stays when it is judged |
 
-An older state of a room must not be used to write: it would use keys again that were used already, and the others are further on. So for every path of rooms and calls: do not go on with what opens. Call `delete_mls_state`, and have the device added to its
-rooms again. Something that only lists what it knows, such as sessions, can go on.
+The store writes down at the first start which keys came with the copy, before any path opens. If both copies of that record are damaged before the copy is judged, every store that is there then counts as one that came with it.
+
+If a state had been moved from a SQLite file, what is left of that file goes at the next open of its path: where it is only the host knows. Until then `News::unfinished` has `sealed_pairs_being_deleted`. So open every path once after `copy_was_judged`.
+
+**A folder that was copied by other means than `copy_store`**, or a snapshot of the whole machine, looks like the store itself, and these keys open. Who puts one back calls `delete_mls_state` for every path of rooms and calls before anything is sent.
 
 ## Files that the host itself has open
 

@@ -36,6 +36,10 @@ pub struct FromACopy {
     pub put_back: DateTime<Utc>,
     /// The host has said that it is judged. Until then [`super::News::is_well`] is false.
     pub judged: bool,
+    /// **So many stores of rooms' keys came with the copy and are not opened** (`Engine::open_mls_state` says `sealed_store_of_a_copy`), for their keys may have been used since. 0 once it is judged.
+    pub room_states_held: u64,
+    /// So many of them [`crate::Engine::copy_was_judged`] has deleted. **If it is not 0 this device has to be added to those rooms again.** It stays, at every start.
+    pub room_states_deleted: u64,
 }
 
 impl From<ceg_store::store::FromACopy> for FromACopy {
@@ -44,6 +48,9 @@ impl From<ceg_store::store::FromACopy> for FromACopy {
             made: time(f.made),
             put_back: time(f.put_back),
             judged: f.judged,
+            // who knows them says it
+            room_states_held: 0,
+            room_states_deleted: 0,
         }
     }
 }
@@ -219,10 +226,14 @@ impl CegBackend {
     /// # Errors
     /// The store's. Then it is as before.
     pub async fn copy_was_judged(&self) -> Result<bool, crate::store::Error> {
-        let absence = self.absence();
-        self.store("copy_was_judged", move |store| {
-            let said = store.copy_was_judged()?;
-            absence.copy_is_judged();
+        #[cfg(feature = "encrypted-kv")]
+        let folder = self.open.path.clone();
+        self.statements("copy_was_judged", move |s| {
+            // first: what is cut off behind it is done by the next start
+            #[cfg(feature = "encrypted-kv")]
+            super::tables::sealed_pairs::copy_is_judged(&s, &folder)?;
+            let said = s.store.copy_was_judged()?;
+            s.store.absence().copy_is_judged();
             Ok(said)
         })
         .await

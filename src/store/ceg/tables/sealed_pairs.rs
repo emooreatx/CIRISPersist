@@ -34,6 +34,9 @@
 //! the store, of a path, and each deletion goes on with it first ([`go_on`]). **It knows the file then, and never guesses it** ([`Deletes::its_file`]): by the hash of all its bytes, or by
 //! a random number that is in the record and that the wiping writes into the file first.
 //!
+//! **A store that came with a copy of the main store is an older state**, and is not opened: its keys may have been used since. Which ones did is written down by the first start on the copy
+//! ([`Is::Came`]), and the host's word about the copy deletes them ([`copy_is_judged`]).
+//!
 //! **A store that a handle has open is never without a record for long** ([`LIVE`]): where it is lost, the next open or deletion writes it anew.
 //!
 //! **Where a file is** stands here in two records only, for hashes cannot be followed: in that of a deletion, as long as it lasts, and in that of a store that came from a file,
@@ -97,6 +100,8 @@ enum Is {
     Deleting,
     /// The host has judged the loss of records, up to the count in `judged`.
     Judged,
+    /// The main store was put back from a copy, and `came` has which stores were in it.
+    Came,
 }
 
 /// What is known here of a host's store. The paths are hashes, and of the last open.
@@ -121,6 +126,21 @@ struct Kept {
     deletes: Option<Deletes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     judged: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    came: Option<Came>,
+}
+
+/// What came with a copy of the main store. Written once, before any store here is opened.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Came {
+    /// Which copy, by the two times that the main store keeps of it.
+    copy: (i64, i64),
+    /// The stores that were in use in it, or have no record that can be read.
+    stores: Vec<String>,
+    /// Of those that were being copied from a file the hash of the move's number.
+    begun: Vec<String>,
+    /// The host has judged the copy, and so many of them were deleted.
+    gone: Option<u64>,
 }
 
 impl Kept {
@@ -136,6 +156,7 @@ impl Kept {
             verifier: None,
             deletes: None,
             judged: None,
+            came: None,
         }
     }
 }
@@ -157,6 +178,9 @@ struct Deletes {
     sign: String,
     /// The file is gone.
     wiped: bool,
+    /// **Only of a store that came with a copy**: nobody knows where its file is, for its path is a hash here. The hash of its move's number, by which an open of the path knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moved: Option<String>,
 }
 
 /// Where a file is, in clear.
@@ -221,7 +245,7 @@ fn both_copies(store: &CegStore) -> Result<BTreeMap<Id, (Option<Kept>, bool)>, S
         let rank = |kept: &Option<Kept>| match kept.as_ref().map(|kept| kept.is) {
             Some(Is::InUse) => 4,
             Some(Is::Copying) => 3,
-            Some(Is::Gone | Is::Deleting) => 2,
+            Some(Is::Gone | Is::Deleting | Is::Came) => 2,
             Some(Is::Ended | Is::Judged) => 1,
             None => 0,
         };
@@ -386,7 +410,7 @@ fn find(
             Is::InUse => Known::InUse(kept),
             Is::Ended => Known::Ended(kept),
             // they have no path by which they could be found
-            Is::Gone | Is::Deleting | Is::Judged => Known::Not,
+            Is::Gone | Is::Deleting | Is::Judged | Is::Came => Known::Not,
         },
     };
     Ok((Some(id), known))
@@ -687,6 +711,7 @@ impl CegBackend {
         self.statements("open_sealed_pairs", move |s| {
             let _one = ONE.lock();
             mend_records(&s, &folder);
+            note_what_came(&s, true)?;
             let nobodys = without_record(s.store)?.len();
             count_without_record(s.store, nobodys);
             let left = go_on_with_all(&s, &folder, &By::Open(&path))?;
@@ -696,6 +721,7 @@ impl CegBackend {
                 // this one may have been among them, and has its record again
                 count_without_record(s.store, without_record(s.store)?.len());
             }
+            count_what_came(&s)?;
             let left = is_left.then(|| Behind {
                 path,
                 tried: monotonic_now(),
@@ -767,6 +793,7 @@ impl CegBackend {
                 hash: file.hash()?,
                 sign: hex::encode(random()?),
                 wiped: false,
+                moved: None,
             };
             let mut id = None;
             if goes && file.has_something() {
@@ -782,6 +809,7 @@ impl CegBackend {
             let links: Vec<_> = file.link.iter().filter(|_| goes).cloned().collect();
             let was_there = ends(&s, id, &deletes, goes.then_some(&file), &links)?;
 
+            count_what_came(&s)?;
             let left = without_record(store)?.len();
             count_without_record(store, left);
             if left > 0 {
@@ -837,6 +865,7 @@ impl CegBackend {
             }
             committed_alone(&s, batch)?;
             count_without_record(store, 0);
+            count_what_came(&s)?;
             Ok(done)
         })
     }
@@ -921,15 +950,10 @@ fn ends_here(s: &Statements, id: Option<Id>, deletes: &Deletes) -> Result<bool, 
         // the other paths that this store had: an open there is not to begin empty in silence
         if let Some(kept) = kept.filter(|kept| matches!(kept.is, Is::Copying | Is::InUse)) {
             was_there = true;
-            let mut had = kept.was;
-            had.push(kept.names.at);
-            had.retain(|at| !is_named(at));
-            if !had.is_empty() {
-                let mut gone = Kept::that(Is::Gone);
-                gone.gone = Some(crate::host::clock::now().to_rfc3339());
-                gone.was = had;
-                put_record(&mut batch, &random()?, &gone)?;
-            }
+            let mut paths = kept.was;
+            paths.push(kept.names.at);
+            paths.retain(|at| !is_named(at));
+            had(&mut batch, paths)?;
         }
     }
     // what an earlier deletion left of this path: the host has said it of this one too now
@@ -995,6 +1019,23 @@ impl Deletes {
             .map_err(|e| Failed::<KVError>::from(e).said("delete_sealed_pairs"))?;
         let is_it = |at: &Path| is_the_one(at, self.hash.as_deref(), &sign);
         let is_ordered = matches!(by, By::Order(_));
+        if let Some(moved) = &self.moved {
+            let Some(at) = by.path().map(file_at) else {
+                return waits_for_the_host("the store of a path came with a copy of the main store and is deleted. What is left of its old file is at a path that is not known here. An open of that path deletes it");
+            };
+            let file = ItsFile::look(&at, waits)?;
+            let by_mark = file.mark.is_some_and(|(store, number)| {
+                Some(hex::encode(store)) == self.store && number_of(&number) == *moved
+            });
+            if !is_ordered && file.is_there() && !by_mark && !is_it(&at)? {
+                return waits_for_the_host(ANOTHER);
+            }
+            if !is_ordered && !file.is_there() && !has_folder(&at) {
+                return waits_for_the_host(NO_FOLDER);
+            }
+            file.goes(true)?;
+            return Ok(Some(file));
+        }
         let named = by.path().map(|path| (path, names(folder, path).at));
         let is = |names: &Names| named.as_ref().is_some_and(|(_, at)| *at == names.at);
         let by_link = self.link.as_ref().is_some_and(|(link, _)| is(link));
@@ -1010,7 +1051,7 @@ impl Deletes {
         if let Some(at) = at.map(file_at) {
             let file = ItsFile::look(&at, waits)?;
             if !is_ordered && file.is_there() && !is_it(&at)? {
-                return waits_for_the_host("a store is being deleted, and at its path is another file now than the one that was to go. It was not touched. Move it away, and the next call goes on. Or is it to go too? Then Engine::delete_mls_state for this path deletes it with the rest");
+                return waits_for_the_host(ANOTHER);
             }
             let was_there = self.hash.is_some();
             if !is_ordered && !file.is_there() && was_there && !has_folder(&at) {
@@ -1047,10 +1088,11 @@ impl Deletes {
 
     /// The links that lead to where its file was, or is now.
     fn links(&self, folder: &Path, by: &By) -> Vec<PathBuf> {
-        let Some((_, link)) = &self.link else {
+        if self.link.is_none() && self.moved.is_none() {
             return vec![];
-        };
-        let all = link.iter().flat_map(|link| link.both(folder));
+        }
+        let link = self.link.iter().filter_map(|(_, link)| link.as_ref());
+        let all = link.flat_map(|link| link.both(folder));
         let all = all.chain(by.path().map(Path::to_owned));
         let leads_there = |link: &PathBuf| {
             let to = names(folder, link);
@@ -1065,6 +1107,9 @@ impl Deletes {
         self.path.folder == names_of(folder, Path::new("")).folder
     }
 }
+
+const ANOTHER: &str = "a store is being deleted, and at its path is another file now than the one that was to go. It was not touched. Move it away, and the next call goes on. Or is it to go too? \
+     Then Engine::delete_mls_state for this path deletes it with the rest";
 
 /// What a host hears where the file of a deletion may come back.
 const NO_FOLDER: &str = "a store is being deleted, and the folder of its file is not there. If it comes back, as with a volume, the next call goes on. If it is gone for good, \
@@ -1162,9 +1207,235 @@ fn go_on(
 /// **At the open of the store**: what was cut off goes on. No fault of it keeps the store shut.
 pub(in crate::store::ceg) fn at_open(s: &Statements, folder: &Path) {
     let _one = ONE.lock();
+    // before the deletions: they go on all the same, and an open asks again
+    if let Err(e) = at_open_of_a_copy(s) {
+        tracing::warn!(error = %e, "which stores of sealed pairs came with the copy is not written down. None opens before it is");
+    }
     if let Err(e) = go_on_with_all(s, folder, &By::Start) {
         tracing::warn!(error = %e, "whether deletions of sealed pairs were cut off is not known");
     }
+}
+
+/// Which copy this is, if the host has not judged it, and what is written down of it. **Both times are 0 where the main store cannot read its own word any more**: then what was written
+/// down is of this copy, for a first start writes both.
+fn copy_of(s: &Statements) -> Result<Option<((i64, i64), Option<(Id, Came)>)>, StoreError> {
+    let Some(from) = s.store.absence().from_a_copy() else {
+        return Ok(None);
+    };
+    let copy = (
+        from.made.timestamp_millis(),
+        from.put_back.timestamp_millis(),
+    );
+    let all = records(s.store)?.into_iter();
+    let mut came = all.filter_map(|(id, kept)| Some((id, kept?.came?)));
+    let came = came.find(|(_, came)| came.copy == copy || copy == (0, 0));
+    Ok(Some((copy, came)))
+}
+
+/// **Write down which stores came with the copy**, if this is the first start on it. `begins`: an open is about to begin a store, so it has to be written down also that there was none.
+fn note_what_came(s: &Statements, begins: bool) -> Result<(), StoreError> {
+    let Some((copy, None)) = copy_of(s)? else {
+        return Ok(());
+    };
+    if s.store
+        .absence()
+        .from_a_copy()
+        .is_none_or(|from| from.judged)
+    {
+        return Ok(());
+    }
+    let _alone = s.lock();
+    let (mut batch, mut came) = (Batch::default(), vec![]);
+    let (mut stores, mut begun) = (without_record(s.store)?, vec![]);
+    for (id, kept) in records(s.store)? {
+        match kept {
+            Some(kept) if kept.is == Is::InUse => stores.push(id),
+            Some(kept) if kept.is == Is::Copying => begun.extend(kept.moved),
+            // of a copy that this one was made from
+            Some(kept) if kept.is == Is::Came => came.push(id),
+            _ => {}
+        }
+    }
+    if !begins && stores.is_empty() && begun.is_empty() && came.is_empty() {
+        return Ok(());
+    }
+    for id in came {
+        without(s, &mut batch, &id)?;
+    }
+    let mut kept = Kept::that(Is::Came);
+    kept.came = Some(Came {
+        copy,
+        stores: stores.iter().map(hex::encode).collect(),
+        begun,
+        gone: None,
+    });
+    put_record(&mut batch, &random()?, &kept)?;
+    batch.write(s.store)?;
+    step("what came with the copy is written down");
+    Ok(())
+}
+
+/// Tell the news how many stores came with the copy and are here still, and how many were deleted.
+fn count_what_came(s: &Statements) -> Result<(), StoreError> {
+    if let Some((_, Some((_, came)))) = copy_of(s)? {
+        let held = if came.gone.is_some() {
+            0
+        } else {
+            those_that_came(s.store, &came)?.len()
+        };
+        s.store
+            .absence()
+            .room_states_of_the_copy(held as u64, came.gone.unwrap_or_default());
+    }
+    Ok(())
+}
+
+/// Those that are here still, with their records.
+fn those_that_came(store: &CegStore, came: &Came) -> Result<Vec<(Id, Option<Kept>)>, StoreError> {
+    let (mut all, mut there) = (records(store)?, vec![]);
+    for id in &came.stores {
+        let id = hex::decode(id).ok().and_then(|id| Id::try_from(id).ok());
+        let id = id.ok_or(StoreError::Invalid("a store that came with a copy"))?;
+        let kept = all.remove(&id);
+        if kept.is_some() || has_some(store, &id)? {
+            there.push((id, kept.flatten()));
+        }
+    }
+    Ok(there)
+}
+
+fn at_open_of_a_copy(s: &Statements) -> Result<(), StoreError> {
+    note_what_came(s, false)?;
+    let is_judged = s
+        .store
+        .absence()
+        .from_a_copy()
+        .is_none_or(|from| from.judged);
+    if let (Some((copy, Some((_, came)))), false) = (copy_of(s)?, is_judged) {
+        // the host has said it, and the process ended before the main store had written that down
+        if came.gone.is_some() && came.copy == copy {
+            s.store.copy_was_judged()?;
+            s.store.absence().copy_is_judged();
+        }
+    }
+    count_what_came(s)
+}
+
+/// **The host has judged the copy that the main store came from: every store that came with it is deleted**, in one commit, with the word that it is done. What is left of a file that one of
+/// them was moved from goes with the next open of its path, for nobody knows here where it is; until then it is in the news with the deletions that wait.
+///
+/// The caller writes the host's word down behind this. Where that is cut off the next start does it ([`at_open_of_a_copy`]).
+pub(in crate::store::ceg) fn copy_is_judged(
+    s: &Statements,
+    folder: &Path,
+) -> Result<(), StoreError> {
+    let _one = ONE.lock();
+    if s.store
+        .absence()
+        .from_a_copy()
+        .is_none_or(|from| from.judged)
+    {
+        return Ok(());
+    }
+    note_what_came(s, false)?;
+    step("what came with the copy is found");
+    if let Some((_, Some((of_copy, mut came)))) = copy_of(s)?.filter(|(_, came)| {
+        let came = came.as_ref();
+        came.is_some_and(|(_, came)| came.gone.is_none())
+    }) {
+        let _alone = s.lock();
+        let there = those_that_came(s.store, &came)?;
+        let mut batch = Batch::default();
+        for (id, kept) in &there {
+            for at in under(s.store, PAIRS, id)? {
+                batch.delete(PAIRS, at);
+            }
+            without(s, &mut batch, id)?;
+            let Some(kept) = kept else { continue };
+            had(&mut batch, kept.was.clone())?;
+            if kept.moved.is_some() {
+                let mut file = Kept::that(Is::Deleting);
+                file.deletes = Some(Deletes {
+                    store: Some(hex::encode(id)),
+                    path: kept.names.clone(),
+                    place: None,
+                    link: None,
+                    hash: None,
+                    sign: hex::encode(random()?),
+                    wiped: false,
+                    moved: kept.moved.clone(),
+                });
+                put_record(&mut batch, &random()?, &file)?;
+            }
+        }
+        came.gone = Some(there.len() as u64);
+        came.stores.clear();
+        let mut kept = Kept::that(Is::Came);
+        kept.came = Some(came);
+        put_record(&mut batch, &of_copy, &kept)?;
+        batch.write(s.store)?;
+        step("what came with the copy is deleted");
+    }
+    count_what_came(s)?;
+    count_without_record(s.store, without_record(s.store)?.len());
+    // it only tells of the files that wait
+    go_on_with_all(s, folder, &By::Start).map(drop)
+}
+
+/// What a host hears of a store that came with a copy.
+const OF_A_COPY: &str = "sealed_store_of_a_copy";
+
+/// **An error if what would open is the older state of a copy.** `came`: what is written down of it.
+fn is_no_older_state(
+    s: &Statements,
+    id: Option<Id>,
+    known: &Known,
+    stage: Option<Stage>,
+) -> Done<()> {
+    let Some((_, came)) = copy_of(s)? else {
+        return Ok(());
+    };
+    let came = came.map(|(_, came)| came);
+    let is_its = |id: Id| {
+        let came = came.iter().filter(|came| came.gone.is_none());
+        came.flat_map(|came| &came.stores)
+            .any(|one| *one == hex::encode(id))
+    };
+    if id.is_some_and(is_its) {
+        let why = "this main store was put back from a copy, and the keys of this path came with it. They are older than the rooms: what was sent since used keys that are in here still, and to go on with them \
+             would use those a second time. So they do not open, and that stays. Let the node fetch from its peers and judge the copy, then call Engine::copy_was_judged: it deletes them, this path begins anew, and the device \
+             is to be added to its rooms again. For this path alone Engine::delete_mls_state does the same at once";
+        return Err(says(OF_A_COPY, why).into());
+    }
+    // a file that was marked and not emptied has what it had at its move. Was that one of this store since the start, or of the store that this is a copy of?
+    let is_older = match (stage, known) {
+        (Some(Stage::Marked(mark)), Known::Not | Known::Ended(_)) => Some(mark),
+        (Some(Stage::Marked(mark)), Known::Copying(kept)) => {
+            let begun_before = came.iter().flat_map(|came| &came.begun);
+            let number = Some(number_of(&mark.number));
+            let is_this_ones =
+                kept.moved == number && !begun_before.map(Some).any(|one| one == number.as_ref());
+            (!is_this_ones).then_some(mark)
+        }
+        _ => None,
+    };
+    if is_older.is_some() {
+        let why = "this main store was put back from a copy, and the keys in the file at this path were moved into the newer store since that copy was made. They are older than the rooms, and do not open. \
+             Engine::delete_mls_state lets this path begin anew, and the device is to be added to its rooms again";
+        return Err(says(OF_A_COPY, why).into());
+    }
+    Ok(())
+}
+
+/// Of these paths a store is deleted that they had before: an open there is not to begin empty in silence.
+fn had(batch: &mut Batch, paths: Vec<String>) -> Result<(), StoreError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut gone = Kept::that(Is::Gone);
+    gone.gone = Some(crate::host::clock::now().to_rfc3339());
+    gone.was = paths;
+    put_record(batch, &random()?, &gone)
 }
 
 /// A record has this of the random number of a move, and the file's mark the number itself.
@@ -1311,6 +1582,8 @@ fn open(
     if let Some(e) = left.of(|d| id.is_some() && d.store() == id) {
         return Err(e.into());
     }
+    let stage = file.as_ref().ok().and_then(Option::as_ref).map(|f| f.0);
+    is_no_older_state(s, id, &known, stage)?;
     let is_here = matches!(known, Known::InUse(_) | Known::Unread);
     // what is in use here does not wait for what is left of its file
     let mut is_left = false;

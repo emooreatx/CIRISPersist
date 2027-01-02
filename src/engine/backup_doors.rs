@@ -40,6 +40,11 @@ impl Engine {
     /// **The host has judged what it means that this store was put back from a copy** ([`crate::store::ceg::FromACopy`]): what the peers have was fetched, and what this node had already said to others and does not
     /// know any more is dealt with. [`Self::store_news`] goes on saying where the store came from, and is well again. `false`: it came from no copy, or that was said before, as always on SQLite and Postgres.
     ///
+    /// **It deletes the state of every encrypted room that came with the copy** (`Engine::open_mls_state`), for that state is older than its room, and its keys may have been used since. Until now none of them opened
+    /// (`sealed_store_of_a_copy`); from now on their paths begin anew. `from_a_copy.room_states_deleted` in the news says how many it were: **the device has to be added to those rooms again.** What was made since the
+    /// start on the copy stays. Cut off in the middle, the next start ends it. What is left of a file that such a state was moved from goes when its path is opened, and is in the news until then
+    /// (`sealed_pairs_being_deleted`).
+    ///
     /// **Nobody but the host can know this**, and Persist never calls it by itself.
     ///
     /// # Errors

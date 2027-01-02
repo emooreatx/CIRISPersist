@@ -1,2 +1,2 @@
---lib --test tables_sealed --test ceg_lost_keys
+--lib --test tables_sealed --test ceg_lost_keys --test store_copy
 all()

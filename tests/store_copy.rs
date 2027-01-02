@@ -324,7 +324,10 @@ async fn a_copy_put_back_answers_as_the_first_did() {
 }
 
 /// What a start reads and acts by, so that nothing is put there by hand: a note of a delete that is not done, a halt, a key.
-const READ_AT_A_START: [&str; 21] = [
+const READ_AT_A_START: [&str; 23] = [
+    // the states of rooms: the first start on a copy writes down which came with it, and they go when it is judged
+    "SEALED_PAIRS",
+    "SEALED_PAIRS_LISTED",
     "BLOB",
     "BLOB_GOING",
     "ROWS_DROPPING",

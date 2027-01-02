@@ -143,7 +143,18 @@ The state is an older one. What a host has to judge:
 - change no seat,
 - take no "there is no halt" as true.
 
-**Then say that it is judged** (`Engine::copy_was_judged()`). Persist holds none of this back by itself. What no peer has nobody can give back: where a stream or a room had no other member that was reached, begin a new one.
+**Then say that it is judged** (`Engine::copy_was_judged()`). Persist holds none of this back by itself, but for the state of encrypted rooms (below). What no peer has nobody can give back: where a stream or a room had no other member that was reached, begin a new one.
+
+### The state of encrypted rooms
+
+The copy has the keys of this device's encrypted rooms (`Engine::open_mls_state`) as they were at its moment. They are older than the rooms: to go on with them would use keys a second time that were used already. So the store sees to it:
+
+1. **Until the copy is judged none of them opens.** `open_mls_state` says `sealed_store_of_a_copy`. `News::from_a_copy` has in `room_states_held` how many there are. A path that had none in the copy begins anew, as always, and what is made there stays.
+2. **`Engine::copy_was_judged()` deletes them**, and `room_states_deleted` says how many, at every start from then on. If it is not 0: have the device added to those rooms again. Nothing else of the copy is deleted.
+
+If a state had once been moved from a SQLite file, what is left of that file goes when its path is opened the next time. Until then the news have `sealed_pairs_being_deleted`, and are not well. Cut off in the middle, the next start ends it.
+
+**This works only for a copy that was made with `copy_store`.** A folder that somebody copied with other tools, or a snapshot of the machine, looks like the store itself. Who puts one back has to call `Engine::delete_mls_state` for every path before a room is used (`SEALED.md`).
 
 ## What an operator has to keep beside a copy
 
@@ -152,7 +163,7 @@ The state is an older one. What a host has to judge:
 | The key that opens this device's private content (the content master), where the node has a **software** key | **Yes, in plain.** Who has the copy can read the private content in it |
 | The same, where **hardware** keeps it | No. The copy can be opened on that machine only. On another one what is sealed stays closed |
 | The node's signing key | No. Keep it as you do today. Without it the node is another device, and the store's own content is not its own |
-| The kept state of encrypted rooms (`Engine::open_mls_state`) | No. It is a file of its own at a path that the host names, sealed with a key that comes from the content master. **Leave the newest one in its place** when a copy of the store is put back; an older one would use keys again that were used already |
+| The kept state of encrypted rooms (`Engine::open_mls_state`) | **Yes, as it was when the copy was made**, sealed under a key that comes from the content master: who has a copy of a node with a software key can read it. A start on the copy does not open it, and `Engine::copy_was_judged()` deletes it (above) |
 | The settings of the host, and what it keeps outside the store's folder | No |
 
 Encrypt the place where copies lie, and let nobody else read it. A folder that `copy_store` makes has the permissions of the store's folder; one that was there keeps its own.
