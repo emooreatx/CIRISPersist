@@ -1,0 +1,27 @@
+name: the crate
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+defaults:
+  run:
+    working-directory: ceg-store
+jobs:
+  mistakes:
+    name: mistakes ${{ matrix.tests }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        tests: ["--test proof_*", "--test store_* --test log_*", "--lib --bins --test index_* --test sim_* --test tool_* --test check_*"]
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - run: |
+          set -f
+          cargo test --release --locked --features mistakes --no-fail-fast ${{ matrix.tests }}
