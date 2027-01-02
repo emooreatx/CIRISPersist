@@ -1838,6 +1838,16 @@ mod in_the_store {
                 assert!(is.iter().any(|is| said.contains(is)), "{file}: {said}");
                 assert!(bytes_in(&dir) == before, "{name}: {file}");
             }
+            if name == "new" {
+                open(engine, &dir.join("empty")).await;
+                assert!(bytes_in(&dir) == before, "an open has written into it");
+                let done = engine.delete_mls_state(dir.join("empty")).await.unwrap();
+                assert!(
+                    done.was_there && !dir.join("empty").exists(),
+                    "a store is known"
+                );
+                std::fs::write(dir.join("empty"), b"").unwrap();
+            }
             let none = engine.delete_mls_state(dir.join("no main")).await.unwrap();
             assert!(!none.was_there && bytes_in(&dir) == before);
 

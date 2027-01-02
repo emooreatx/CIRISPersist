@@ -130,6 +130,8 @@ impl KeyFile {
     fn take_within(path: &Path, millis: u32) -> Result<Option<Self>, Refused> {
         let file = file_at(path);
         match std::fs::metadata(&file) {
+            // nothing is in it, as if it were not there, and SQLite would write into it
+            Ok(m) if m.is_file() && m.len() == 0 => Ok(None),
             Ok(m) if m.is_file() => {
                 let file = Old::take_within(&file, millis)?;
                 // a file that is only looked at keeps its write-ahead file as it is
