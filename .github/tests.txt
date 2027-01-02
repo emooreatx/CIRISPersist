@@ -1,0 +1,1 @@
+say#--test deputies|test(/sqlite/)

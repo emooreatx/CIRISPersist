@@ -272,7 +272,8 @@ async fn spent_and_served(dsn: &str) {
     assert_eq!(
         e.mls_commit_head(gid, &[], MlsGroup::Chat { gen: 0 }, Trees::Stated(&st))
             .await
-            .expect("head"),
+            .expect("head")
+            .head,
         CommitHead::One(c1)
     );
     assert_eq!(
@@ -341,7 +342,8 @@ async fn fork_and_welcome(dsn: &str) {
     assert_eq!(
         e.mls_commit_head(gid, &[], MlsGroup::Chat { gen: 0 }, Trees::Stated(&st))
             .await
-            .expect("head"),
+            .expect("head")
+            .head,
         CommitHead::Fork(next.iter().copied().collect()),
         "two Commits on one predecessor are two heads"
     );
@@ -369,7 +371,8 @@ async fn fork_and_welcome(dsn: &str) {
     assert_eq!(
         e.mls_commit_head(gid, &[], MlsGroup::Chat { gen: 0 }, Trees::Stated(&st))
             .await
-            .expect("head"),
+            .expect("head")
+            .head,
         CommitHead::One(c3_id),
         "a Commit naming both branches decides the fork"
     );
@@ -597,14 +600,16 @@ async fn by_group(dsn: &str) {
     assert_eq!(
         e.mls_commit_head(gid, &[], MlsGroup::Chat { gen: 0 }, t)
             .await
-            .expect("head"),
+            .expect("head")
+            .head,
         CommitHead::One(c1),
         "the chat group's head is not disturbed by a call group's Commit"
     );
     assert_eq!(
         e.mls_commit_head(gid, &[], MlsGroup::Of(&call_gid), t)
             .await
-            .expect("head"),
+            .expect("head")
+            .head,
         CommitHead::One(cc)
     );
     // The chat group named by its id is the chat group.
@@ -612,14 +617,16 @@ async fn by_group(dsn: &str) {
     assert_eq!(
         e.mls_commit_head(gid, &[], MlsGroup::Of(&chat), t)
             .await
-            .expect("head"),
+            .expect("head")
+            .head,
         CommitHead::One(c1)
     );
     // A group no held Commit states has no head.
     assert_eq!(
         e.mls_commit_head(gid, &[], MlsGroup::Of(&[0x11; 32]), t)
             .await
-            .expect("head"),
+            .expect("head")
+            .head,
         CommitHead::Empty
     );
     // Standing and delta are read in the Commit's own group.

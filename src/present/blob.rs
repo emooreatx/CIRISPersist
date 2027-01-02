@@ -143,4 +143,9 @@ impl CustodyRow for PCustody {
     fn withdrawn(&self) -> bool {
         self.withdrawn
     }
+    /// Read by the Kernel's `blob::live_holders` alone, which is not asked here, and by no gate. No
+    /// instant is at hand to count the 72 hours from, and the closed answer is that they are over.
+    fn lapsed(&self) -> bool {
+        true
+    }
 }
