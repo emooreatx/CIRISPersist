@@ -1,0 +1,2 @@
+none#--test acts_of_a_removed_device --test persons_in_rooms --test persons_in_moderation --test erasure_stalled --test ask_moderation --test ask_seats --test present_root|not test(/postgres/)
+duty#--test erasure_stalled|not test(/postgres/)
