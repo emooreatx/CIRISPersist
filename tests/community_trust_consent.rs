@@ -9,10 +9,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 #[path = "common/seat_device.rs"]
 mod seat_device;
 
@@ -576,18 +572,6 @@ macro_rules! both {
             #[test]
             fn sqlite() {
                 big(|| $body("sqlite::memory:"));
-            }
-            #[cfg(feature = "postgres")]
-            #[test]
-            fn postgres() {
-                big(|| async {
-                    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                        return;
-                    };
-                    $body(&dsn).await;
-                    fresh_pg::drop_pg(&base, &name).await;
-                });
             }
         }
     };

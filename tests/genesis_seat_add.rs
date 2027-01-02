@@ -13,10 +13,6 @@
 
 #![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_crypto::composite::CompositeSigningKey;
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ceremony::{
@@ -157,6 +153,7 @@ fn built() -> Ceremony {
     let terms1 = BundleTerms {
         version: 1,
         prev: None,
+        further_prev: Vec::new(),
         asserted_at_ms: t0 + DAY_MS / 2,
         family_key_id: FAMILY_KEY_ID.to_owned(),
         holders: holders
@@ -652,18 +649,6 @@ macro_rules! both {
             #[test]
             fn sqlite() {
                 big(|| $body("sqlite::memory:"));
-            }
-            #[cfg(feature = "postgres")]
-            #[test]
-            fn postgres() {
-                big(|| async {
-                    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                        return;
-                    };
-                    $body(&dsn).await;
-                    fresh_pg::drop_pg(&base, &name).await;
-                });
             }
         }
     };

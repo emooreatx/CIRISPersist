@@ -8,7 +8,7 @@
 //! (one condition: a route in force) and its non-conditions (owner, phone,
 //! opt-out) are also witnessed on the rule itself (`ask::relay` unit tests):
 //! no producer writes an opt-out.
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
 
 use ciris_persist::ask::reads::node_routes_changed_since;
 use ciris_persist::ask::relay::{CandidateKind, Cursor, RelayCandidate};
@@ -496,6 +496,10 @@ async fn an_opted_out_node_is_listed_with_the_fact_sqlite() {
 // ---- the plan: the page read is an index search ----------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    feature = "ceg-under-test",
+    ignore = "it asks SQLite itself, its tables or its plans (#1389)"
+)]
 async fn the_page_read_is_an_index_search_on_sqlite() {
     use ciris_persist::federation::edition2::store::SUBS_OF_FAMILY_SQLITE;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -523,36 +527,6 @@ async fn the_page_read_is_an_index_search_on_sqlite() {
     assert!(
         !plan.iter().any(|d| d.starts_with("SCAN ceg_statements")),
         "no table scan: {plan:?}"
-    );
-}
-
-#[cfg(feature = "postgres")]
-async fn pg_plan_on(dsn: &str) {
-    use ciris_persist::federation::edition2::store::SUBS_OF_FAMILY_POSTGRES;
-    let _e = world_on(0x36, dsn).await; // runs the migrations
-    let (client, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
-        .await
-        .expect("connect");
-    tokio::spawn(conn);
-    // A table this small is seq-scanned whatever the indexes are; the question
-    // is whether the index CAN answer, so seq scans are off.
-    client
-        .batch_execute("SET enable_seqscan = off")
-        .await
-        .expect("set");
-    let sql = SUBS_OF_FAMILY_POSTGRES
-        .replace("$1", "'identity:occurrence'")
-        .replace("$2", "''")
-        .replace("$3", "500");
-    let rows = client
-        .query(&format!("EXPLAIN {sql}"), &[])
-        .await
-        .expect("explain");
-    let plan: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
-    println!("PG PLAN {plan:?}");
-    assert!(
-        plan.iter().any(|l| l.contains("ceg_statements_family_sub")),
-        "the (family, sub) index answers the page: {plan:?}"
     );
 }
 
@@ -897,81 +871,3 @@ async fn the_reader_reaches_the_seat_read_and_a_fault_fails_sqlite() {
 }
 
 // ---- postgres -----------------------------------------------------------------------
-
-#[cfg(feature = "postgres")]
-async fn fresh_pg() -> Option<(String, String, String)> {
-    let base = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok()?;
-    let name = format!("t_{}", uuid::Uuid::new_v4().simple());
-    let (client, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    client
-        .batch_execute(&format!("CREATE DATABASE {name}"))
-        .await
-        .expect("create db");
-    let (head, _) = base.rsplit_once('/').expect("a DSN with a database");
-    Some((format!("{head}/{name}"), base, name))
-}
-
-#[cfg(feature = "postgres")]
-async fn drop_pg(base: &str, name: &str) {
-    let (client, conn) = tokio_postgres::connect(base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    let _ = client
-        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .await;
-}
-
-#[cfg(feature = "postgres")]
-macro_rules! pg_twin {
-    ($name:ident, $body:ident) => {
-        #[tokio::test(flavor = "multi_thread")]
-        async fn $name() {
-            let Some((dsn, base, name)) = fresh_pg().await else {
-                // A skipped leg is loud: the probe log must show it ran.
-                panic!(concat!(
-                    stringify!($name),
-                    ": CIRIS_PERSIST_TEST_PG_URL unset, the postgres leg did not run"
-                ));
-            };
-            eprintln!(concat!(stringify!($name), ": running on postgres"));
-            $body(&dsn).await;
-            drop_pg(&base, &name).await;
-        }
-    };
-}
-
-#[cfg(feature = "postgres")]
-pg_twin!(a_route_in_force_is_listed_owner_or_not_postgres, listed_on);
-#[cfg(feature = "postgres")]
-pg_twin!(a_serve_seat_is_listed_as_a_serve_seat_postgres, seat_on);
-#[cfg(feature = "postgres")]
-pg_twin!(
-    paging_returns_each_node_once_in_key_order_postgres,
-    paging_on
-);
-#[cfg(feature = "postgres")]
-pg_twin!(
-    an_opted_out_node_is_listed_with_the_fact_postgres,
-    opt_out_on
-);
-#[cfg(feature = "postgres")]
-pg_twin!(the_page_read_is_an_index_search_on_postgres, pg_plan_on);
-#[cfg(feature = "postgres")]
-pg_twin!(
-    byte_order_the_examine_bound_and_silent_nodes_postgres,
-    raw_paging_on
-);
-#[cfg(feature = "postgres")]
-pg_twin!(
-    the_reader_reaches_the_seat_read_and_a_fault_fails_postgres,
-    reader_and_faults_on
-);
-#[cfg(feature = "postgres")]
-pg_twin!(
-    a_route_that_changes_shows_in_node_routes_changed_since_postgres,
-    delta_on
-);

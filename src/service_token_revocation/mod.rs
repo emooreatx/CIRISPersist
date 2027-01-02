@@ -47,8 +47,6 @@
 //!   `service_token_revocation_backend`,
 //!   `service_token_revocation_internal`.
 
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod service;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

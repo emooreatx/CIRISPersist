@@ -6,10 +6,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::moderation::{
     content_class_flag, items_view, members_vote, members_window_step, moderation_ballot,
@@ -125,8 +121,9 @@ async fn everywhere(ms: &[&Member], rows: &[Vec<u8>]) {
 }
 
 /// `choice` twice, by B and by C. `want`: the count's answer, and whether a
-/// reader still sees the item.
-async fn vote(dsns: [&str; 3], choice: &str, want: Vote) {
+/// reader still sees the item. `answers`: the item is a reply to this message,
+/// which no store holds: nothing about the item waits for it (CC 2.7.3).
+async fn vote(dsns: [&str; 3], choice: &str, want: Vote, answers: Option<[u8; 32]>) {
     let (a, b, c) = (
         member(dsns[0]).await,
         member(dsns[1]).await,
@@ -200,6 +197,7 @@ async fn vote(dsns: [&str; 3], choice: &str, want: Vote) {
             &row(&prop).0,
             None,
             &voice,
+            &[],
             at + 10,
         )
         .expect("acceptance");
@@ -211,6 +209,7 @@ async fn vote(dsns: [&str; 3], choice: &str, want: Vote) {
                 group: &group,
                 member: &m.pen.iss,
                 head: &head.0,
+                further_heads: &[],
                 effective_at_ms: at + 20,
                 asserted_at_ms: at + 20,
                 voice: RoomVoice::Private(&heads[0].0),
@@ -257,7 +256,7 @@ async fn vote(dsns: [&str; 3], choice: &str, want: Vote) {
             head: &head.0,
             prev: None,
             further_prev: &[],
-            answers: None,
+            answers: answers.as_ref(),
             voice: RoomVoice::Private(&heads[0].0),
             asserted_at_ms: t1,
         },
@@ -270,6 +269,7 @@ async fn vote(dsns: [&str; 3], choice: &str, want: Vote) {
         &c.pen,
         &act(2, t1 + 10),
         &Flag {
+            after: &[],
             item: &item.0,
             author: &a.pen.iss,
             class: "reported",
@@ -308,7 +308,7 @@ async fn vote(dsns: [&str; 3], choice: &str, want: Vote) {
         assert_eq!((one.report, one.ballots), (report, 2), "store {i}");
         assert_eq!(
             members_vote(dir.as_ref(), &gid, &report).await.unwrap(),
-            Vote::None,
+            Vote::Uncarried,
             "store {i}: nobody has counted yet"
         );
         assert_eq!(sees(m).await, PageItem::Shown, "store {i}");
@@ -387,38 +387,15 @@ const MEMORY: [&str; 3] = ["sqlite::memory:"; 3];
 
 #[test]
 fn sqlite_three_stores_keep_an_item() {
-    big(|| vote(MEMORY, "for", Vote::For));
+    big(|| vote(MEMORY, "for", Vote::For, None));
 }
 
 #[test]
 fn sqlite_three_stores_gate_an_item() {
-    big(|| vote(MEMORY, "against", Vote::Against));
+    big(|| vote(MEMORY, "against", Vote::Against, None));
 }
 
-#[cfg(feature = "postgres")]
-async fn on_postgres(choice: &'static str, want: Vote) {
-    let mut dbs = Vec::new();
-    for _ in 0..3 {
-        let Some(db) = fresh_pg::fresh_pg().await else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        dbs.push(db);
-    }
-    vote([&dbs[0].0, &dbs[1].0, &dbs[2].0], choice, want).await;
-    for (_, base, name) in &dbs {
-        fresh_pg::drop_pg(base, name).await;
-    }
-}
-
-#[cfg(feature = "postgres")]
 #[test]
-fn postgres_three_stores_keep_an_item() {
-    big(|| on_postgres("for", Vote::For));
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-fn postgres_three_stores_gate_an_item() {
-    big(|| on_postgres("against", Vote::Against));
+fn sqlite_three_stores_gate_a_reply_to_a_message_nobody_holds() {
+    big(|| vote(MEMORY, "against", Vote::Against, Some([0x7e; 32])));
 }

@@ -6,7 +6,11 @@
 //! checks what can still be read from the tables: every `bytea`, `text`
 //! and `jsonb` column is searched for the marker, not the files.
 
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
+
+#[path = "common/on_disk.rs"]
+mod on_disk;
+use on_disk::found_on_disk;
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
@@ -21,7 +25,6 @@ use ciris_persist::signing::LocalSigner;
 use ciris_persist::Engine;
 use ciris_verify_core::cde::Value;
 use ed25519_dalek::SigningKey;
-use std::path::Path;
 use std::sync::Arc;
 
 struct Person {
@@ -54,35 +57,6 @@ async fn person(seed: u8, dsn: &str) -> Person {
         record,
         key,
     }
-}
-
-fn found_on_disk(root: &Path, marks: &[Vec<u8>]) -> Vec<(String, String)> {
-    let mut hits = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&p) else {
-                continue;
-            };
-            for m in marks {
-                if bytes.windows(m.len()).any(|w| w == m.as_slice()) {
-                    hits.push((
-                        p.display().to_string(),
-                        String::from_utf8_lossy(m).into_owned(),
-                    ));
-                }
-            }
-        }
-    }
-    hits
 }
 
 async fn add_device(store: &Engine, p: &Person, dev: &Person, at_ms: u64, concluded: bool) {
@@ -166,65 +140,10 @@ async fn another_device_of_the_author_keeps_its_copy() {
     .await;
 }
 
-/// The same rule on PostgreSQL, read from the tables.
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn another_device_of_the_author_keeps_its_copy_on_postgres() {
-    let Some(base) = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let (admin, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect to the base test database");
-    tokio::spawn(conn);
-    let cut = base.rfind('/').expect("dsn has a database");
-    let mut names = Vec::new();
-    let mut dsns = Vec::new();
-    for _ in 0..4 {
-        let name = format!("ciris_secdev_{}", uuid::Uuid::new_v4().simple());
-        admin
-            .batch_execute(&format!(r#"CREATE DATABASE "{name}""#))
-            .await
-            .expect("create");
-        dsns.push(format!("{}/{name}", &base[..cut]));
-        names.push(name);
-    }
-    let outcome = tokio::task::LocalSet::new()
-        .run_until({
-            let d = dsns.clone();
-            async move {
-                tokio::task::spawn_local(async move {
-                    body(
-                        &d[0],
-                        &d[1],
-                        &d[2],
-                        &d[3],
-                        Scan::Tables(d[0].clone(), d[1].clone(), d[2].clone()),
-                    )
-                    .await
-                })
-                .await
-            }
-        })
-        .await;
-    for name in names {
-        let _ = admin
-            .batch_execute(&format!(r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#))
-            .await;
-    }
-    outcome.expect("the postgres leg ran");
-}
-
 /// Where the marker is looked for.
 enum Scan {
     /// Every file under a directory (SQLite).
     Disk(std::path::PathBuf),
-    /// Every `bytea`, `text` and `jsonb` column of the author's other
-    /// device, the stranger's node and the node the author owns
-    /// (PostgreSQL).
-    #[cfg(feature = "postgres")]
-    Tables(String, String, String),
 }
 
 impl Scan {
@@ -237,61 +156,8 @@ impl Scan {
                 let on = |n: &str| hits.iter().filter(|(f, _)| f.contains(n)).count();
                 (on("device.db"), on("other.db"), on("owned.db"))
             }
-            #[cfg(feature = "postgres")]
-            Scan::Tables(d, x, n) => (
-                table_hits(d, mark).await,
-                table_hits(x, mark).await,
-                table_hits(n, mark).await,
-            ),
         }
     }
-}
-
-#[cfg(feature = "postgres")]
-async fn table_hits(dsn: &str, mark: &[u8]) -> usize {
-    let (c, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
-        .await
-        .expect("connect to the node's database");
-    tokio::spawn(conn);
-    let cols = c
-        .query(
-            "SELECT table_schema, table_name, column_name, data_type \
-             FROM information_schema.columns \
-             WHERE table_schema NOT IN ('pg_catalog','information_schema') \
-               AND data_type IN ('bytea','text','jsonb') \
-               AND table_name IN (SELECT table_name FROM information_schema.tables \
-                                  WHERE table_type = 'BASE TABLE')",
-            &[],
-        )
-        .await
-        .expect("list the columns");
-    assert!(!cols.is_empty(), "the column listing finds the tables");
-    let mut total = 0usize;
-    for r in cols {
-        let (sch, tab, col, ty): (String, String, String, String) =
-            (r.get(0), r.get(1), r.get(2), r.get(3));
-        let q = match ty.as_str() {
-            "bytea" => format!(
-                r#"SELECT count(*) FROM "{sch}"."{tab}" WHERE position($1::bytea in "{col}") > 0"#
-            ),
-            "jsonb" => format!(
-                r#"SELECT count(*) FROM "{sch}"."{tab}" WHERE position(convert_to($1::text,'UTF8') in convert_to("{col}"::text,'UTF8')) > 0"#
-            ),
-            _ => format!(
-                r#"SELECT count(*) FROM "{sch}"."{tab}" WHERE position($1::text in "{col}") > 0"#
-            ),
-        };
-        let n: i64 = if ty == "bytea" {
-            c.query_one(&q, &[&mark]).await
-        } else {
-            let t = String::from_utf8_lossy(mark).into_owned();
-            c.query_one(&q, &[&t]).await
-        }
-        .unwrap_or_else(|e| panic!("search {sch}.{tab}.{col}: {e}"))
-        .get(0);
-        total += n as usize;
-    }
-    total
 }
 
 async fn body(dsn_d: &str, dsn_x: &str, dsn_n: &str, sdsn: &str, scan: Scan) -> String {

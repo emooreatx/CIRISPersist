@@ -63,8 +63,6 @@
 //!   `maintenance_locks_backend`,
 //!   `maintenance_locks_internal`.
 
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod service;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

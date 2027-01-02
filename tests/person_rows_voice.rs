@@ -11,10 +11,6 @@
 #![cfg(feature = "sqlite")]
 #![allow(dead_code)]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
     accept_invitation, counted_widening, found_room, further_voice, key_record, occurrence,
@@ -247,6 +243,7 @@ async fn world(dsn: &str) -> World {
         &prop_row.0,
         None,
         &RoomVoice::Private(&head_b.0),
+        &[],
         1_300,
     )
     .expect("acceptance");
@@ -260,6 +257,7 @@ async fn world(dsn: &str) -> World {
             group: &group,
             member: &rb.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: 1_400,
             asserted_at_ms: 1_400,
             voice: RoomVoice::Private(&head_a.0),
@@ -717,18 +715,6 @@ macro_rules! both {
             #[test]
             fn sqlite() {
                 big(|| $body("sqlite::memory:"));
-            }
-            #[cfg(feature = "postgres")]
-            #[test]
-            fn postgres() {
-                big(|| async {
-                    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                        return;
-                    };
-                    $body(&dsn).await;
-                    fresh_pg::drop_pg(&base, &name).await;
-                });
             }
         }
     };

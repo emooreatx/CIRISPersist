@@ -53,8 +53,6 @@
 //!   `creation_ceremonies_backend`,
 //!   `creation_ceremonies_internal`.
 
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod service;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

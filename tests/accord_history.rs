@@ -6,10 +6,7 @@
 //! the drill out.
 //!
 //! On sqlite, and on postgres when `CIRIS_PERSIST_TEST_PG_URL` is set.
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::accord::AccordEventKind;
@@ -298,17 +295,4 @@ async fn world(dsn: &str, dsn_peer: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_the_history_lists_a_drill_a_halt_and_a_confirmation_in_order() {
     world("sqlite::memory:", "sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_the_history_lists_a_drill_a_halt_and_a_confirmation_in_order() {
-    let (Some((dsn, base, name)), Some((dsn2, _, name2))) =
-        (fresh_pg::fresh_pg().await, fresh_pg::fresh_pg().await)
-    else {
-        return;
-    };
-    world(&dsn, &dsn2).await;
-    fresh_pg::drop_pg(&base, &name).await;
-    fresh_pg::drop_pg(&base, &name2).await;
 }

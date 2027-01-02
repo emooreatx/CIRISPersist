@@ -332,36 +332,29 @@ async fn first_device_without_head_body(dsn: &str) {
 
 both!(
     sqlite_a_window_over_a_contacts_record_is_no_part_of_the_nodes_owner_reading,
-    postgres_a_window_over_a_contacts_record_is_no_part_of_the_nodes_owner_reading,
     owner_contact_record_body
 );
 both!(
     sqlite_the_removed_keys_answer_signed_as_the_person_is_kept,
-    postgres_the_removed_keys_answer_signed_as_the_person_is_kept,
     removed_key_answers_person_form_body
 );
 both!(
     sqlite_the_removed_keys_answer_signed_under_its_own_iss_is_kept,
-    postgres_the_removed_keys_answer_signed_under_its_own_iss_is_kept,
     removed_key_answers_key_form_body
 );
 both!(
     sqlite_the_removed_keys_answer_does_not_undo_a_removal_approved_by_more_than_half,
-    postgres_the_removed_keys_answer_does_not_undo_a_removal_approved_by_more_than_half,
     removed_key_answer_does_not_undo_body
 );
 both!(
     sqlite_the_removed_keys_answer_before_the_landing_is_kept,
-    postgres_the_removed_keys_answer_before_the_landing_is_kept,
     removed_key_answers_before_landing_body
 );
 both!(
     sqlite_an_occurrence_and_a_revocation_with_no_head_cannot_be_drafted,
-    postgres_an_occurrence_and_a_revocation_with_no_head_cannot_be_drafted,
     headless_rows_of_a_seated_key_body
 );
 both!(
     sqlite_a_persons_first_device_with_no_head_cannot_be_drafted,
-    postgres_a_persons_first_device_with_no_head_cannot_be_drafted,
     first_device_without_head_body
 );

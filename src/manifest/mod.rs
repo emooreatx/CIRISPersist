@@ -18,7 +18,7 @@
 //!   persist build can talk to my agent's wire format" without
 //!   running the binary.
 //! - `migration_set_sha256`: sha256 of the canonicalized
-//!   concatenation of `migrations/postgres/lens/V*.sql` files.
+//!   concatenation of `migrations/sqlite/lens/V*.sql` files.
 //!   Lets a peer verify "yes, this build will install the schema
 //!   I expect" before running migrations against shared
 //!   infrastructure (THREAT_MODEL.md AV-26 cousin).

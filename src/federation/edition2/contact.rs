@@ -725,7 +725,7 @@ pub fn put_sqlite(conn: &mut rusqlite::Connection, hints: &DialHints) -> Result<
     .map_err(|e| Error::Backend(format!("ceg_dial_hints: {e}")))
 }
 
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 fn parse(body: &str) -> Result<DialHints, Error> {
     serde_json::from_str(body).map_err(|e| Error::Backend(format!("ceg_dial_hints: {e}")))
 }
@@ -778,84 +778,4 @@ pub fn remove_sqlite(conn: &mut rusqlite::Connection, node: &str) -> Result<bool
     )
     .map(|n| n > 0)
     .map_err(|e| Error::Backend(format!("ceg_dial_hints: {e}")))
-}
-
-/// postgres: replace `hints.node`'s record.
-///
-/// # Errors
-/// postgres errors; a record that does not serialize.
-#[cfg(feature = "postgres")]
-pub async fn put_postgres<C>(client: &C, hints: &DialHints) -> Result<(), Error>
-where
-    C: deadpool_postgres::GenericClient + Sync,
-{
-    let body =
-        serde_json::to_string(hints).map_err(|e| Error::Backend(format!("ceg_dial_hints: {e}")))?;
-    client
-        .execute(
-            "INSERT INTO cirislens.ceg_dial_hints (node, body, recorded_at_ms) \
-             VALUES ($1, $2, $3) ON CONFLICT (node) DO UPDATE SET body = EXCLUDED.body, \
-             recorded_at_ms = EXCLUDED.recorded_at_ms",
-            &[&hints.node, &body, &hints.recorded_at_ms],
-        )
-        .await
-        .map(|_| ())
-        .map_err(|e| Error::Backend(format!("ceg_dial_hints: {e}")))
-}
-
-/// postgres: one node's record.
-///
-/// # Errors
-/// postgres errors.
-#[cfg(feature = "postgres")]
-pub async fn get_postgres<C>(client: &C, node: &str) -> Result<Option<DialHints>, Error>
-where
-    C: deadpool_postgres::GenericClient + Sync,
-{
-    let row = client
-        .query_opt(
-            "SELECT body FROM cirislens.ceg_dial_hints WHERE node = $1",
-            &[&node],
-        )
-        .await
-        .map_err(|e| Error::Backend(format!("ceg_dial_hints: {e}")))?;
-    row.map(|r| parse(&r.get::<_, String>(0))).transpose()
-}
-
-/// postgres: every record, by node.
-///
-/// # Errors
-/// postgres errors.
-#[cfg(feature = "postgres")]
-pub async fn list_postgres<C>(client: &C) -> Result<Vec<DialHints>, Error>
-where
-    C: deadpool_postgres::GenericClient + Sync,
-{
-    let rows = client
-        .query(
-            "SELECT body FROM cirislens.ceg_dial_hints ORDER BY node",
-            &[],
-        )
-        .await
-        .map_err(|e| Error::Backend(format!("ceg_dial_hints: {e}")))?;
-    rows.iter().map(|r| parse(&r.get::<_, String>(0))).collect()
-}
-
-/// postgres: remove one node's record.
-///
-/// # Errors
-/// postgres errors.
-#[cfg(feature = "postgres")]
-pub async fn remove_postgres<C>(client: &C, node: &str) -> Result<bool, Error>
-where
-    C: deadpool_postgres::GenericClient + Sync,
-{
-    client
-        .execute(
-            "DELETE FROM cirislens.ceg_dial_hints WHERE node = $1",
-            &[&node],
-        )
-        .await
-        .map(|n| n > 0)
-        .map_err(|e| Error::Backend(format!("ceg_dial_hints: {e}")))
 }

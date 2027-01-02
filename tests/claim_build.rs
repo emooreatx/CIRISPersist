@@ -6,17 +6,14 @@
 //! An agent runs the build: its own occurrence row names it, and a claim (a
 //! deferral request the agent signs) cites that occurrence row under
 //! `refs.also.cites`.
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::blobs::PutOutcome;
 use ciris_persist::ask::claim_build::{occurrence_counts, ClaimBuild, OccurrenceBuild, SlotState};
 use ciris_persist::ask::produce::{
     build_manifest, claim_withdraw, deferral_request, further_voice, grant_acceptance, occurrence,
-    pipeline_grant, BindingScope, BuildManifest, Occurrence, OccurrenceKind, Pen,
+    pipeline_grant, BindingScope, BuildManifest, DeferralCell, Occurrence, OccurrenceKind, Pen,
 };
 use ciris_persist::federation::edition2::emit::{draft_row, key_record_draft, sorted_map, Draft};
 use ciris_persist::federation::edition2::fixture_genesis::{identity_ref_of, kid_of, test_key};
@@ -455,8 +452,14 @@ async fn occ_ex(
 /// A claim the agent signs, citing `cites` under `refs.also.cites`.
 async fn claim(w: &World, cites: &[RowId]) -> RowId {
     let at = w.at();
-    let d = deferral_request(&w.agent_pen, &format!("claim-{at}"), &[7; 32], None, at)
-        .expect("claim draft");
+    let d = deferral_request(
+        &w.agent_pen,
+        &format!("claim-{at}"),
+        &[7; 32],
+        DeferralCell::Steward,
+        at,
+    )
+    .expect("claim draft");
     let d = amend(&d, &w.agent_pen, None, &[], Vec::new(), cites, None);
     let st = w.agent.sign_draft(&d).await.expect("the agent signs");
     put(w, &st).await
@@ -964,43 +967,6 @@ fn sqlite_the_build_of_a_claim_and_its_read() {
                     run(|| "sqlite::memory:".to_owned()).await;
                     run_verdict(|| "sqlite::memory:".to_owned()).await;
                     run_gather(|| "sqlite::memory:".to_owned()).await;
-                })
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-fn postgres_the_build_of_a_claim_and_its_read() {
-    std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(async {
-                    let Some((first, base, name)) = fresh_pg::fresh_pg().await else {
-                        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                        return;
-                    };
-                    let mut names = vec![name];
-                    let mut dsns = vec![first];
-                    for _ in 0..19 {
-                        let (d, _, n) = fresh_pg::fresh_pg().await.expect("db");
-                        dsns.push(d);
-                        names.push(n);
-                    }
-                    let _g = SERIAL.lock().await;
-                    let dsns = std::sync::Mutex::new(dsns);
-                    run(|| dsns.lock().unwrap().pop().expect("a database")).await;
-                    run_verdict(|| dsns.lock().unwrap().pop().expect("a database")).await;
-                    run_gather(|| dsns.lock().unwrap().pop().expect("a database")).await;
-                    for n in names {
-                        fresh_pg::drop_pg(&base, &n).await;
-                    }
                 })
         })
         .unwrap()

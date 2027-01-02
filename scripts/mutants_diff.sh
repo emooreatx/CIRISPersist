@@ -27,8 +27,7 @@
 #                             run is interrupted and the summary says
 #                             INCOMPLETE with what finished.
 #   MUTANTS_DIFF_FEATURES     extra cargo features (comma or space separated).
-#                             The default is .cargo/mutants.toml's `sqlite`; a
-#                             set with `postgres` runs via scripts/pg_test_db.sh.
+#                             The default is .cargo/mutants.toml's `sqlite`.
 #   MUTANTS_DIFF_JOBS         cargo-mutants -j (default 1; each job is a full
 #                             crate build — mind the RAM).
 set -uo pipefail
@@ -86,10 +85,8 @@ if [ ! -s "$out/scope.diff" ]; then
 fi
 
 feat_args=()
-pg=()
 if [ -n "${MUTANTS_DIFF_FEATURES:-}" ]; then
     feat_args=(--features "$(tr ' ' ',' <<<"$MUTANTS_DIFF_FEATURES")")
-    grep -qw postgres <<<"$MUTANTS_DIFF_FEATURES" && pg=(scripts/pg_test_db.sh --)
 fi
 sel=(--in-diff "$out/scope.diff" "${feat_args[@]}" "$@")
 
@@ -105,7 +102,7 @@ fi
 budget="${MUTANTS_DIFF_BUDGET_SECS:-3600}"
 t0=$(date +%s)
 CARGO_INCREMENTAL=1 timeout --signal=INT --kill-after=120 "$budget" \
-    "${pg[@]}" cargo mutants --test-tool nextest -j "${MUTANTS_DIFF_JOBS:-1}" --no-shuffle \
+    cargo mutants --test-tool nextest -j "${MUTANTS_DIFF_JOBS:-1}" --no-shuffle \
     --output "$out" "${sel[@]}" </dev/null >"$out/run.log" 2>&1
 rc=$?
 secs=$(( $(date +%s) - t0 ))

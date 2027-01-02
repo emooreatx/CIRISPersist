@@ -1307,6 +1307,14 @@ pub fn is_owner_binding_envelope(envelope: &serde_json::Value) -> bool {
             && !dim.is_some_and(is_agent_owner_binding_dimension))
 }
 
+/// v63.12.0 — an owner binding of any key: a node's ([`is_owner_binding_envelope`]) or an
+/// agent's with its own leaf. What both are: they name a key and its one owner, and confer
+/// nothing to act under.
+pub(crate) fn binds_a_key_to_its_owner(envelope: &serde_json::Value) -> bool {
+    is_owner_binding_envelope(envelope)
+        || envelope_dimension(envelope).is_some_and(is_agent_owner_binding_dimension)
+}
+
 /// v62.0.0 (BIND-1) — is `dimension` an agent owner binding's
 /// (`ownership:{relation}:agent:{version}`)?
 #[must_use]
@@ -5431,42 +5439,6 @@ pub fn sqlite_envelope_names_no_cohort_target(envelope_column: &str) -> String {
     format!("({})", arms.join(" AND "))
 }
 
-/// v50.0.0 (CIRISPersist#919) — the Postgres twin of
-/// [`sqlite_envelope_names_no_cohort_target`]: for every alias, the member is
-/// absent, not a JSON string, or empty; and no pointer-shaped object at a
-/// top-level member or an item of a top-level array carries a non-empty
-/// owner slot (`jsonb_each` + `jsonb_array_elements`, the scan's two
-/// positions exactly).
-#[must_use]
-pub fn postgres_envelope_names_no_cohort_target(envelope_column: &str) -> String {
-    let mut arms: Vec<String> = COHORT_TARGET_ENVELOPE_FIELDS
-        .iter()
-        .map(|f| {
-            format!(
-                "(COALESCE(jsonb_typeof({envelope_column}::jsonb -> '{f}'), '') <> 'string' \
-                 OR ({envelope_column}::jsonb ->> '{f}') = '')"
-            )
-        })
-        .collect();
-    arms.push(format!(
-        "NOT EXISTS (SELECT 1 FROM jsonb_each(CASE WHEN jsonb_typeof({envelope_column}::jsonb) \
-                                                  = 'object' \
-                                             THEN {envelope_column}::jsonb \
-                                             ELSE '{{}}'::jsonb END) top \
-         CROSS JOIN LATERAL (SELECT top.value AS v \
-                             UNION ALL \
-                             SELECT item FROM jsonb_array_elements( \
-                                 CASE WHEN jsonb_typeof(top.value) = 'array' \
-                                      THEN top.value ELSE '[]'::jsonb END) item) ptr \
-         WHERE jsonb_typeof(ptr.v) = 'object' \
-           AND jsonb_typeof(ptr.v -> 'content_sha256') = 'string' \
-           AND (ptr.v ->> 'content_sha256') ~ '^[0-9a-fA-F]{{64}}$' \
-           AND jsonb_typeof(ptr.v -> 'community_key_id') = 'string' \
-           AND (ptr.v ->> 'community_key_id') <> '')"
-    ));
-    format!("({})", arms.join(" AND "))
-}
-
 /// v8.7.1 (CIRISPersist#233, CEG §5.6.8.9) — the `role` tag marking a
 /// community/family member as a founder (the §5.6.8.9 open-vocab
 /// `founder` value). Founders are always in the community authority set
@@ -5791,63 +5763,6 @@ fn check_envelope_canonical_size(envelope: &serde_json::Value) -> Result<(), Err
         });
     }
     Ok(())
-}
-
-/// v13.2.0 (CIRISPersist#383) — run `body` against an **isolated, freshly-created
-/// postgres database** derived from `base_dsn`, then drop it. The v13.2.0
-/// canonical tests seed the accord family (A1/B1/C1) under their real key_ids
-/// with TEST hybrid keys to satisfy the strict-majority ADD gate; on the SHARED test db
-/// that squats the real anchor and breaks concurrent Engine-constructing pg
-/// tests. A throwaway db (`ciris_isol_<uuid>`) gives full pg coverage with zero
-/// shared-anchor pollution. `CREATE`/`DROP DATABASE` run over a bare admin
-/// connection (they cannot execute inside the pool's transactioned session);
-/// `DROP … WITH (FORCE)` terminates any lingering pool session.
-#[cfg(all(test, feature = "postgres"))]
-pub(crate) async fn run_in_isolated_pg_db<F, Fut>(base_dsn: &str, body: F)
-where
-    F: FnOnce(crate::store::postgres::PostgresBackend) -> Fut,
-    Fut: std::future::Future<Output = ()>,
-{
-    use crate::store::backend::Backend as _;
-    use crate::store::postgres::PostgresBackend;
-    use tokio_postgres::NoTls;
-
-    let (base, _cur_db) = base_dsn.rsplit_once('/').expect("dsn has a db path");
-    let db = format!("ciris_isol_{}", uuid::Uuid::new_v4().simple());
-    let admin_dsn = format!("{base}/postgres");
-    let temp_dsn = format!("{base}/{db}");
-
-    let (admin, conn) = tokio_postgres::connect(&admin_dsn, NoTls)
-        .await
-        .expect("admin connect");
-    let admin_task = tokio::spawn(conn);
-    admin
-        .execute(&format!("CREATE DATABASE {db}"), &[])
-        .await
-        .expect("create throwaway db");
-    drop(admin);
-    let _ = admin_task.await;
-
-    {
-        let backend = PostgresBackend::connect(&temp_dsn)
-            .await
-            .expect("connect throwaway db");
-        backend
-            .run_migrations()
-            .await
-            .expect("migrate throwaway db");
-        body(backend).await;
-    } // backend (pool) dropped → connections released
-
-    let (admin, conn) = tokio_postgres::connect(&admin_dsn, NoTls)
-        .await
-        .expect("admin reconnect");
-    let admin_task = tokio::spawn(conn);
-    let _ = admin
-        .execute(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"), &[])
-        .await;
-    drop(admin);
-    let _ = admin_task.await;
 }
 
 /// v62.0.0 (JSON-cut slice E4) — `canonical_gate_tests` (#372/#383/#513/

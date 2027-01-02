@@ -25,63 +25,6 @@
 
 use crate::scope::{BackendKind, CallerScope, ScopeParam};
 
-/// Rebase a Postgres scope fragment and box its params.
-///
-/// `bound_so_far` is the number of params already pushed onto the call
-/// site's `Vec<Box<dyn ToSql …>>` (i.e. the count of leading `$1..$n`
-/// already consumed). Returns the fragment with every `$k` rewritten to
-/// `$(k + bound_so_far)`, plus the boxed params in bind order. A `KeyList`
-/// is bound as a single `Vec<String>` (Postgres `= ANY($n)` array).
-#[cfg(feature = "postgres")]
-pub(crate) fn scope_predicate_pg(
-    scope: &CallerScope,
-    scope_col: &str,
-    target_col: &str,
-    bound_so_far: usize,
-) -> (
-    String,
-    Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>>,
-) {
-    scope_predicate_pg_with_dimension(scope, scope_col, target_col, None, None, bound_so_far)
-}
-
-/// v46.3.1 (PR #889 review) — the dimension-aware form for the attestation
-/// doors; see `cohort_scope_sql_predicate_with_dimension`.
-#[cfg(feature = "postgres")]
-pub(crate) fn scope_predicate_pg_with_dimension(
-    scope: &CallerScope,
-    scope_col: &str,
-    target_col: &str,
-    cohort_target_col: Option<&str>,
-    dimension_col: Option<&str>,
-    bound_so_far: usize,
-) -> (
-    String,
-    Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>>,
-) {
-    let (frag, params) = crate::scope::cohort_scope_sql_predicate_full(
-        BackendKind::Postgres,
-        scope_col,
-        target_col,
-        cohort_target_col,
-        dimension_col,
-        scope,
-    );
-    let frag = rebase_pg_placeholders(&frag, bound_so_far);
-    let boxed: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = params
-        .into_iter()
-        .map(|p| match p {
-            ScopeParam::Key(k) => {
-                Box::new(k) as Box<dyn tokio_postgres::types::ToSql + Sync + Send>
-            }
-            ScopeParam::KeyList(ks) => {
-                Box::new(ks) as Box<dyn tokio_postgres::types::ToSql + Sync + Send>
-            }
-        })
-        .collect();
-    (frag, boxed)
-}
-
 /// Rebase a SQLite scope fragment and lower its params to [`SqlValue`].
 ///
 /// `bound_so_far` is the count of leading numbered placeholders already
@@ -131,35 +74,6 @@ pub(crate) fn scope_predicate_sqlite_with_dimension(
     (frag, values)
 }
 
-/// Rewrite every `$k` in `frag` to `$(k + offset)`. Scans for `$`
-/// followed by ASCII digits; non-placeholder `$` (there are none in the
-/// predicate output) are left untouched.
-#[cfg(feature = "postgres")]
-fn rebase_pg_placeholders(frag: &str, offset: usize) -> String {
-    if offset == 0 {
-        return frag.to_string();
-    }
-    let bytes = frag.as_bytes();
-    let mut out = String::with_capacity(frag.len() + 4);
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            let n: usize = frag[i + 1..j].parse().expect("digits parse");
-            out.push('$');
-            out.push_str(&(n + offset).to_string());
-            i = j;
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
-        }
-    }
-    out
-}
-
 /// Rewrite each bare `?` in `frag` to `?(offset + k)` left-to-right
 /// (k = 1, 2, …). The predicate never emits numbered `?N`, so every `?`
 /// is anonymous and gets a fresh number.
@@ -194,39 +108,6 @@ pub(crate) fn and_compose(where_sql: &str, scope_frag: &str) -> String {
     } else {
         format!("{where_sql} AND {scope_frag}")
     }
-}
-
-/// v46.3.1 (PR #889 review, round three) — the local-tier gate, rebased
-/// onto a Postgres statement; see `scope::local_tier_sql_predicate`.
-#[cfg(feature = "postgres")]
-pub(crate) fn local_tier_predicate_pg(
-    scope: &CallerScope,
-    tier_col: &str,
-    attester_col: &str,
-    bound_so_far: usize,
-) -> (
-    String,
-    Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>>,
-) {
-    let (frag, params) = crate::scope::local_tier_sql_predicate(
-        BackendKind::Postgres,
-        tier_col,
-        attester_col,
-        scope,
-    );
-    let frag = rebase_pg_placeholders(&frag, bound_so_far);
-    let boxed = params
-        .into_iter()
-        .map(|p| match p {
-            ScopeParam::Key(k) => {
-                Box::new(k) as Box<dyn tokio_postgres::types::ToSql + Sync + Send>
-            }
-            ScopeParam::KeyList(ks) => {
-                Box::new(ks) as Box<dyn tokio_postgres::types::ToSql + Sync + Send>
-            }
-        })
-        .collect();
-    (frag, boxed)
 }
 
 /// v46.3.1 (PR #889 review, round three) — the local-tier gate, numbered
@@ -265,37 +146,6 @@ mod tests {
                 ["C1".to_string()],
             ),
         }
-    }
-
-    #[cfg(feature = "postgres")]
-    #[test]
-    fn pg_rebases_offset_onto_every_placeholder() {
-        // 3 filter params already bound → scope params start at $4.
-        let (frag, params) =
-            scope_predicate_pg(&auth_full(), "t.cohort_scope", "t.cohort_target_id", 3);
-        assert!(
-            frag.contains("t.cohort_target_id = ANY($4)"),
-            "self set → ANY($4) (v46.3.1): {frag}"
-        );
-        assert!(frag.contains("= ANY($5)"), "family array → $5: {frag}");
-        assert!(frag.contains("= ANY($6)"), "community array → $6: {frag}");
-        assert!(!frag.contains("$1"), "no original $1 remains: {frag}");
-        assert_eq!(params.len(), 3, "self-list + family-list + community-list");
-    }
-
-    #[cfg(feature = "postgres")]
-    #[test]
-    fn pg_zero_offset_is_identity() {
-        let (frag, _) = scope_predicate_pg(
-            &CallerScope::Unauthenticated,
-            "t.cohort_scope",
-            "t.cohort_target_id",
-            0,
-        );
-        assert_eq!(
-            frag,
-            "(t.cohort_scope IN ('species','biosphere','federation'))"
-        );
     }
 
     #[cfg(feature = "sqlite")]

@@ -48,8 +48,6 @@
 //! - **AV-54** — TEMPORAL_NEXT chain integrity: refuse to write a
 //!   TEMPORAL_NEXT edge whose source summary node doesn't exist.
 
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod service;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

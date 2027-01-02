@@ -6,10 +6,7 @@
 //! hold the node back), and name the same seats as `seats_in_force_for_node`.
 //!
 //! On sqlite, and on postgres when `CIRIS_PERSIST_TEST_PG_URL` is set.
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{accept_root, BindingScope, Pen};
@@ -213,33 +210,12 @@ async fn sqlite_the_hints_of_a_bundle_accepted_and_not_held() {
     accepted_not_held("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_the_hints_follow_the_bundle_the_node_accepted() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        return;
-    };
-    world(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_the_hints_of_a_bundle_accepted_and_not_held() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        return;
-    };
-    accepted_not_held(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 /// A directory that was never told which node it belongs to, with two bundles
 /// held: the host door's answer is an error that names the cause; told an
 /// earlier-form key id it reads at the anchor (printed).
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_directory_with_no_node_identity_and_two_bundles() {
-    use ciris_persist::federation::FederationDirectory;
     mock_root();
     let path =
         std::env::temp_dir().join(format!("hints_noid_{}.db", uuid::Uuid::new_v4().simple()));
@@ -250,22 +226,40 @@ async fn sqlite_a_directory_with_no_node_identity_and_two_bundles() {
     let v1 = bundle_v2();
     let v2 = later_v2(v1, &[1, 2, 3], &[11, 12, 13], &[1, 2]);
     import(&node, &v2).await;
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(_) = node.backend() {
+        let folder = format!("{}.ceg", path.display());
+        let b = ciris_persist::store::ceg::CegBackend::open(&folder);
+        let b = b.await.expect("a second handle");
+        without_a_node_identity(&b, |k| b.set_node_key_id(k)).await;
+        drop((b, node));
+        let _ = std::fs::remove_dir_all(&folder);
+        return;
+    }
     let b = ciris_persist::store::SqliteBackend::open(path.display().to_string())
         .await
         .expect("a second handle");
+    without_a_node_identity(&b, |k| b.set_node_key_id(k)).await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(feature = "sqlite")]
+async fn without_a_node_identity<D>(b: &D, tell: impl Fn(&str))
+where
+    D: ciris_persist::federation::FederationDirectory,
+{
     assert!(b.node_key_id().is_none());
-    let r = ciris_persist::federation::edition2::genesis::canonical_bootstrap_hints_of(&b).await;
+    let r = ciris_persist::federation::edition2::genesis::canonical_bootstrap_hints_of(b).await;
     eprintln!("NO-NODE-IDENTITY door result: {r:?}");
     let e = r.expect_err("several bundles and no node identity: no hints");
     assert!(
         e.to_string().contains("node_identity_unknown"),
         "the error names the cause: {e}"
     );
-    b.set_node_key_id("earlier-form-key-id");
-    let r = ciris_persist::federation::edition2::genesis::canonical_bootstrap_hints_of(&b).await;
+    tell("earlier-form-key-id");
+    let r = ciris_persist::federation::edition2::genesis::canonical_bootstrap_hints_of(b).await;
     eprintln!(
         "EARLIER-FORM door result: {:?}",
         r.map(|h| h.into_iter().map(|(i, _)| i).collect::<Vec<_>>())
     );
-    let _ = std::fs::remove_file(&path);
 }

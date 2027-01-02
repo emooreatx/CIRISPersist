@@ -189,7 +189,7 @@ LEGS="core cirisaudit secrets cirisgraph telemetry rest test-anchor"
 AXES="cirisaudit secrets cirisgraph telemetry"
 AXIS_KEYS=""
 for _a in $AXES; do
-    AXIS_KEYS="$AXIS_KEYS axis-${_a}-none axis-${_a}-sqlite axis-${_a}-pg"
+    AXIS_KEYS="$AXIS_KEYS axis-${_a}-none axis-${_a}-sqlite"
 done
 # v35.0.0 (CIRISPersist#669/#710) — `python` is the leg that runs the ARTIFACT
 # USERS INSTALL: a maturin dev-wheel built with the feature line DERIVED from
@@ -226,7 +226,6 @@ export RUSTFLAGS="$CI_RUSTFLAGS"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}"
 
 feature_csv() { ci_feature_csv "$1"; }
-needs_pg() { python3 scripts/ci_feature_matrix.py set "$1" | grep -qw postgres; }
 
 # The ONE place a leg's cargo invocation is spelled. `full` runs it,
 # `prebuild` runs it with `--no-run`, `fingerprint` prints it — so the units
@@ -667,7 +666,6 @@ run_bg pyo3sqlite cargo check --no-default-features --features "pyo3-sqlite sqli
 for _axis in $AXES; do
   run_bg "axis-${_axis}-none"   cargo check --all-targets --no-default-features --features "$_axis"
   run_bg "axis-${_axis}-sqlite" cargo check --all-targets --no-default-features --features "$_axis sqlite"
-  run_bg "axis-${_axis}-pg"     cargo check --all-targets --no-default-features --features "$_axis postgres"
 done
 wait
 # v32.0.0 (#694) — `dirdouble` and the axis sweep join the fast gates. They ran
@@ -728,21 +726,6 @@ if [ "$fast_fail" -ne 0 ] || [ "$fast_infra" -ne 0 ]; then
     echo "SCRIPT_EXIT=1"; exit 1
 fi
 
-# ── warm the postgres template SERIALLY (see note 2) ─────────────────────
-warm_template() {
-    echo
-    echo "=== warming the postgres template (serial, on purpose) ==="
-    local log="$LOG_DIR/template-warm.log" rc
-    scripts/pg_test_db.sh -- cargo nextest run --features postgres,sqlite \
-        -E 'test(hard_case_third_party_conferral_parity_postgres_607)' >"$log" 2>&1
-    rc=$?
-    echo "  template warm exit=$rc  (a red here is a real red — it ran a real test)"
-    if [ "$rc" -ne 0 ]; then
-        echo "STOPPED — template warm-up failed. Logs: $log"
-        tail -30 "$log"; echo "SCRIPT_EXIT=1"; exit 1
-    fi
-}
-
 # Both clippy invocations CI's lint job runs. Every tier calls this one
 # function, so `prebuild` warms exactly what `full` and `quick` check.
 # v53.1.2 — CI's lint job ALSO runs --all-features: it compiles the test-anchor
@@ -754,7 +737,8 @@ run_clippy() {
     lf="$(python3 scripts/ci_feature_matrix.py set lint)" || return 1
     [ -n "$lf" ] || { echo "EMPTY lint feature set" >&2; return 1; }
     cargo clippy --features "$lf" --all-targets -- -D warnings || return 1
-    cargo clippy --all-features --all-targets -- -D warnings
+    cargo clippy --features "$(python3 scripts/ci_feature_matrix.py set all)" --all-targets -- -D warnings || return 1
+    cargo clippy --features "$(python3 scripts/ci_feature_matrix.py set ceg)" --all-targets -- -D warnings
 }
 
 # v35.0.0 (#669/#710) — the artifact users install, tested. The feature line is
@@ -878,17 +862,11 @@ if [ "$MODE" != "full" ]; then
     CSV="$(feature_csv "$FOCUS_LEG")" || {
         echo "REFUSING: empty feature set for '$FOCUS_LEG' — a leg that tests nothing cannot pass." >&2
         echo "SCRIPT_EXIT=2"; exit 2; }
-    needs_pg "$FOCUS_LEG" && warm_template
-
     if [ -n "$FOCUS_FILTER" ]; then
         echo
         echo "=== targeted: $FOCUS_FILTER (fast feedback only — NOT the verdict) ==="
         FLOG="$LOG_DIR/focus-filter.log"
-        if needs_pg "$FOCUS_LEG"; then
-            scripts/pg_test_db.sh -- cargo nextest run --features "$CSV" -E "$FOCUS_FILTER" >"$FLOG" 2>&1
-        else
-            cargo nextest run --features "$CSV" -E "$FOCUS_FILTER" >"$FLOG" 2>&1
-        fi
+        cargo nextest run --features "$CSV" -E "$FOCUS_FILTER" >"$FLOG" 2>&1
         frc=$?
         NRUN="$(grep -oE '[0-9]+ tests run' "$FLOG" | tail -1 | tr -dc '0-9')"
         echo "  exit=$frc  ${NRUN:-0} tests matched"
@@ -905,12 +883,7 @@ if [ "$MODE" != "full" ]; then
     echo
     echo "=== $FOCUS_LEG — ENTIRE suite (this is the verdict) ==="
     LLOG="$LOG_DIR/$FOCUS_LEG.log"; T0=$(date +%s)
-    if needs_pg "$FOCUS_LEG"; then
-        scripts/pg_test_db.sh -- env NEXTEST_TEST_THREADS="$(ci_single_leg_threads)" \
-            cargo nextest run --features "$CSV" >"$LLOG" 2>&1
-    else
-        NEXTEST_TEST_THREADS="$(ci_single_leg_threads)" cargo nextest run --features "$CSV" >"$LLOG" 2>&1
-    fi
+    NEXTEST_TEST_THREADS="$(ci_single_leg_threads)" cargo nextest run --features "$CSV" >"$LLOG" 2>&1
     lrc=$?; T1=$(date +%s)
     echo "  exit=$lrc  $(( T1 - T0 ))s  $(grep -oE '[0-9]+ tests run: [0-9]+ passed' "$LLOG" | tail -1)"
     if [ "$lrc" -ne 0 ]; then
@@ -928,7 +901,6 @@ fi
 # ═════════════════════════════════════════════════════════════════════════
 # TIER: full
 # ═════════════════════════════════════════════════════════════════════════
-warm_template
 
 : > "$LOG_DIR/queue"
 # v35.0.0 (#669) — `python` queues FIRST: its release-profile wheel build is
@@ -958,11 +930,7 @@ run_job() {
             leg_cmd "$name" || {
                 echo "EMPTY or underivable feature set for '$name' — refusing to run a leg that tests nothing" >"$log"
                 echo 1 >"$LOG_DIR/$name.rc"; return; }
-            if [ "$name" != default ] && needs_pg "$name"; then
-                scripts/pg_test_db.sh -- env NEXTEST_TEST_THREADS="$PER_LANE" "${LEG_CMD[@]}" >"$log" 2>&1
-            else
-                NEXTEST_TEST_THREADS="$PER_LANE" "${LEG_CMD[@]}" >"$log" 2>&1
-            fi
+            NEXTEST_TEST_THREADS="$PER_LANE" "${LEG_CMD[@]}" >"$log" 2>&1
             ;;
     esac
     rc=$?; t1=$(date +%s)
