@@ -1,0 +1,2 @@
+--test files_in_public_rooms --test persons_in_rooms --success-output final
+not test(/postgres/)
