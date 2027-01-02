@@ -1894,6 +1894,48 @@ mod in_the_store {
         assert!(path.is_symlink());
     }
 
+    /// Ended at each step, of a file that no store knows, and of one that a store does: the same call goes on, and nothing is left, neither a file nor a pair.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deletion_goes_on_from_every_step() {
+        for is_known in [false, true] {
+            let mut cuts = 0;
+            loop {
+                let home = tempfile::tempdir().unwrap();
+                let (first, left) = (home.path().join("first"), home.path().join("left"));
+                with_a_file(&first, 60).await;
+                as_a_kill_leaves_it(&first, &left);
+                let (path, store) = (left.join("rooms.db"), left.join("store"));
+                if is_known {
+                    drop(open(&on_ceg(&store).await, &path).await);
+                }
+                let ended = a_child(&left)
+                    .env("CIRIS_SEALED_DELETE", "1")
+                    .env("CIRIS_MOVE_DIES_AT", (cuts + 1).to_string())
+                    .output()
+                    .unwrap();
+                if ended.status.success() {
+                    break;
+                }
+                cuts += 1;
+                assert!(cuts < 60, "it does not come to its end");
+                let engine = on_ceg(&store).await;
+                let done = engine.delete_mls_state(&path).await;
+                assert!(done.is_ok(), "{is_known}, step {cuts}: {done:?}");
+                let files = bytes_in(&left);
+                assert!(
+                    files.is_empty(),
+                    "{is_known}, step {cuts}: {:?}",
+                    files.keys()
+                );
+                let t = ceg(&engine).for_tests();
+                assert!(t.fact_keys("SEALED_PAIRS").await.unwrap().is_empty());
+                assert!(all(&open(&engine, &path).await).await.is_empty());
+            }
+            println!("{cuts} steps, known: {is_known}");
+            assert!(cuts >= if is_known { 7 } else { 12 }, "{cuts}");
+        }
+    }
+
     /// Pairs whose record is lost: one store of them goes with a path that none is known for, and with several nobody can say which, so they stay and are counted.
     #[tokio::test(flavor = "multi_thread")]
     async fn pairs_without_a_record_go_or_are_counted() {

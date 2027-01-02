@@ -98,7 +98,7 @@
 //! and the sealed bytes are the same in both.
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[cfg(feature = "ceg")]
@@ -1013,6 +1013,12 @@ fn tables_in(file: &Path) -> rusqlite::Result<(i64, Option<[u8; 32]>)> {
     Ok((others, c.query_row(mark, [], |r| r.get(0)).ok()))
 }
 
+/// A place where a test can end the process.
+fn step(_name: &'static str) {
+    #[cfg(feature = "ceg")]
+    crate::store::moving::sealed::step(_name);
+}
+
 /// Write zeros over this file and delete it. Whether it was there. What says that it is ours goes last, so that a file which is half done is known ([`looks_like`]).
 fn wiped(file: &Path) -> std::io::Result<bool> {
     use std::io::{Read as _, Seek as _, SeekFrom};
@@ -1028,10 +1034,12 @@ fn wiped(file: &Path) -> std::io::Result<bool> {
             open.seek(SeekFrom::Start(from))?;
             std::io::copy(&mut std::io::repeat(0).take(to - from), &mut open)?;
             open.sync_all()?;
+            step("a part of a file is zeros");
         }
     }
     drop(open);
     std::fs::remove_file(file)?;
+    step("a file is gone");
     Ok(true)
 }
 

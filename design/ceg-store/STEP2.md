@@ -382,7 +382,7 @@ changes. With the old master back they open, also beside a new one: each stays u
 damaged is `KVError::AuthFailure`, and this store's news names it. Where facts were lost, "no such pair" may be wrong, and that is counted as `sealed_pair` and `sealed_pairs`.
 Where nobody can tell whether a path had a store (its record is lost or cannot be read, or both folders have moved), the open is the error `sealed_store_unsure` and not an
 empty store, and it is counted as `sealed_store`. **A store ends only by the host's word**, `Engine::delete_mls_state(path)`, which needs no key: the pairs in one commit, and the
-SQLite file with what is beside it. The hardware's seed is run with a stand-in, not with hardware.
+SQLite file with what is beside it, if it is one of ours. What a host does with each error of it and of the open is in `SEALED.md`. The hardware's seed is run with a stand-in, not with hardware.
 
 **A node starts also where a whole log is lost** (`begin_lost_anew` is on). The store sets the files of that log aside in its folder and begins it anew.
 `Signal::LogLost` and `News::logs_lost` say which log, which files, and what it means: with the statements every erasure is forgotten, so an erased
