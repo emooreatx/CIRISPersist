@@ -1,0 +1,2 @@
+--test tables_correlations --test tables_deferrals --test tables_graph
+test(/by_chance/)
