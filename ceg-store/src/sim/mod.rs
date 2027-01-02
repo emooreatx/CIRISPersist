@@ -15,10 +15,16 @@
 //! - After a failed sync what was waiting for it may never arrive, and **a later sync that succeeds does not
 //!   bring it back**, as on Linux. The running process still reads it.
 //!
+//! [`SimFiles::f2fs`] is a disk with the faults of the kernel's f2fs in it, and the sync that is a way round them: `files/f2fs.rs`.
+//!
 //! Not modelled: a drive that lies about a sync, a sector torn in itself, and the entries of folders in
 //! folders (a file's entry is safe with its own folder's; `files/system.rs` tests the chain above it).
 use crate::{
-    files::{check_name, Durability, File, Files},
+    files::{
+        can_be_in, check_folder, check_name,
+        f2fs::{Settled, Steps},
+        Durability, File, Files,
+    },
     Error, Result,
 };
 use std::{
@@ -78,8 +84,29 @@ pub(crate) enum Op {
     SyncFailed {
         file: usize,
     },
+    /// On f2fs: the file's time is set.
+    Touch {
+        file: usize,
+    },
+    /// On f2fs: what every fsync so far has written is safe now.
+    Checkpoint,
     /// It failed and changed nothing.
     Nothing,
+}
+
+/// A disk of f2fs, and what of the way round its faults is left out, for the tests that it is needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum F2fs {
+    /// A sync as `files/f2fs.rs` has it.
+    WayRound,
+    /// A sync is an fsync and nothing else.
+    FsyncAlone,
+    /// No checkpoint behind the fsync.
+    NoCheckpoint,
+    /// None before it, for a file that may have outgrown its inode.
+    NotSettled,
+    /// The file's time is not set.
+    NotTouched,
 }
 
 #[derive(Default)]
@@ -94,12 +121,17 @@ struct State {
     free: Option<u64>,
     faults: Vec<(u64, Fault)>,
     flips: Vec<(u64, u64)>,
+    /// Faults that came, and flipped bits that were read.
+    struck: u64,
+    /// Bytes with a bit flipped on the disk that nobody has read yet: file and place.
+    unread: Vec<(usize, usize)>,
     /// Folders with an entry that is not safe: its sync failed, or the process was killed before it. With
     /// `by_file` the files whose sync failed when they were made.
     failed: BTreeSet<Arc<str>>,
     deletes_safe: bool,
     entries_unsafe: bool,
     by_file: bool,
+    f2fs: Option<F2fs>,
     /// With `by_file`: the files that were there and were opened with `create`.
     relied_on: BTreeSet<usize>,
 }
@@ -115,6 +147,8 @@ pub struct SimFiles {
 pub struct SimFile {
     files: SimFiles,
     file: usize,
+    /// For f2fs.
+    settled: Settled,
 }
 
 fn folder_of(name: &str) -> &str {
@@ -145,7 +179,9 @@ impl State {
     /// Is a fault of this kind due? It waits for the first operation it can happen to.
     fn due(&mut self, fault: Fault) -> bool {
         let i = self.faults.iter().position(|f| f.0 <= self.count && f.1 == fault);
-        i.map(|i| self.faults.remove(i)).is_some()
+        let is = i.map(|i| self.faults.remove(i)).is_some();
+        self.struck += u64::from(is);
+        is
     }
 
     /// Take room for `more` bytes; how many there is room for.
@@ -231,12 +267,25 @@ impl SimFiles {
         let mut s = self.state();
         let Some(&file) = s.names.get(name) else { return false };
         let content = Arc::make_mut(&mut s.contents[file]);
-        content.get_mut(at as usize).map(|b| *b ^= 1 << (bit % 8)).is_some()
+        let Some(b) = content.get_mut(at as usize) else { return false };
+        let was = *b;
+        *b ^= 1 << (bit % 8);
+        let is = *b != was;
+        if is {
+            s.unread.push((file, at as usize));
+        }
+        true
     }
 
     /// How many bytes are free. `None`: no end to it.
     pub fn set_free(&self, bytes: Option<u64>) {
         self.state().free = bytes;
+    }
+
+    /// How many faults came to an operation, and how many flipped bits were read, whether the read flipped them or the disk had them so.
+    /// A fault that was asked for and never came is none, and neither is a bit on the disk that no read came to.
+    pub fn struck(&self) -> u64 {
+        self.state().struck
     }
 
     /// Take back every fault, and the full disk.
@@ -256,6 +305,18 @@ impl SimFiles {
     /// `create`; without, it is given as it is ([`Files`]). A deleted file may always be back.
     pub fn names_by_file(self) -> Self {
         self.state().by_file = true;
+        self
+    }
+
+    /// A disk with these faults of f2fs, by the numbers in `files/f2fs.rs`:
+    ///
+    /// - What only an fsync has written may be gone again until the next checkpoint (1, 2): what was added to the file, not what was written over.
+    /// - While a file is fsynced that was confirmed below 4096 bytes and is longer now, those bytes may turn to zeros, unless there was a checkpoint
+    ///   since it grew (3).
+    /// - A length that grew to a multiple of 4096 within a block is not written, if the file's time was not set (4). In the kernel that needs two
+    ///   changes in one tick of the clock. Here it is always so.
+    pub fn f2fs(self, how: F2fs) -> Self {
+        self.state().f2fs = Some(how);
         self
     }
 
@@ -286,7 +347,8 @@ impl SimFiles {
                 Op::Write { file, .. } | Op::Truncate { file, .. } | Op::Sync { file } | Op::SyncFailed { file } => {
                     names.get(*file).copied()
                 }
-                Op::SyncFolder { .. } | Op::Nothing => None,
+                Op::Touch { file } => names.get(*file).copied(),
+                Op::SyncFolder { .. } | Op::Checkpoint | Op::Nothing => None,
             };
             touched.extend(name.filter(|_| operations.contains(&n)).map(|name| (n, name.to_owned())));
         }
@@ -301,7 +363,7 @@ impl SimFiles {
     /// What was done so far, to cut the power in.
     pub fn record(&self) -> Record {
         let s = self.state();
-        Record { start: self.start.clone(), ops: s.ops.clone(), by_file: s.by_file }
+        Record { start: self.start.clone(), ops: s.ops.clone(), by_file: s.by_file, f2fs: s.f2fs }
     }
 
     /// What a process reads now, safe or not: what is left when the process dies and the system does not.
@@ -320,7 +382,7 @@ impl Record {
     pub fn killed(&self, after: usize) -> SimFiles {
         let files = SimFiles::from_disk((*self.start).clone(), true);
         let mut s = files.state();
-        s.by_file = self.by_file;
+        (s.by_file, s.f2fs) = (self.by_file, self.f2fs);
         for op in &self.ops[..after] {
             match op {
                 Op::Make { name, file } => {
@@ -331,7 +393,12 @@ impl Record {
                 Op::Delete { name } => _ = s.names.remove(name),
                 Op::Write { file, at, bytes } => put(Arc::make_mut(&mut s.contents[*file]), *at, bytes),
                 Op::Truncate { file, len } => Arc::make_mut(&mut s.contents[*file]).resize(*len, 0),
-                Op::SyncFolder { .. } | Op::Sync { .. } | Op::SyncFailed { .. } | Op::Nothing => {}
+                Op::SyncFolder { .. }
+                | Op::Sync { .. }
+                | Op::SyncFailed { .. }
+                | Op::Touch { .. }
+                | Op::Checkpoint
+                | Op::Nothing => {}
             }
             match op {
                 Op::Make { name, .. } if !self.by_file => _ = s.failed.insert(folder_of(name).into()),
@@ -352,6 +419,7 @@ impl Files for SimFiles {
         check_name(name)?;
         let mut s = self.state();
         let folder = folder_of(name);
+        let was_there = s.names.contains_key(name);
         let file = match s.names.get(name) {
             Some(file) => {
                 let file = *file;
@@ -392,7 +460,7 @@ impl Files for SimFiles {
                 file
             }
         };
-        Ok(Some(SimFile { files: self.clone(), file }))
+        Ok(Some(SimFile { files: self.clone(), file, settled: Settled::new(!was_there) }))
     }
 
     fn delete(&self, name: &str) -> Result<()> {
@@ -406,6 +474,21 @@ impl Files for SimFiles {
             true => s.sync_folder(folder_of(name)),
             false => Ok(()),
         }
+    }
+
+    fn names(&self, folder: &str) -> Result<Option<Vec<String>>> {
+        check_folder(folder)?;
+        let s = self.state();
+        if s.names.contains_key(folder) {
+            return Err(failed("a file was asked for the names in it"));
+        }
+        let within = |name: &Arc<str>| {
+            let rest = if folder.is_empty() { name } else { name.strip_prefix(folder)?.strip_prefix('/')? };
+            let name = rest.split('/').next()?;
+            can_be_in(folder, name).then(|| name.to_owned())
+        };
+        let names: BTreeSet<String> = s.names.keys().filter_map(within).collect();
+        Ok(Some(names.into_iter().collect()))
     }
 
     fn free_space(&self) -> Result<Option<u64>> {
@@ -426,11 +509,19 @@ impl File for SimFile {
         buf[..n].copy_from_slice(&content[from..from + n]);
         if n > 0 {
             let read = s.reads;
-            for (_, bit) in s.flips.iter().filter(|f| f.0 == read) {
+            let bits: Vec<u64> = s.flips.iter().filter(|f| f.0 == read).map(|f| f.1).collect();
+            for bit in bits {
                 let bit = (bit % (n as u64 * 8)) as usize;
                 buf[bit / 8] ^= 1 << (bit % 8);
+                s.struck += 1;
             }
             s.reads += 1;
+            if !s.unread.is_empty() {
+                let file = self.file;
+                let before = s.unread.len();
+                s.unread.retain(|(f, at)| *f != file || !(from..from + n).contains(at));
+                s.struck += (before - s.unread.len()) as u64;
+            }
         }
         Ok(n)
     }
@@ -469,13 +560,11 @@ impl File for SimFile {
     }
 
     fn sync(&self) -> Result<()> {
-        let mut s = self.files.state();
-        if s.due(Fault::Sync) {
-            s.record(Op::SyncFailed { file: self.file });
-            return Err(failed("a sync failed"));
+        let how = self.files.state().f2fs;
+        match how {
+            None | Some(F2fs::FsyncAlone) => self.fsync(),
+            Some(without) => self.settled.sync(&OnF2fs { file: self, without }),
         }
-        s.record(Op::Sync { file: self.file });
-        Ok(())
     }
 
     fn truncate(&self, len: u64) -> Result<()> {
@@ -495,5 +584,60 @@ impl File for SimFile {
 
     fn size(&self) -> Result<u64> {
         Ok(self.files.state().contents[self.file].len() as u64)
+    }
+}
+
+impl SimFile {
+    fn fsync(&self) -> Result<()> {
+        let mut s = self.files.state();
+        if s.due(Fault::Sync) {
+            s.record(Op::SyncFailed { file: self.file });
+            return Err(failed("a sync failed"));
+        }
+        s.record(Op::Sync { file: self.file });
+        Ok(())
+    }
+}
+
+/// The steps of a sync on f2fs, without one of them.
+struct OnF2fs<'a> {
+    file: &'a SimFile,
+    without: F2fs,
+}
+
+impl Steps for OnF2fs<'_> {
+    fn size(&self) -> Result<u64> {
+        self.file.size()
+    }
+
+    fn touch(&self) -> Result<()> {
+        if self.without != F2fs::NotTouched {
+            self.file.files.state().record(Op::Touch { file: self.file.file });
+        }
+        Ok(())
+    }
+
+    fn fsync(&self) -> Result<()> {
+        self.file.fsync()
+    }
+
+    fn checkpoint(&self) -> Result<()> {
+        if self.without == F2fs::NoCheckpoint {
+            return Ok(());
+        }
+        let mut s = self.file.files.state();
+        if s.due(Fault::Sync) {
+            s.record(Op::Nothing);
+            return Err(failed("a checkpoint failed"));
+        }
+        s.record(Op::Checkpoint);
+        Ok(())
+    }
+
+    fn settle(&self) -> Result<()> {
+        match self.without {
+            F2fs::NotSettled => Ok(()),
+            _ => self.checkpoint(),
+        }
     }
 }
