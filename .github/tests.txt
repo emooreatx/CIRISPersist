@@ -1,0 +1,2 @@
+--lib --no-capture
+test(which_mistakes_are_seen)
