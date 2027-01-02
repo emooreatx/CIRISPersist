@@ -1,0 +1,157 @@
+diff --git a/src/ask/seats.rs b/src/ask/seats.rs
+index 9eb120ee1..07718a9d8 100644
+--- a/src/ask/seats.rs
++++ b/src/ask/seats.rs
+@@ -3233,152 +3233,9 @@ fn present_pass(
+     for id in &order {
+         out.push(done[id].clone());
+     }
+-    withdrawals_of_occurrences(&mut out, law, errors, raw);
+     Ok(out)
+ }
+ 
+-const WHAT_WITHDRAWAL_ANSWERED: &str =
+-    "an assent to an occurrence has a withdrawal of that occurrence in its own past";
+-
+-/// A withdrawal of an `identity:occurrence` ends where it is placed, never a
+-/// seat. Where the occurrence stands as a landed or an unchanged roster
+-/// change, read without any such withdrawal, the withdrawal is presented as
+-/// no seat act and names no target; its id and every row it names stay. An
+-/// occurrence that is still open keeps its withdrawal as a proposer's.
+-///
+-/// An interim reading: it is removed when the kernel reads these withdrawals.
+-///
+-/// A withdrawal that cannot be read is recorded in `errors` under its row, and
+-/// read as a stand-in for its row of `raw`.
+-fn withdrawals_of_occurrences(
+-    out: &mut [PRow],
+-    law: &SeatLaw,
+-    errors: &mut BTreeMap<RowId, AskError>,
+-    raw: &BTreeMap<RowId, PRow>,
+-) {
+-    let occurrences: BTreeMap<RowId, usize> = out
+-        .iter()
+-        .enumerate()
+-        .filter(|(_, r)| fam(r, P_OCCURRENCE))
+-        .map(|(i, r)| (r.id, i))
+-        .collect();
+-    // Only the key that signed the proposal can withdraw it: a withdrawal
+-    // signed by another is a row of no seat act.
+-    let mut ws: Vec<usize> = Vec::new();
+-    for i in 0..out.len() {
+-        if out[i].seat.kind != SeatKind::Withdraw {
+-            continue;
+-        }
+-        let Some(t) = out[i].seat.target else {
+-            continue;
+-        };
+-        let Some(&ti) = occurrences.get(&t) else {
+-            continue;
+-        };
+-        let proposer = &out[ti].voices;
+-        if out[i]
+-            .voices
+-            .iter()
+-            .any(|v| proposer.iter().any(|p| p.key == v.key))
+-        {
+-            ws.push(i);
+-        } else {
+-            out[i].seat.kind = SeatKind::Other;
+-            out[i].seat.target = None;
+-        }
+-    }
+-    if ws.is_empty() {
+-        return;
+-    }
+-    let mut variant = out.to_vec();
+-    for &i in &ws {
+-        variant[i].seat.kind = SeatKind::Other;
+-        variant[i].seat.target = None;
+-    }
+-    type Verdict = Result<(bool, Vec<RowId>), AskError>;
+-    let verdicts: Vec<Verdict> = with_concluded(&variant, law, |c, spec| {
+-        // the same for everyone: the planner's and delivery's reading
+-        let live: BTreeMap<Obj<RowId, Key>, BTreeSet<Key>> =
+-            seats_of(c, law, spec, Reader::Everyone, |seats, _| {
+-                seats.recs().iter().fold(
+-                    BTreeMap::<Obj<RowId, Key>, BTreeSet<Key>>::new(),
+-                    |mut m, l| {
+-                        m.entry(l.obj.clone()).or_default().insert(l.k.clone());
+-                        m
+-                    },
+-                )
+-            });
+-        ws.iter()
+-            .map(|&i| -> Verdict {
+-                let Some(t) = out[i].seat.target else {
+-                    return Ok((false, Vec::new()));
+-                };
+-                let Some(ti) = c.g.idx(&t) else {
+-                    return Ok((false, Vec::new()));
+-                };
+-                let roster = out[occurrences[&t]]
+-                    .seat
+-                    .obj
+-                    .as_ref()
+-                    .and_then(|o| live.get(o));
+-                let is_live =
+-                    |r: &PRow| roster.is_some_and(|m| r.voices.iter().any(|v| m.contains(&v.key)));
+-                if !is_live(&out[i]) {
+-                    return Ok((true, Vec::new()));
+-                }
+-                if !matches!(
+-                    seat::quorum_standing(c, law, spec, None, ti),
+-                    seat::Quorum::Landed | seat::Quorum::NoChange
+-                ) {
+-                    return Ok((false, Vec::new()));
+-                }
+-                let mut neutral: Vec<RowId> = Vec::new();
+-                if let Some(wi) = c.g.idx(&out[i].id) {
+-                    for k in 0..c.g.len() {
+-                        let a = c.g.row(k);
+-                        if a.seat.kind == SeatKind::Answer
+-                            && a.seat.answers == Some(t)
+-                            && c.g.in_past(wi, k)
+-                        {
+-                            if is_live(a) {
+-                                // The assent is the row that cannot be read, so the
+-                                // addition stays open: nobody is let in by it.
+-                                return Err(AskError::UndecidedAt {
+-                                    what: WHAT_WITHDRAWAL_ANSWERED,
+-                                    row: a.id,
+-                                });
+-                            }
+-                            neutral.push(a.id);
+-                        }
+-                    }
+-                }
+-                Ok((true, neutral))
+-            })
+-            .collect::<Vec<Verdict>>()
+-    });
+-    for (&i, verdict) in ws.iter().zip(verdicts) {
+-        let (end, neutral) = match verdict {
+-            Ok(v) => v,
+-            Err(e) => {
+-                let id = error_row(&e).unwrap_or(out[i].id);
+-                errors.entry(id).or_insert(e);
+-                if let Some(r) = out.iter_mut().find(|r| r.id == id) {
+-                    *r = stand_in(&raw[&id]);
+-                }
+-                continue;
+-            }
+-        };
+-        if end {
+-            out[i].seat.kind = SeatKind::Other;
+-            out[i].seat.target = None;
+-            for r in out.iter_mut().filter(|r| neutral.contains(&r.id)) {
+-                r.seat.kind = SeatKind::Other;
+-                r.seat.answers = None;
+-            }
+-        }
+-    }
+-}
+-
+ // ---------------------------------------------------------------------------
+ // CONCLUDE
+ // ---------------------------------------------------------------------------

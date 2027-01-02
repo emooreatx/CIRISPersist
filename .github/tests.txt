@@ -1,0 +1,2 @@
+fn#--test ask_occurrence_withdrawals|not test(/postgres/)
+gather#--test removal_closes_the_room|not test(/postgres/)
