@@ -5,6 +5,995 @@ All notable changes to ciris-persist, newest first. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). A rule persist
 enforces cites the CIRIS Constitution section it implements, as "(CC 4.2.6)".
 
+## [63.12.0] - unreleased
+
+**Summary.** A sealed master key of the secrets store is no longer replaced without a word when
+its seed is gone, and a host can tell a key that is lost from one that it cannot reach just now.
+The owner binding of an agent can be written with its own leaf. Behind the feature `ceg` there is
+a store of our own in the place of SQLite, to try and not yet to use. There is no migration.
+
+What a host acts on:
+- **The feature `ceg` is new, and off** (CIRISPersist#1389). With it an engine opens the new store
+  at `ceg:///<folder>`. A build without it has none of it, and SQLite stays what every host uses.
+  What the new store does not do answers "not yet" by name. What a host is told when something
+  is wrong with it, and what it can do then, is in `design/ceg-store/STEP2.md`. With the
+  feature on, a `match` over `BackendDispatch`, `AuditDispatch` or `EngineMaintenance` has one arm
+  more.
+  One limit of it: receipts that were merged into a held statement and are lost together with the index
+  are not missed by the store, and the statement is served as it first came, at its first place. The
+  same receipts from a peer mend it (`design/ceg-store/step2/ROWS.md`, section 13).
+- **A host can name no backend any more, and can change over while it is still on SQLite**
+  (CIRISPersist#1389). New doors of the Engine take the place of `sqlite_backend()`,
+  `postgres_backend()` and a `match` over `backend()`: `certificates()`,
+  `service_token_revocations()` and `graph()` give a `WaCertService`, a
+  `ServiceTokenRevocationService` and a `GraphService` of their own type; `EngineMaintenance` is a
+  `MaintenanceService` and `AuditDispatch` an `AuditService`; `list_trace_summaries`,
+  `count_traces`, `get_trace_summary` and `trace_events_page` read the traces;
+  `content_encryption_pubkeys()` gives the public halves of the node's content keys; and
+  `set_node_key_id` tells the backend which key is the node's. `has_blobs` looks at a blob and
+  marks none as used, on every backend, and `blob` and `cut_withdrawn_file_blob` are as before.
+  The new store keeps the certificates and the revoked service tokens as SQLite does, and its
+  `list_keys_by_identity_type` and `blob_cohort_scope` answer. Where each place of CIRISServer
+  0.7.13 goes is in `design/ceg-store/HOSTS.md`. With the feature `ceg` a host may also meet
+  `BlobError::ContentKeyMissing`, `KVError::ContentKeyMissing` and
+  `KVError::ContentMasterMadeAnew`.
+- **`secrets_get_service_stats` has a new member, `master_key`**: `usable`,
+  `sealed_not_reachable`, `sealed_seed_missing`, `gone_with_the_process`, `none` or `unknown`.
+  Where it is `sealed_not_reachable`, the key is sealed by the TPM, the Keystore or the Secure
+  Enclave and this process has no access to it: wait, and change nothing. It opens at the next
+  start that has access. A host that empties the store then, or rotates the master key, loses
+  what it could have had back. Only `gone_with_the_process` says that nothing brings it back.
+- **Never move or empty the folder `keyring` below `CIRIS_DATA_DIR`.** The seed of every sealed
+  key is there. Every release until now made a new seed where it was gone: the store then had
+  another master key, all that was stored did not open any more, and what came after did. From
+  this release on the key does not open then (`sealed_seed_missing`), and with the folder all is
+  back. A store that got a second seed that way keeps it.
+- **A host that gives such a store up** forgets what is in it, then calls
+  `secrets_rotate_master_key` and `secrets_reencrypt_all`. A migration to a sealed key makes a new
+  seed after that, and not before. Where the node's content master is sealed by the same seed it
+  makes none then either: the files that are kept under it need the old one.
+- **`ask::produce::owner_binding_of_agent` is new** (CC 2.6.1.4): the owner's statement that an
+  agent is theirs, with the leaf `ownership:responsible_party:agent:v1` and no `scope`. Every
+  reader here reads both leaves, and an agent that was bound with the node's leaf stays bound. Do
+  not write it while a host that has to take it runs a release before this one: its
+  `submit_owner_binding` refuses it, and its other reads are right.
+
+- **`ResultObservation::response` is optional** (CC 2.6.1.4, CIRISConstitution#334). Give `None`
+  for a call from which nothing came back, with no `further_evidence`: the row then states no
+  response and cites nothing. Until now it stated the digest of no bytes there. An `answered` row
+  needs one. An `endpoint` with a query, or of more than 2048 bytes, is refused. `evidence_refs`
+  is a sequence: the response first, then the further evidence as it was given.
+
+- **A member's node gives another member the list of devices that a row is read through**
+  (CC 3.3.6.4). `Engine::list_owed(person, peer)` answers on a node of anybody who is in a family,
+  a room or a community with that person and with the peer, for the rows that the person signed
+  there. Until now only the person's own nodes gave it, so what a member's second device had
+  written stayed unread for good at whoever had not got the list before those nodes were gone. A
+  host that asks for what `lists_missing_here` names can ask the nodes of the other members too.
+- **`ask::produce::accept_invitation`: pass the records of who accepts.** `own_records` is what
+  `ask::seats::own_first_records` answers for the key that the room will seat (`pen.iss`). The
+  text of 63.11.0 said "for the key that signs". That is the same but for an agent that accepts
+  with a further key: only the records of its first key say that the place is an agent's.
+- **`ask::seats::restart_pending` answers a `Restarted`**: the draft in `draft`, and in `counted`
+  what `counted_cites` answers for the room. Who is in `left_out` is not named by the new row, and
+  until now nothing said so.
+
+### Fixed
+- **One ended key no longer stops the whole upkeep.** Keys that ended 180 days ago are deleted.
+  Where another line still named one of them, its foreign key refused that, for this one and for
+  all the others, at every call from then on. Such a key is kept now, and the others go.
+- **An agent's key that was ended twice.** Whether what it signed afterwards counts was answered by
+  the end with the lesser id. Where that one waited for a row the answer waited too, though the
+  other end said no for good. One end that says no is enough now.
+- **A halt stands though the disk takes no record of it.** Since 63.11.0 the rows that count are
+  written down before the latch. Where the disk gave an error for such a record, the latch was not
+  written either. An error of the record holds nothing up now.
+- **What an end of a key or of a seat holds good, where the newest row is a file** (CC 2.7.3,
+  CC 3.1.3.2). `trusted_through_of` and `room_tips_of` name what stands behind such a row beside
+  it: a file goes whole when it is withdrawn, and whoever comes later could not read on through
+  it. What they held good was then not the same at everyone. A file in the middle of somebody's
+  messages is passed as before.
+- **What a key signs under a person's name in a room that has seated it as an agent's is kept, and
+  it is nobody's** (CC 4.5.4, CC 2.7.3). 63.11.0 refused it where the row that seats the key was
+  held, and kept it where that came later. So two nodes held different rows, and a row that names
+  such a one waited at the node that had refused it. It is read as before: as no word of that
+  person.
+- After a restart the first `recall_secret` or `retrieve_secret` could not read what is stored
+  under a sealed key, unless another call had opened that key before. `reencrypt_all` and
+  `migrate_to_hardware_key` told every such row as failed for the same reason, and changed nothing.
+- The content master and the master of the secrets come from one seed. Neither is made from a
+  new one any more where the other is in use.
+
+- The line "signer initialised" says where the key that was opened is. It said
+  `hardware_backed = true` on every machine that has a TPM, also for a key in a file.
+
+### Added
+- `engine::host_doors`: `Engine::certificates`, `service_token_revocations`, `graph`,
+  `list_trace_summaries`, `count_traces`, `get_trace_summary`, `trace_events_page`,
+  `content_encryption_pubkeys` and `set_node_key_id`; the types `EngineCertificates`,
+  `EngineServiceTokenRevocations` and `EngineGraph`; `MaintenanceService for EngineMaintenance`
+  and `AuditService for AuditDispatch`.
+- `SecretsServiceStats::master_key` and `MasterKeyState`.
+- `types::owner_binding::DIMENSION_OF_AGENT`. `submit_owner_binding` and
+  `check_owner_binding_statement` take a binding with it, and refuse a `scope` on it.
+  `group_serve::delivered_keys` names the bound key of either binding.
+
+## [63.11.0] - 2027-01-01
+
+**Summary.** What a key says of itself takes back nothing that was decided before it said so.
+A member whose key later signs a record that calls it an agent's or a node's keeps their seat,
+the votes they gave stand, and the room's count still removes them (CIRISConstitution#335,
+CIRISKernel 0.18.0). A report by somebody who was removed from a room, or left it, no longer
+removes an item for want of an answer. There is no migration. The pins are CIRISVerify 27.4.1
+and CIRISKernel 0.18.0; the rules are CIRISConstitution `v1.0-rc24`.
+
+What a host acts on:
+- **Update.** In every release before this one, a member with a changed app could sign one
+  record of their own key and by that undo the votes they had given: whoever they had let in
+  dropped out of the room, and whoever they had put out was back and got the next key. Nor did
+  a removal by the room's count end their seat any more. A room where that was done reads as
+  its rows were meant from the first start of this release on. Nothing has to be repaired or
+  sent again.
+- **`ask::produce::accept_invitation` takes `own_records`.** Pass what
+  `ask::seats::own_first_records` answers for the key that signs. The place that the key is
+  given is then read as what it says of itself there. It is an error where an agent's every first
+  record names another row: have the key sign one that names none.
+- **`ask::produce::ResignRefs` has changed.** In an open room the head of the signer's device
+  list is optional now: pass what `ask::seats::voice_to_name` answers. An agent's key is on no
+  list, and could not leave such a room. A person's list is placed at `self`, and the others
+  get it afterwards, from a node of that person. A resignation that named it waited until then,
+  and they went on counting whoever had left. Let the person's first key sign it where you have
+  it: one that another device signs needs the list all the same. `voice_cites` is `cites`, and a
+  private room's has it too.
+- **Name the open reports of somebody who goes, where they are to go on**: in the removal
+  (`Change::voice_entries`, beside what `counted_cites` gives) or in the resignation (`cites`).
+  `ask::moderation::reports_to_name` gives them. A report that the row does not name asks
+  nobody any more. **Name none that it has in `left_out`**, and report the item anew. That is a
+  report of a small file above all: its row goes whole when it is withdrawn or taken down, and
+  whoever is let in after that could never read the room.
+- **`CountedCites` says more, and `counted_cites` can leave out a resignation.** One that stands on
+  a row the others never get, or on one that goes whole when it is withdrawn, is in `left_out`:
+  whoever left by it is counted on, and a removal by the room's count ends that. One in
+  `on_a_list` is named in `cites` all the same. It names the list of devices of whoever left, or
+  another device of theirs signed it, and the others get that list from that person's own nodes
+  alone. A member who never got it waits for the change that names it: where none of those nodes
+  comes back, make the change without it.
+- **`ask::moderation::new_report_names` answers a `CountedCites`.** What the report names is in
+  `cites`. In `left_out` is what it cannot name: a decision there answers the new report as well,
+  and whoever left by a resignation there has a vote on it.
+- **An agent that an earlier release let into an open room** or a household has a place whose
+  rows do not name its record. It is told from the records of its key that are held, and only
+  while each of them calls it an agent's or a node's. Whoever runs the agent can change that by
+  signing another: it is a member then, also where one moderator had put it out alone. Where
+  you do not trust them with it, remove the agent by the room's full count and let it in again.
+  (A removal by one moderator alone ends with that moderator's duty as well, unless another
+  moderator has signed a receipt of it: CC 4.5.13.)
+- **Take an agent's or a node's key off a person's list of devices before you update**, and put
+  none on. Up to 63.10.1 such a key was none of the person's, whatever the list said. It is
+  their device from now on where the row that added it does not name the key's own record. In a
+  room that has seated it as an agent it speaks for itself alone: a row that it signs there
+  under the person's name is refused, also after its seat has ended.
+- **Found a room without an agent, and admit the agent then.** A founding record that lists an
+  agent's key and does not name its record seats it as a person, with a vote, and up to 63.10.1
+  it had none. `Engine::state_community_founding` names the record. Where you call
+  `ask::produce::found_room` yourself, put what `ask::seats::a_machines_first_records` gives into
+  `Founding::cites`.
+- **Ask for `WrapTo::roster_heads` anew** where you keep them: they name the yes of another
+  device as well, where it came in a row of its own.
+- **`present::seat::PersistCut` has no `held_records` any more**, and
+  `present::seat::is_key_record` is gone. Only a host that asks the Kernel itself used them.
+- **The first reads after the update take longer**: every held statement is proven once more.
+
+### Fixed
+- **What a key is, is read where it is given a place** (CC 2.4.1.1, CC 2.6.1.7, CC 8.3.4): an
+  agent's or a node's by its own word in the past of the row that gives the place, and by no
+  word that came later. The same for a key on a person's list and for the first key of a list.
+- **What a device signed for its person stays proven** when that device was taken off the list
+  and says afterwards that it is an agent's.
+- **A key that a room has seated as an agent's or a node's is that machine's there** (CC 4.5.4):
+  its votes, its answers and what it writes are not taken for those of a person whose list
+  has the key. When it resigns, its own seat ends and nobody else's, also where the room had
+  removed it before.
+- **A withdrawal stands** when the key that signed it, or the agent whose row its owner took
+  back, says later that it is a person's, an agent's or a node's. (A key that calls itself an
+  affiliation's still has no say over rows about it, also over those it withdrew before.)
+- **The next change of a list names every first record of it that is held.**
+- **A row that one node alone can read stalls no room** (CC 2.6.1.8). A counted row names the
+  resignations that are held, and a report what was decided before it. One that stands on a row
+  that the other members are never given is left out now. Whoever left could have given such a
+  row to one member alone, and the next change that this member signed waited at every other
+  node for good. (With the list of their devices they still can, see `on_a_list` above.)
+- **A person's own binding that names a private room changes nothing there** (CC 3.1.3.2). Since
+  63.10.1 `ask::seats::node_member` could answer `Waiting` for it.
+- **A report by somebody whose seat has ended** (CC 3.3.4, CC 4.5.13; CIRISPersist#1404) opens no
+  window where neither the row that ended the seat nor the report names the other. Votes that
+  members gave on it are counted as before, and nothing is removed on it. What had gone before
+  their leaving counted here stays gone.
+- **A vote on a report counts on when its voter leaves the room** (CC 4.5.13). Where they
+  resigned it was dropped, since 63.1.0, and an item that they had voted to keep went when
+  the window closed. The same for a report of theirs that the resignation names. Whoever had
+  left before a report was made has no vote on it: a new report names the resignations that are
+  held (CC 3.3.4), and `new_report_names` gives them with the rest.
+- **A device let in by a yes in a row of its own reads the rooms it is in**
+  (CIRISPersist#1395). It was told to need a new key with every write.
+- **A halt of the accord stands though this node's note of it is lost or cannot be read**
+  (CC 4.2.1.1), also where the holder who signed it has no seat any more. That was so for a halt
+  that a host handed in; one that came from another node was forgotten in that case. The same for
+  a confirmation or a resumption that was counted.
+- A Postgres test of the quarantine runs twice on one database (CIRISPersist#1405).
+
+## [63.10.1] - 2026-12-31
+
+**Summary.** A node stands in an open room again through the member that bound it there.
+63.10.0 answered `NotMember` for each such node, so a call in an open room or a household
+reached nobody. There is no migration, and the pins are those of 63.10.0.
+
+What a host acts on:
+- **Take this release where you ask `ask::seats::node_member` about a room whose members are
+  persons.** Private rooms answer as in 63.10.0.
+- **`Through` rests on the node's one owner there.** A node that two people have bound is
+  nobody's, as in every other reading of an owner; up to 63.9.0 the first binding found was
+  the answer. The owner's binding has to be placed in that room: a general one gives the node
+  no place in it, and does no harm beside it.
+
+### Fixed
+- **How a node stands in an open room** (CC 3.1.3.2): by the live binding that a member placed
+  in the room with a key of their own, the first one or another on their list. 63.10.0 read
+  the bindings of room keys alone, and an open room has none. A binding that was taken back,
+  one signed by a key that is off its person's list, and one by somebody who is no member give
+  a node no place, as in a private room.
+
+## [63.10.0] - 2026-12-31
+
+**Summary.** A row that names something nobody has no longer stops a room, a person's
+device list, a room's encrypted groups or what is asked about a node for everybody, nor
+holds a takedown or a quarantine back. A host can take a file's bytes as they arrive and
+serve them in parts. A node that is asked who sits in a room works it out again only when a
+row came that can change the answer. The store's functions that nothing called are gone,
+and with them two settings that have done nothing since 62.0.0. There is no migration. The
+pins are CIRISVerify 27.4.1 and CIRISKernel 0.17.0; the rules are CIRISConstitution
+`v1.0-rc24`.
+
+What a host acts on:
+- **Go on with a room while a change in it waits.** `concluded_room`, and everything read
+  over it, answers `Waiting` for the founding row and for a row you asked for by id, and for
+  no other. What a member signed and cannot be read yet is in `ask::seats::rows_left_out`
+  (new), with the rows it waits for; a change of the members is in `pending_of` as before.
+  Fetch what they name. Until then a removal has done nothing: that member still gets the
+  room's next key. You may put off a mint while the end of a member is among them. An entry
+  that waits for no row is one the rules have no reading for yet; there is nothing to fetch.
+- **Read `undecided` of `rooms_out` by room as well.** A room that cannot be told is listed
+  with its own id there. Before, one such room answered for all of them with an error.
+- **Offer the bytes of a file in steps**: `Engine::begin_blob` with the file row, the
+  SHA-256 of the blob and its length, then `write`, then `finish`. It takes a file kept
+  as one blob, and each chunk of a large one; a large file's manifest stays with
+  `put_file_manifest`. What it answers, and what to do then, is in
+  `design/ceg-store/EDGE_DOORS.md`. Nothing changes for a host that calls none of this.
+- **Bound the receivers yourself**: how many are open, and for how long. Each keeps in
+  memory what has come of its blob, at most the store's cap for one blob
+  (`inline_bytes_cap`, 1 MiB unless set). Drop them all before the store is to close.
+- **Ask the gate before you serve by `blob_range`** (`may_offer_file_blob` for a large
+  file, as for a whole blob). It reads by the blob's id alone and does not know whom it
+  is for, nor that a file is taken down.
+- **Ask no more for a file that is `TakenDown` or `Withdrawn`** (`NotKept`): both are
+  final. `owed_files` lists the row again where a takedown is reversed.
+- **Take the arm `BlobError::HashMatchedKnownBad` out of a match.** Persist screens no
+  bytes, and has screened none since 62.0.0. A check of pictures belongs in the app of
+  the person who posts, before a file is cut into pieces and sealed.
+- **Move your own pin of CIRISVerify to 27.4.1 with this release**, if you use its crates:
+  two versions of them in one build do not share their types.
+- **Every held statement is proved once more, when it is first read** after the update,
+  since the reader of the proofs is a new one; then the proof is kept.
+- **A store of your own** drops its versions of the functions that are gone. The three new
+  ones (`edition2_rows_behind`, `chunk_manifest`, `holds_blob`) have a default. Write a
+  stub (`purge_drop_tombstoned_row`) only of a row that goes, in the same transaction,
+  and never delete one: the kept readings rest on it.
+- `Counters` has three new fields, `seat_ends_gone`, `seat_ends_many` and `seat_ends_far`,
+  and `TakedownReading` has `lift_waits`: what a takedown's end waits for.
+
+### Added
+- **A blob in steps** (`engine::piece_doors`; CIRISPersist#1389): `Engine::begin_blob` and
+  `BlobReceiver`. It says before a byte is sent what is sure: that the blob is here
+  already, that the file does not name it, that it has another length, that the file is
+  withdrawn or taken down, or that its manifest is not here yet. Nothing is kept before
+  every check has passed, and those are the checks of `put_file_bytes` and
+  `put_file_chunk`.
+- **A part of a blob**: `Engine::blob_range`, by the blob's id.
+- **Three reads and a cut that a host had to ask of the backend itself**:
+  `Engine::inline_bytes_cap`, `blob`, `has_blobs` and `cut_withdrawn_file_blob`.
+- **`ask::produce::result_observation` drafts the record of what a node's adapter was
+  answered** (`observation:result:{kind}:v1`, `kind` being `llm`, `search` or `http`;
+  CC 3.1.9.4, CIRISPersist#1362). Give it the call's fingerprint, the adapter's digest,
+  the endpoint's label, the `{digest, size}` of what was sent and received, and
+  `answered`, `refused` or `failed`. Sign the draft with the node's key and land it with
+  `put_edition2_statement`. Three things are the caller's:
+  - **Compute the digests over a form in which each secret stands as its reference.**
+    Persist sees digests alone and cannot tell.
+  - For a node that has an owner, pass the binding that `Engine::trace_owner_heads`
+    answers as `head`.
+  - Place it wider than `self` only where the node's owner chose so.
+  The bytes themselves need not be held here, and persist does not hold them under the row.
+
+### Changed
+- **What a node has worked out about its rooms and people stands until a row comes that can
+  change it** (CIRISPersist#1389). Before, any row that a seat can rest on ended all of it:
+  a room founded elsewhere had every other room worked out again. The answers are the same.
+- **A member's newest rows in a room** (`room_tips_of`, `room_tips_before`) are read over
+  the rows that are kept in memory. Asked again, no row is read from the store.
+- **A question that only asks whether bytes are held writes nothing**: the gates for a chunk,
+  `owed_files`, `file_holdings`, `has_blobs`, `build_blobs_missing` and `build_blobs_held`.
+  They wait for no writer, and no writer waits for them. `access_count` and
+  `last_accessed_at` move only where bytes are given out, stored or cut.
+
+### Removed
+- **126 functions of the two store traits that nothing called**, with their SQL
+  (`design/ceg-store/step5/UNCALLED.md` names each). No table and no migration is touched.
+- **Two settings without an effect** (CIRISPersist#1411): the matcher for known-abuse
+  pictures (`set_perceptual_hash_matcher`, `PerceptualHashMatcher`), which nothing asked
+  since 62.0.0, and `Engine::community_dek_set_retain_past_epochs`, whose number nothing
+  read since then. Nothing deletes a room's old content today.
+- **The store for sealed symbols** (`put_scope_blob`, `get_scope_blob`), which nothing
+  called: what kept it from growing went with the 126. Its table stays.
+
+### Fixed
+- **One row stopped a reading for everybody, for good.** The door keeps every row with a
+  valid signature, and a row waits for the rows it names. In every release so far a room, a
+  person's device list or a room's MLS state could wait with such a row, or fail on one that
+  the rules cannot express. So a stranger, somebody who had been put out, or a member could
+  stop them with one or two rows. Now only the row waits. The reading goes on over the rows
+  whose past is whole and that can be read, whoever signed the others, and says what a member
+  signed that is missing in it (the Kernel's ruling for a room's members in 62.0.3, now for
+  every row). One thing is still waited for: a member's own row in an encrypted group, since
+  whoever goes on beside it splits the group.
+- **A takedown that the members lifted went on** (CC 4.5.13): the item stayed withheld, and
+  its bytes were destroyed at the end of the window. It is given again now, and a quarantine
+  ends in the same way.
+- **An objection that names a missing row stops no takedown and no quarantine.** The act
+  stands at once, as CC 4.5.13 has it. While a member's objection cannot be read, nothing is
+  destroyed; one of somebody who has left is not waited for, and a basis that destroys on
+  receipt waits for none.
+- **A report or a vote by somebody without a seat no longer keeps an item `Undecided`.**
+- **Nor does anybody stop what is asked about a node**: who owns it, which keys it is linked
+  to, whom it refuses, what it and its owner consent to, and what it may send. One row about
+  somebody else's node could do that, half a binding among them. A device that was put off
+  its owner's list cannot do it either.
+- **A grant moves nothing while whoever may take it back has done so in a row that waits.**
+  `consent_may_send` names both rows in `waiting`.
+- **Somebody who leaves a room is given nothing more in it, also when they had been taken in
+  twice at once.** Their resignation says of neither seat that it is given up, so it had left
+  the whole room unread.
+- **A key has one list in one reading**: in a private room the list that it began there,
+  everywhere else the list of a person's devices. Before, all lists of a key were read
+  together, so a key that had been taken off one list was back with another that it began
+  itself, for any room. What the first key of a voice signs of other rooms changes nothing
+  for the voice's other keys.
+- **A key's later first record changes nothing for the list it is off** (Kernel 0.16.4),
+  whichever of the two has the lesser id. A first room key that calls itself an agent's
+  after it was taken off stays off as well.
+- **What a person's other devices write stays proven when their first one says that it is a
+  machine's** (CIRISVerify 27.4.1), also one that was taken off their list. In 63.8.0 and
+  63.9.0 a node that held such a word could no longer prove what the others wrote, and
+  nobody read it there. A statement that is answered with `machine_key_under_person` is held
+  now, like one whose key is not known to be its issuer's yet: a row that comes later can
+  settle it. Before, it was refused and lost.
+- **A member keeps their place in a room when their first key, taken off their list, says of
+  itself that it is a machine's** (CC 8.3.4; Kernel 0.17.0). A person is named by their first
+  key, in a private room by their first key there. Such a record took the member's seat and
+  their duties, and they were in no count; a room that they had founded alone was left with
+  nobody. Now the record takes none of this from them, in every room and in a room's
+  encrypted groups.
+- **What a removed key signs afterwards is not made good by a record of its own that names
+  it.** As it read them, Persist put the records of an owner's key into the past of the
+  owner's bindings, a later one and all that it names included. Where a removal holds such a
+  binding good, it then held the later act good as well. A record is put there now only if it
+  names nothing but earlier records.
+- **A room key that founded a person's voice and then says that it is an agent's stops
+  nobody.** It left the whole room unread. Now it is in no count, by its own word, and the
+  room is read on. That is an interim; the rule for the voice's other keys is asked of the
+  Constitution.
+- **Whose word a withdrawal is, is asked in the room of the row it takes back**, and not
+  where its signer placed it. One that waits for a row is waited for only where a key signed
+  it that is, now, a key of somebody who may take that row back.
+- **`node_member` asks whose a node is in a room by the one reading of that** (CC 3.1.3.2),
+  which what a node is given rests on too. It took the word of any binding placed there.
+- **The steps of a device's removal say who objected**, also where the objection names a row
+  that is not here yet: `device_removal_next` answers `Objected` where it could only wait.
+- **A node's key that a person's list names is no device of theirs** (CC 2.6.1.7; Kernel
+  0.16.3): nothing that goes to the person's keys goes to it, and it is in no count.
+- **A node that cannot write still says that the accord is halted.** On a full disk
+  `halt_in_force` answered with an error, because it could not note the time it had counted.
+- **A stub is written only of a row that goes** (`purge_drop_tombstoned_row`). One was
+  written also for a row that was not held, and no count of changes told of it.
+
+## [63.9.0] - 2026-12-29
+
+**Back the store up before the first open: the upgrade is one-way.** Migration V320
+runs at the first open.
+
+**Summary.** The members of a community choose their moderator, and can take the duty
+back. A community that has none is locked until they have chosen. What a report, a
+moderator and a vote do to an item is one reading now, the same on every node. Two
+devices are enough to go on when a person's first one is lost, and a room's next key is
+due exactly when somebody who may no longer read got the last one. The pins are
+CIRISVerify 27.4.0 and CIRISKernel 0.16.2; the rules are CIRISConstitution
+`v1.0-rc24`.
+
+What a host acts on:
+- **A community with no moderator is locked** (CC 4.5.4, CC 4.5.13): nobody is taken in
+  or removed, and nothing else is counted, until somebody holds `moderate` again.
+  Everything held stays readable. A room its founder founded alone has a moderator, its
+  founder. One founded by several that names nobody is locked from its founding, whenever
+  that was, **so name a holder of `moderate` when you found one, a chat of two included**.
+  `ask::elections::room_election` says whether a room is locked, since which rows, and
+  which election its members can hold. Families are never locked.
+- **A post into a locked room is still taken**, though CC 4.5.13 has a holder's door refuse
+  it: the chats of two that exist without a moderator would fall silent until both people
+  have an app that can elect. That comes with a later release. Offer no post there yourself.
+- **Offer the election while the room is locked** (`ask::elections`): each member ranks
+  up to three (`ballot`) or declines (`decline`), and the winner accepts (`acceptance`).
+  `election_now` says who has voted, who has won so far and what the acceptance names.
+  Offer the acceptance to nobody whose own band is minor. **For now an election ends when
+  every member has voted.** The rows that close it after a day, and that pass over a
+  winner who does not answer (`window_held`, `window_landed`), are written here, but
+  CIRISVerify 27.4.0 refuses them at the door.
+- **A moderator leaves the duty and stays a member with `lay_down`; the members take it
+  from one with `duty_seat_end`** (more than two thirds of them, or the majority of the
+  other duty holders).
+  Both rows name in `stands` what the moderator kept and withheld and what of it is to go
+  on (`acts_of_holder`). What the row does not name falls with the duty (CC 4.5.13), and
+  so with a resignation from the room, or a removal. A reported item they had kept or
+  withheld then goes behind the consent gate until another moderator decides on it, and is
+  not removed. One that nobody reported is shown again.
+- **A moderator keeps a reported item with `ask::moderation::moderator_keep`.** Any other
+  ballot of theirs is a member's vote.
+- **`withholds_ended` is `new_report_names`.** A new report of an item names all it
+  answers, so that it is a new matter: the withholds that ended, where the ballots of
+  the earlier reports landed, and a moderator's keep.
+- **Mint a room key under `RoomGrants::mint_as`**, not under the voice's name. It is the
+  voice's name while that key is live in the room, and else this device's own. A room
+  can so hold several keys of one name and epoch: keep each, and try each to open.
+  **Grant a new mint to every key `grantable_all` names, the minter's own among them**:
+  that row shows who made it.
+- **`put_accord_row`, `halt_in_force` and `checkpoint_fuse` are called as before.** What
+  `HaltInForce::latch` holds is persist's own record now (`HaltNotes`); one that an
+  earlier release stored carries over with its times. A host that called
+  `halt::put_invocation` itself passes no roster any more. A host need not call
+  `checkpoint_fuse`: `halt_in_force` counts the fuse and writes it down every ten seconds.
+- **A takedown counts for the rows of its own room** (CC 4.5.3). A notice takes down
+  a message as well as a file: it names the row and any digest the row commits to
+  (the digest of a file, or of a message's words; for a large file the digest of its
+  name). From the moment the notice is held and in force, the row gives nobody
+  anything it commits to, the node's own screen included, and nothing is taken in for
+  it (`purge_tombstoned`). `TakedownReport::kept_for` and
+  `TakedownFinalized::kept_for` name the rows of other rooms this node still keeps the
+  same bytes for: tell the owner of the node.
+- **`ask::moderation::members_action_tombstone` takes no digest any more**: what an
+  undefended report takes down is read off the reported row, and is that row's alone.
+  The same file in another row of the room stays there; a notice takes down both. The
+  answer names the `item` and the `records` marked.
+- **`takedown_sweep` finishes what was stopped**: a takedown that destroys on receipt and
+  was marked, but not carried out, goes on with the next sweep. One notice that fails
+  stops no other; it is in `skipped` with the word `takedown_failed`.
+- **The gates for a file's bytes have two more answers**: `taken_down`, and `wait_row`
+  while the takedown can still be reversed.
+- **End an owner binding kept at `self` with `claim_withdraw`.**
+  `revoke_owner_binding` refuses `GrantPlacement::SelfScope`: a key revocation goes to
+  everybody who holds the key's record, so it told them whose node it was.
+- `ask::takedown::execute`, `finalize` and `sweep` are called through `Engine`
+  (`takedown_tombstone`, `purge_finalize`, `takedown_sweep`).
+
+### Added
+
+- **The election of a moderator, the recall and the lay-down** (CC 4.5.13, CC 3.1.4):
+  `ask::elections`. An election is named by what every node holds, the room and its
+  latest seating rows; nothing opens or closes one.
+- **`BundleTerms::further_prev`**: a trust-root bundle that joins two others.
+
+### Changed
+
+- **What becomes of a reported item** (CC 4.5.4, CC 8.3.4; Kernel 0.15) is one reading
+  over all its reports: a keep, a count or a withhold that answers one answers the others
+  too, except one made after it was seen. An item leaves for good only on a report nobody
+  answered and nobody voted on. Votes that were cast and carried nothing hide it, and
+  never remove it. What the members lifted stays behind the consent gate, whatever
+  becomes of the withhold later. A report its reporter took back asks nobody any more; a
+  keep or a vote given on it stands. And a withhold over a change of the room this node
+  does not hold yet makes the item wait: it is neither shown nor removed meanwhile.
+- **`FlagReading::by_member`** is new: whether the signer held a member's seat at the head
+  the flag names.
+- **A room's next key is due where somebody got the last one who may not have it now**
+  (CC 4.4.3.10, CC 4.4.3.22), read from who got it, and from nothing else.
+- **The trust root and its halts are the Kernel's to read** (CC 2.6.1.11, CC 4.2.1.1;
+  #1398). At a join that names a void bundle the holders are those the join states. While
+  two bundles stand side by side, a holder only one of them seats stops the agents too,
+  and a row that confirms or ends a halt counts where a majority at each signed it.
+  A holder whose key a later bundle moves is the same holder. Gone are
+  `halt::roster_in_force`, `GenesisInForce::halt_roster` and
+  `ask::root::in_force_with_halts`, which nobody called.
+- **An agent's or a node's key can become no owner, founder or voter** by a later record
+  of its own (Kernel 0.15).
+- **A device that was taken off a list and comes back under its old key** may not count in a
+  room's encrypted group where another device had to agree to its return (Kernel 0.16). It
+  counted at the nodes that held that agreement, and felled the group's change at the
+  others. What such a device has to name is not settled yet; under a new key it is a new
+  device.
+- **A peer is offered the rows of a room's encrypted group before the chat**
+  (`FEED_CLASSES`: `mls:*` in the class of membership; #1400). They came last, so a call
+  waited behind every message a device had missed.
+
+### Fixed
+
+- **What is done to an item of a room is done in that room, by its members** (CC 4.5.13,
+  CC 2.7.5). Anybody can found a room and moderate it. A withhold signed there on another
+  room's message hid the message from everybody, and nobody could lift it. And a report
+  by somebody who was never a member opened a window: two days later the message read as
+  removed, unless a member had voted. The first is in every release since 63.4.0, the
+  second since 62.0.3.
+- **What stops the agents waits for no row of the node's own owner** (CC 4.2.1.1). While
+  two trust-root bundles were held and a row about the node's owner was not there yet, a
+  halt was not taken in. A confirmation of a halt counts on the time it came at, also
+  where nobody had asked since the halt: one that came after its fuse had run could make
+  a lapsed halt stand again. And a halt has latched before a later bundle replaces its
+  holder, or the holder revokes their key, asked for or not.
+- **One holder's halt ends with its fuse on every host** (CC 4.2.1.1). After a restart the
+  time was counted only once a host asked `checkpoint_fuse`, and two processes that share
+  one store and took turns never counted any. Each counts on its own clock now, and the
+  longer count stands. Neither loses what the other wrote.
+- **A vote, a report or a keep signed on a device counts after the device is gone** (CC
+  2.7.5). The only vote on a reported item could so be passed over, and the item was removed.
+- **A room's key ends with the device that made it** (CC 4.4.3.22). A device makes one in
+  the name of its voice, and no row says that it has the key itself. Once it was off, a
+  grant of that key to somebody's new device made it read as good again. And what such a
+  device writes afterwards uses up no numbers: `RoomGrants::newest_by_rows` passes over one
+  that is a million above the others.
+- **A room can be read after somebody who was given a duty has left it** (CC 3.3.4). Once a
+  member whom a moderator had named, or the members had elected, resigned from the room, no
+  node could read it any more. No released app names a second moderator.
+- **A message costs a node no new reading of who is who.** For every row that arrived,
+  the room, each peer's person, that person's keys and devices and the owner of each of
+  their nodes were gathered from the store again: some sixty times for one message in a
+  chat of two, and more in a store with many strangers' rows. A phone that came back
+  after a few days was busy with that for minutes, and a call did not come up meanwhile.
+  Such a reading is kept now until a row comes that can change it. A message, a key grant
+  or a report cannot. `Counters::seat_sets_shared` counts the readings answered so, beside
+  `seat_gathers`.
+- **A trust-root bundle that joins several is taken in** (CC 2.6.1.11; #1398). A node
+  waited for ever for the further ones it names, held or not. No such bundle exists yet.
+- **A key list goes on after a one-day change** (CC 3.3.6.4). No change that names the
+  landing of an earlier one was read, so after one device had been taken off alone no
+  further one came off and none could join.
+- **A takedown misses nothing of its row and reaches no other room** (CC 4.5.3, CC
+  4.5.13; #1393). A notice on a chat message did not count at all. A file's name
+  stayed on disk after its bytes were destroyed. And the mark was kept by the file's
+  digest alone, so somebody could post another room's file in a room of their own,
+  take it down there, and have it destroyed in both. All of this holds for an
+  undefended report and for the root's purge of a row as well. The bytes go once no
+  row this node keeps has them. The node's own screen no longer
+  shows the bytes of a small file that is taken down. No released app offered takedowns.
+- **A person goes on when their first device is taken off** (CC 3.3.6.4, CC 5.2;
+  #1396). A person is named by their first key, and a private room's voice by its
+  first room key, also when that key is off the list. Until now a node in a private
+  room received for that name alone: once the first key was off, the nodes of the
+  person's other devices were given nothing more that others wrote there. A vote or an
+  objection of theirs reached nobody, in any room. And a node that presented the
+  removed key as its own was still given the rows that name the person; it could open
+  none of them.
+- **An owner binding that only its author signed, and that the author then ended,
+  makes no reading wait** (CC 3.2; #1303). The node has no owner by it, and the
+  author's other nodes are theirs.
+- **A device that was started over can be handed to another one again**
+  (`Engine::owner_binding_set`): where its earlier owner binding had been ended, the rows
+  to hand over were found in no order for about every second device, and none were given.
+- **The same large public file can be posted twice** (#1394): its list of pieces is
+  kept for each posting.
+- **A node's own screen shows a row with that row's own words**
+  (`Engine::row_payload_opened`), as a peer is given them since 63.8.0. A row that
+  states the digest of somebody else's was shown with theirs.
+
+### Corrected
+
+- 63.8.0's notes say that the others in a private room are not told when a device takes
+  back its request to remove a key. They are. Only once that key was taken off by a
+  later request is the old withdrawal no longer passed on to somebody who did not have
+  it.
+
+## [63.8.0] - 2026-12-28
+
+**Back the store up before the first open: the upgrade is one-way.** Migrations
+V318 and V319 run at the first open, and a store that 63.8.0 has opened does not
+open in an earlier version.
+
+**Summary.** An agent can run in several places, each with its own store and its
+own key, and keep one memory (CIRISAgent#840). The agent's owner adds a key for
+each further place, and what that key signs counts as the agent's. The nodes and
+edges the agent keeps, and records of the host's own, are sealed rows at the
+agent's `self`: they come to every place it runs in as what a person keeps at
+`self` comes to their devices, and the owner reads them on their own devices. An
+agent in one place works as before.
+
+**It also closes holes. Since 62.0.3 somebody with a changed app could read or
+delete words and files that were not theirs, or stop others from reading a room
+at all. And a device that was taken off its person's list could go on reading what
+was written in their rooms. See Security below, and update every node.**
+
+Each constitutional halt pauses a node by itself: none is lost behind another, and
+no later row takes one back. This release also carries all of 63.7.0, which was
+not published by itself; its section is below. The pins are CIRISVerify 27.4.0 and
+CIRISKernel 0.12.3.
+
+What a host acts on:
+- **The update can pause agents once, for up to the halt fuse (24 hours unless the
+  charter states another).** Each constitutional halt latches by itself now (CC
+  4.2.1.1). A node that holds a row of an earlier halt pauses for it once after the
+  update, also where that halt is long over: earlier versions kept no record that
+  tells. It does not where it holds a counted resumption that names that halt, so
+  the holders can sign one before nodes update. A node that never held a halt row
+  notices nothing. Drills and notices pause nobody.
+- **The owner adds a key of the agent's with `ask::agent_keys::add`**: the owner
+  signs the draft, the added key its own statement of it (`further_voice`). Once,
+  the same call with the agent's first key states that key's content keys. A key
+  without them reads nothing another place writes; `AgentSync::keyless` counts
+  those.
+- **Write what the agent keeps with `Engine::agent_graph_put_node`,
+  `agent_graph_put_edge` and `agent_graph_forget_node`.** What the `cirisgraph_*`
+  methods write stays on its node. On `Conflict` the node has changed, here or in
+  another place: read it and put it again.
+- **Call `agent_graph_sync`**: with `full` at start, without it when rows came in
+  or every few seconds, and again at once while it says `more`. `nodes` are those
+  it wrote or deleted, also where it counts something as `failed`: read again
+  what you keep of them, for no later call names them. `agent` says whose
+  records these are: the first time there is one, and when it is another than
+  before, put every node and edge the agent keeps again. That is the move of an
+  existing graph. In a place whose key was added later, nothing it wrote before
+  stands against what the agent says; what the agent has nothing of is added.
+  Nor does what a place did between the end of its key and the day it was added
+  again, when it was an agent of its own.
+- **A home may start again with an empty store and its key**: after a factory
+  reset, or to leave PostgreSQL. Put its nodes as ever. Once the owner has stated
+  the content keys of the new store (`agent_keys::add`), it reads again what it
+  wrote before.
+- **Another owner is handed none of what the agent kept** (CC 6.1.5.3). The next
+  `agent_graph_sync` takes it out of the graph and drops its keys and names;
+  `of_another_owner` says how much, and `nodes` which. Drop what you keep of it
+  elsewhere. Nothing is withdrawn: the former owner's nodes keep
+  what they have, and this one sends them no more of it. The sealed rows stay in
+  this store and are not opened.
+  Where the same person binds the agent anew it keeps everything. **The agent's
+  profile goes with it** (CC 3.3.6): a record whose content is an amendment that a
+  counted link of its `identity_amendment` chain names by digest. So keep each
+  applied amendment as a record of its own (`agent_record_put`), with exactly the
+  bytes that were approved.
+- **The owner reads what their agent keeps, on their own devices**:
+  `Engine::owner_agent_records`, `owner_agent_record_read` and
+  `owner_agent_record_withdraw`. They need the device's content keys stated on its
+  `identity:occurrence` row, as for the person's own files. `sealed` counts the
+  versions held that have no key here yet: the agent gives it with its next sync.
+- **An agent needs its owner on record** before it writes records or gets a second
+  key: an owner binding of the AGENT's key, not only of its node's. Without one
+  `not_ready` says `agent_without_owner` and the graph works as before.
+- **Moving an existing graph takes time**: each node and edge is a signed row of its
+  own. Do it in the background, in small portions, with the second key added first.
+  Two processes that each moved the graph before that come right too, and the
+  second withdraws what it wrote.
+- **Two processes on one database** have a key each, so they are two agents on one
+  graph until the owner adds one key to the other. Neither undoes what the other
+  did, and what one forgets the other forgets with its next sync. Only as one
+  agent do they have one set of records.
+- **Wake the mesh on `agent_rows_written()`** (a `watch` receiver) if you run one:
+  a row written straight to the store waits for the mesh's next pass.
+- **Say what an ended key's rows are worth** (`agent_keys::end`): `None` holds
+  good all of them this node holds, as far as an end can name them, for a key
+  that is only given up. A list holds good those alone, and an empty one none:
+  what a stolen key wrote then goes from every place.
+- **Renew the key record of every place in time.** An agent's record ends after
+  at most 365 days, and what its key signs without one waits (`key_record_ended`).
+- **Take a removed device's key off in each private room too**
+  (`Engine::room_key_removal_next`). A private room keeps a list of its own, and
+  the removal from the person's list ends nothing there (CC 3.1.3.2).
+- **Do not offer a change of the device list by one device alone yet.** After one
+  that landed so, by its day and nobody's yes, the list takes no further change: no
+  other device comes off, and no new one joins. That comes with 63.9.0, which needs
+  a newer Kernel for it. Where another device agrees, all is well: the change lands
+  at once and the list goes on.
+
+### Security
+
+- **A row gives, and its withdrawal takes away, only what came to a node as that
+  row's own content** (CC 3.1.3.3, CC 2.6.1.10, CC 5.3.3.8). A row names bytes by
+  the digests of its hidden words, by the digest of its file, or by the id of a
+  large file's stream, whose list names every chunk. All of these are text that
+  somebody typed, and whoever holds a signed row reads them off it. Until now a
+  node took them at their word. Somebody with a changed app, who shared a room or a
+  contact with a node, could state those of another person's row in a message, a
+  file or a list of their own, and then
+  - be given the other person's words by that node, also those of a room they are
+    not in. The words of a private room are sealed for its members: those came
+    sealed, and nobody else can open them;
+  - take their own row back, and so delete the other person's words or file on
+    that node for good, or keep words from arriving there at all;
+  - have bytes of their own shown as the other person's large file, or keep that
+    file from being given to anybody.
+
+  A node now goes by its own record of which row bytes came with. That record is
+  kept since 63.5.0. Words kept before belong to the row that was held no later
+  than they were, or that stated them first. In a household, where words are kept
+  sealed, every row they came under is on record and not the first alone. The end
+  of one row marks nothing for another. A large file is its producer's, whose head
+  seals the stream: their rows alone show it, and their withdrawal takes what was
+  placed in it, not what its list merely names. `ask::blobs::may_serve` asks the
+  Kernel's custody rule as well, as the gates of Edge do.
+
+  **Limit:** where somebody else sealed a stream's id first on a node, the real
+  file does not come in there.
+
+  Every version since 62.0.3 is affected. **Update every node**: a node no longer
+  does this once it is updated, and what the members of a room share is safe once
+  all their nodes are. A host has nothing to change.
+
+- **A room's key is not used again once somebody has it who may not** (CC
+  4.4.3.22). `ask::key_grants::mint_is_open` and `grantable_all` went by the
+  removals the Kernel names for a room, and those leave out a device that one
+  other device took off alone, one whose removal was approved in rows of their
+  own, and every device of a person whose first one was removed. The others went
+  on writing under a key the removed device holds. A key is closed by where it went
+  now: where one of its grants names a key that has no place in the room, or was
+  signed by one, whatever the reason, a device that ended its own key among them,
+  `mint_next` asks for the next one. What a device signs after it was taken off
+  makes no later mint of its person's. A host that follows `grantable_all` has
+  nothing to change.
+
+- **A stranger's row no longer stops a room, or the removal of a lost device** (CC
+  2.6.1.7, CC 3.3.6.4). Anybody can sign a revocation of a key that is not theirs,
+  and it revokes nothing. But where it named an agent seated in a room, that room
+  could not be read any more: nobody was given its key, and nobody could be taken
+  out. And a row by which somebody changes their own list of devices could name
+  another person: the steps against that person's lost device then read the wrong
+  list, and never got past the request. Both are passed over now.
+
+### Added
+
+- **`ask::agent_keys`**: the further keys of an agent (CC 3.3.6, CC 2.6.1.7).
+  `add` and `end` draft the owner's rows from what is held; `keys_of_agent` lists
+  them, live or ended, and where the rows that add each are placed (`scopes_owed`
+  says where they have to be); `agent_of_key` says which agent a key signs as, and
+  `content_keys_of_agent` who its content is wrapped to. The row
+  that adds a key has to name the owner's binding of the agent, of either kind
+  (CC 2.6.1.7). `add` refuses a key with live further keys of its own, a key
+  another owner of the agent added before (make a new one), a key that is a live
+  one of another agent, and an agent that is itself a further key.
+  **Limits:** where the owner ends the agent's first key, or it ends itself, every
+  further one ends with it; one that only is not there any more, or whose record
+  ran out, stops no other. After a change of owner what the earlier further keys
+  signed counts for nothing. A key two
+  agents have added signs as neither. CIRISVerify and the Kernel do not state
+  these rules yet: persist composes them from their answers.
+- **`ask::agent_records`** (CC 3.3.13, CC 4.4.3.4, CC 4.4.3.16, CC 2.7.10): one
+  `file:v1` row for each version of a record, sealed under a key of its own that
+  the agent's live keys and its owner's devices are given. The owner reads and
+  takes away, and writes none. What they take away every place forgets, with what
+  one that had not heard of it wrote meanwhile. A device keeps nothing of the
+  reading, and opens every version it holds each time. Two places that write without knowing of each other leave
+  two versions. Of a node each attribute's later value stands, and the next write
+  leaves one.
+  What the agent forgets goes from every place, with whatever was written of it
+  without knowing, and no place keeps a copy. What a place kept as an agent of its
+  own, before its key was added to this one, is withdrawn by the next sync.
+  A writer is a key in one store, and a version says where the agent's records
+  began. So a home that starts again with the agent's own key replaces nothing: what
+  it sets up as a new agent stands against nothing the agent says in a node.
+  **Limits:** a record is at most 16,348 bytes, as sealed: a larger node stays on
+  its node (`too_large`). A write costs one row, one key grant for each other key
+  of the agent and each device of its owner's, and later a withdrawal of what it replaced. An agent nobody owns
+  writes no records. Where a key was ended with 64 rows named, what no other place
+  had shown of its later ones is lost. A home restored from an older copy of its
+  store is not given what it wrote after that copy was made, and its next write of
+  such a record replaces it. On PostgreSQL a write asks about 150 statements, one
+  after the other, and about 290 with a second place: at one millisecond to the
+  database that is a third of a second or more.
+- **On `Engine`, and by the same names from Python**: `agent_graph_put_node`,
+  `agent_graph_put_edge`, `agent_graph_forget_node`, `agent_graph_sync`, and for
+  what is no node or edge `agent_record_put`, `agent_record_read` and
+  `agent_record_forget`.
+- **`ask::seats::room_key_removal_next`**, and on `Engine`: the steps by which a
+  person's other device takes a device's key off in one private room (CC 3.1.3.2),
+  as `device_removal_next` does for the person's list. Another of their devices
+  agrees by signing the held request too (`further_voice`). A device that is given
+  away can ask for its own removal: `evict_device` with what `next_list_change`
+  names and `Engine::trusted_through_of`, and the other one's signature on it.
+  **Limit:** the asking device can take its request back (`claim_withdraw_voiced`),
+  but in a private room the others are not told of it yet.
+- **`ask::seats::next_list_change`**: the heads and the rows a change of a person's
+  or a voice's list names, for the device that signs it. Use it to add a device.
+  `current_roster_heads` answers the first key's record however long the list is,
+  so an addition by any device but the first never took effect. **From the second
+  device on an addition needs another device's yes**, best as a further signature
+  on the same row (`further_voice`): a yes in a row of its own (`roster_vote`) stays
+  at the person's own `self`, where the members of a private room never see it. One
+  device alone, after a day, has the limit of the removal above: not before 63.9.0.
+- **`ask::produce`**: `self_file`, a small file at its author's own `self`;
+  `OccurrenceKind::KeyOfAgent`; `config_set_citing` and `deferral_request_citing`.
+  **`ask::party::seating_cites`**: the rows a key that signs as another identity
+  has to name. **`ask::party::speaker_of`**: whose word a held row is, the person's
+  or the agent's its key speaks for; `None` where the key was ended and the end
+  does not hold the row good.
+
+### Fixed
+
+- **Taking an old, busy device off a person's list no longer stops their rooms'
+  groups.** The removal names the newest of what the device signed, at most 64
+  rows, and could leave out the vouches it made for its place in each room. Then
+  every change of a group that held the device stops standing, those of other
+  members among them. The vouches are named before all else but the key's own
+  record.
+- **A removal that trusts nothing of the device no longer silences its rooms.**
+  With an empty `trusted` every change of a group made while the device was in it
+  stopped standing, for everybody. The request names the device's vouches for its
+  places itself, but none that has another act of the device behind it.
+- **The members of a private room hear that a key of one of them came or went**
+  (CC 3.1.3.2, CC 5.2). A row that puts a further room key on somebody's list, or
+  takes one off, was served to nobody while that key was not on it: an open
+  request to add one, and every such row once the key had been taken off. The
+  others never learned that it was out.
+- **A device's no counts in a private room too** (CC 3.3.6.4):
+  `ask::moderation::object_to_removal` wrote it as a vote of the room, which no
+  reading takes for an answer, so the day could go on and land over it.
+- **A second halt is no longer lost behind a first** (CC 4.2.1.1, CC 4.2.1.3;
+  CIRISVerify 27.4.0). One that arrived while another stood was kept and never
+  applied, so it paused nobody once the first was resumed or had lapsed, and its
+  confirmation was lost with it. Nor is one taken back by a later row that repeats
+  its `invocation_id` or nonce, a drill's among them: that cleared it, or kept it
+  from pausing anybody. `HaltInForce::standing` names every halt that
+  stands. `FederationDirectory::get_halt_latch` is new: the latch is kept while no
+  halt stands too.
+
+### Changed
+
+- **A room's row is refused where it names one room and is placed in another**
+  (CC 2.1; CIRISVerify 27.4.0): a roster, a change of membership, and a key grant
+  for a room's epoch. Such a grant was held before and concluded nothing. The rows
+  Persist drafts name the same room in both.
+- **A `membership:keeps` row can cite the ends of other members too** (CC 3.1.3.2;
+  CIRISVerify 27.4.0). Pass what `ask::seats::keeps_cites` gives.
+- **A row signed as an agent by a key its owner added is the agent's** (CC
+  3.3.6) wherever that is asked: at the door, for who is served it, and for
+  whether it counts. It was refused (`kid_not_of_iss`). An occurrence the agent
+  authored for a key of its own proves none: its owner authors it.
+- **An engine whose key is an agent's further key signs as the agent**, and its
+  rows name the row that added the key.
+- **The owner of an agent takes back what it signed from any of their devices** (CC
+  2.4.1.1 rule 5). Such a withdrawal counted only where the owner's first key had
+  signed it.
+- **A store of your own answers three more questions**:
+  `BlobStorage::blob_first_seen_ms` has to say when it first held a blob, and
+  `FederationDirectory::held_blob_is_a_disclosure` and `first_row_stating` whose
+  words from before the record are. The last two have a default that says so.
+- **`Engine::file_rows_of_stream` and `file_blobs_of` leave out a row that names
+  somebody else's stream.** `file_holdings` answers for such a row as for one whose
+  manifest has not come yet. `FileManifest` and `NamedDigests` have a new member,
+  `producer`. `ask::chunks::chunk` is no longer public: ask `Engine::file_chunk`.
+- **Every held statement is proved once more, when it is first read** after the
+  update, since the reader of the proofs is a new one; then the proof is kept.
+- **An edge the agent puts has one id in every store.** On PostgreSQL the graph
+  takes only a UUID, and `cirisgraph_upsert_edge` refuses the ids the agent
+  gives. `agent_graph_put_edge` maps them as the migration of an older graph does
+  (CIRISPersist#73), on SQLite too.
+
+## [63.7.0] - not published by itself, part of 63.8.0
+
+**Summary.** The pin moves to Kernel 0.12.3. One migration, V318.
+
+### Added
+
+- **Correlations can be deleted**: `CorrelationService::delete_correlation` and
+  `delete_correlations`, from Python `correlation_delete(id) -> bool` and
+  `correlation_delete_many(ids) -> int`. The ids go in one transaction; one that
+  names no row is no error. There is no delete by a filter. What was derived from
+  a row, a telemetry rollup among it, stays.
+- **`Engine::room_tips_of`** (CIRISPersist#1381; CC 3.1.3.2): the newest content
+  rows of one member in one room, for the removal or the resignation that ends
+  their stay to name in `trusted_through`: 64 to a row (`RoomTips::to_name`), the
+  rest as further lists. An end that names none holds none of their rows good.
+  `Engine::room_tips_before` is the same over what this node held before the end,
+  for a stay that ended earlier: a later row at the old head is left out.
+  Nothing hides a row by this yet.
+- **`Engine::set_refusal_facts`, `add_room_key`, `add_voice`** (CC 3.4): the host
+  says whose room keys are and which voices are its own person's, so that a
+  refused peer can be told in a private room. Kept in memory alone. Nothing asks
+  it yet; the door judges a refused peer's rows as before.
+- **`Engine::rooms_content_out`** (CIRISPersist#1381; CC 3.1.3.2): the held content
+  rows that are not in their room's content, by room, each with why (`no_seat`,
+  `after_end`, `not_held_good`, `retracted`) and whether this node came to hold it
+  only after the author's stay ended. A member who was removed can go on signing
+  rows at the old head; until now nothing said they are not in the room. A host
+  MUST NOT hide rows by it yet: an end that names no tip holds none of the
+  member's rows good, and `membership:keeps` rows are not read before the Kernel
+  counts them.
+- **`ask::produce::membership_keeps`** (CIRISPersist#1381; CC 3.1.3.2): the draft
+  of a `membership:keeps` row, which keeps content of a member whose stay already
+  ended: one end, 1 to 64 tips; several add up. `ask::seats::keeps_cites` gives
+  what it cites beside that end. Counted as a removal of that
+  member; the member is no voice. Nothing reads it yet.
+- **`RowSelector::RoomRoster`** and migration V318: a room's membership records
+  are found by the group id they state, through a small table of their own. The
+  open fills it for the rows held before; no held row is rewritten.
+
+### Changed
+
+- **`deferral_request`, `deferral_response` and `identity_amendment` take a
+  `DeferralCell` in place of `room`** (CC 3.1.9, CC 4.3). `Steward` places the row
+  at `self`, the usual case; `SharedWithWiseAuthority` names the family or the
+  room of two that the steward shares with a Wise Authority who is another
+  person. The room a matter arose in is not on the row.
+- **`moderation::Flag` has `after`** (CC 4.5.13): the withdrawals by which
+  withholds of the item ended, from `withholds_ended`. A withhold answers every
+  report that does not have its end in its past, so a report of an item that was
+  withheld once and is shown again opens a window only where it names them.
+- **`draft_detection` and Python's `detection_draft` take the row's placement**
+  (CC 2.1), with no default: `cohort_scope`, and the group id where it asks one.
+
+### Fixed
+
+- **On SQLite a deleted task, thought, graph node or secret leaves the write-ahead
+  log too.** The row was gone and zeroed in the database file, but its old bytes
+  stayed in the `-wal` file until something else reset it. The log is now
+  truncated with the store's next write, as for withdrawn content since 62.0.5.
+- **A device whose branch of a room's keys lost is started again** once another
+  person of the room followed the other branch (Kernel 0.12.2); a join row counts
+  as that person's word (Kernel 0.12.3).
+- **Nothing waits for a message somebody never got** (CC 3.1.3.2;
+  CIRISServer#1134). A row naming its author's previous message
+  (`refs.prev`, `further_prev`) made every reading over it wait where that message
+  was not held: a member's report of it was not read, and a moderator's report
+  made the whole reading of the item wait. A removal or a resignation naming a
+  message it holds good (`trusted_through`) waited for it in the same way. Such
+  a name is no longer part of a row's past, nor is the message a reply answers
+  (CC 2.7.3); it stays in the row's `refs`.
+- **A gap behind a reported message is no gap of the report** (CC 2.7.3). A flag,
+  a takedown or a withdrawal of content waits for the content row, and no longer
+  for anything that row names.
+- **A founder's own offer over a room reads the same on every node.** Whether it
+  counted as the founder's rested on which founders' statements a node held: a
+  lone duty holder's authored conferral could seat on one node and not on
+  another. It is now read from the founders the record lists. No call of Persist
+  writes such an offer; `duty_conferral` was not affected.
+- **A deputy holds no duty seat** (CC 4.5.5). A `self:delegates_to` over a room
+  for a duty (`moderate`, `review`, `slash`, `takedown`, or one the first
+  version of the room's record declares) that names a seat in `refs.also.under`
+  made a member who accepted it a full holder of the duty. It now seats nobody.
+  A conferral (`produce::duty_conferral`), which names none, seats as before. No
+  call of Persist writes such an edge.
+- **Every row a producer drafts states where it is placed** (CC 2.1). A deferral
+  that named a room said `self` beside it, and a detection and the older typed
+  group records said nothing; Verify refuses all three, so such a row was never
+  stored. Found by the Constitution's check of its placement rule.
+- **A report on an item a duty holder already acted on is read with that act**
+  (CC 4.5.13). `report_state` did not look at a moderator's withhold or at a
+  takedown notice, so a report nobody voted on read `Removed` after 48 hours
+  though a moderator had chosen to hide the item and keep it: the page said it
+  was gone, and a host's call wrote the tombstone that deletes its bytes after 30
+  days. It reads `Gated` while a withhold stands or after the members lifted one,
+  and `TakenDown` under a notice in force. A withhold answers the report for good:
+  once the moderator takes it back the report reads `Keep` and the item is shown
+  again, never removed for want of votes. `open_reports` leaves such reports out.
+- **A flag that cites more than its item is read by its item.** The reading took
+  the first row a flag cites. A flag signed by a device that cites the answers
+  its place rests on could be read as one on another row, or on none.
+- **Two people let into a room at the same moment read each other**
+  (CIRISServer#1124; CC 2.6.1.3, CC 2.6.1.4). Two admissions counted over one head
+  leave the room with two, and no one head seats both newcomers: no key grant
+  between them concluded, and nothing said how to join the heads. A grant names
+  further heads now and is read at the roster they give together
+  (`GrantAt::{Room, PrivateRoom}::further_heads`; `GrantRecipient::further_heads`
+  says which), and the next admission or removal names them too
+  (`Change::further_heads`) and is the one head after it. 63.4.2 and 63.6.0 read
+  such rows rightly already.
+- **A quarantined member's rows go to no peer again** (CIRISPersist#1369;
+  CC 3.1.9.2). Since 62.0.0 no serve door asked whether a quarantine stands. While
+  one does, `may_receive` answers `No` for every row the member issued in that
+  room, and `may_offer_blob` finds no file row for a blob only such rows name. The
+  node keeps what it holds; the member's key record, membership rows and every
+  quarantine row still go, so a release always arrives; other rooms are untouched.
+
 ## [63.6.2] - 2026-12-26
 
 **Summary.** What a moderator decides about somebody who has left a room reaches

@@ -1,0 +1,44 @@
+name: records of a host, and the build of a host
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  named:
+    name: green, and the planted
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: the planted half
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; W='test(beside_a_writer_every_note)'
+          one() { cargo nextest run --no-fail-fast --features "$F" --lib -E "$W" > /tmp/out 2>&1 && echo "GREEN"; grep -aE "^error|  (PASS|FAIL) |Summary|not whole" /tmp/out | sort -u; }
+          echo "PLANTED none"; for n in 1 2 3; do one; done
+          python3 - <<'P'
+          p='src/store/ceg/agent_records.rs'; s=open(p).read()
+          a='    let noted = get::<Noted>(store, spaces::AGENT_NOTES, &row)?;\n'
+          assert s.count(a)==1
+          s=s.replace(a,a.replace('let noted','let mut noted')+"""    std::thread::sleep(std::time::Duration::from_micros(20));
+              if let (Some(n), Some(other)) = (&mut noted, get::<Noted>(store, spaces::AGENT_NOTES, &row)?) { n.name = other.name; }
+          """)
+          open(p,'w').write(s)
+          P
+          for us in 200 1000 3000; do
+            sed -i -E "s/from_micros\([0-9]+\)/from_micros($us)/" src/store/ceg/agent_records.rs
+            echo "PLANTED two halves, $us us apart"; for n in 1 2 3; do one; done
+          done
