@@ -1,0 +1,2 @@
+--test persons_in_rooms --test ask_seats --test present_seat --test object_to_removal --test who_holds_up_a_reading --test room_of_registered_persons --test node_seat_and_retired_key_door --test let_in_after_a_removal --test moderator_election --test mls_step --test ask_people_count --test ask_moderation --test one_word_of_a_key
+not test(/postgres/)
