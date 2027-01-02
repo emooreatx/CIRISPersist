@@ -191,6 +191,9 @@ fn damaged() -> Error {
 
 type Done<T> = std::result::Result<T, Fault>;
 
+/// redb, and its file below it.
+type Opened<F> = (Database, Arc<Blocks<NotedFile<<F as Files>::File>>>);
+
 /// The index in redb over a [`Files`].
 pub struct RedbIndex<F: Files> {
     files: Noted<F>,
@@ -262,12 +265,7 @@ impl<F: Files> RedbIndex<F> {
         Ok(RedbIndex { files, cache, db, meta, unsafe_yet: AtomicBool::new(false), stopped, leave, thrown_away })
     }
 
-    fn database(
-        files: &Noted<F>,
-        file: NotedFile<F::File>,
-        cache: usize,
-        leave: &Leave,
-    ) -> Done<(Database, Arc<Blocks<NotedFile<F::File>>>)> {
+    fn database(files: &Noted<F>, file: NotedFile<F::File>, cache: usize, leave: &Leave) -> Done<Opened<F>> {
         // Compare all the sums before redb is given anything: see `Blocks::open`. In a program that a panic ends this is done on
         // every volume, for there nothing catches redb's panic on a mix of two times, and as the file stays as it is the
         // program would end at every start. The price: 4 KB read at each open for every 4 MB of the index, and of 13,548 cuts in

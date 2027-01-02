@@ -1198,14 +1198,14 @@ impl Absence {
         }
     }
 
-    fn from_a_copy(&self) -> MutexGuard<'_, Option<super::FromACopy>> {
+    fn was_a_copy(&self) -> MutexGuard<'_, Option<super::FromACopy>> {
         let from = self.0.from_a_copy.lock();
         from.unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The host has judged what it means that this store is an older state.
     pub(super) fn copy_is_judged(&self) {
-        if let Some(from) = &mut *self.from_a_copy() {
+        if let Some(from) = &mut *self.was_a_copy() {
             from.judged = true;
         }
     }
@@ -1248,7 +1248,7 @@ impl Absence {
         };
         super::News {
             opened_without_root: met.without_root.clone(),
-            from_a_copy: *self.from_a_copy(),
+            from_a_copy: *self.was_a_copy(),
             halts_in_force_anew: met.halts.clone(),
             halt_records_damaged: met.halt_records.clone(),
             halt_records_not_read: met.halts_not_read.clone(),

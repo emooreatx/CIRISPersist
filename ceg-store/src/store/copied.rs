@@ -82,6 +82,8 @@ const CHUNK: u64 = 1 << 20;
 /// So many rounds there are before the changes are held, as long as one of them copied more than so many bytes.
 const ROUNDS: usize = 8;
 const LITTLE: u64 = 1 << 20;
+/// So much is written before the changes are held, and then synced: a sync of the store may have to wait until all is written that was not synced before.
+const AT_ONCE: u64 = 8 << 20;
 /// So much stays free on the volume of the copy. It may be the store's own, which goes on.
 const SPARE: u64 = 16 << 20;
 
@@ -373,6 +375,9 @@ impl<F: Files, I: Index, R: Rule, T: Files> Copying<'_, F, I, R, T> {
                 to.write_at(b.get(..n).unwrap_or_default(), at)?;
                 at += n as u64;
                 bytes += n as u64;
+                if self.said.is_none() && bytes % AT_ONCE < n as u64 {
+                    to.sync()?;
+                }
             }
             behind = behind.max(end);
         }
