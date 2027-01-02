@@ -20,10 +20,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::blobs::{may_offer_blob, may_receive_blob, own_receipt};
 use ciris_persist::ask::chunks::Holders;
@@ -245,6 +241,7 @@ async fn pair_with(dsn: &str, dsn_b: &str, general: BindingScope<'_>) -> Pair {
         &prop_row.0,
         None,
         &RoomVoice::Private(&head_b.0),
+        &[],
         1_300,
     )
     .expect("acceptance");
@@ -258,6 +255,7 @@ async fn pair_with(dsn: &str, dsn_b: &str, general: BindingScope<'_>) -> Pair {
             group: &group,
             member: &rb.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: 1_400,
             asserted_at_ms: 1_400,
             voice: RoomVoice::Private(&head_a.0),
@@ -899,6 +897,7 @@ async fn a_later_devices_room_key_puts_its_node_in_the_room(dsn: &str, dsn_b: &s
                 kind: GroupKind::Community,
                 id: &w.group,
                 head: &room_head.0,
+                further_heads: &[],
                 voice: &w.head_a.0,
             },
             "xwing_hpke_aes256_gcm_hkdf_sha256",
@@ -1708,6 +1707,7 @@ async fn a_removed_room_keys_node(dsn: &str, dsn_b: &str, case: u8) {
                     &ciris_persist::ask::produce::ResignRefs::PrivateRoom {
                         head: &w.widening.0,
                         voice: &occ_b.0,
+                        cites: &[],
                         trusted_through: &[],
                     },
                     None,
@@ -1834,25 +1834,13 @@ async fn a_general_binding_for_everyone(dsn: &str, dsn_b: &str) {
 /// The general binding of a member's node ends (the person revokes it). What
 /// the room answers is printed; the room's own binding is another axis.
 async fn the_general_binding_ends(dsn: &str, dsn_b: &str) {
-    use ciris_persist::ask::produce::{revoke_owner_binding, GrantPlacement, KeyRevocation};
+    use ciris_persist::ask::produce::claim_withdraw;
     let w = pair(dsn, dsn_b).await;
     seed(&w).await;
     let p = post(&w).await;
     look(&w, &p, &w.nb, "the member's node with its general binding").await;
-    let general = RowId::of_statement(&w.background[w.background.len() - 6]).expect("row id");
-    let rv = revoke_owner_binding(
-        &w.pb.pen,
-        &KeyRevocation {
-            revoked_key: &w.nb.pen.iss,
-            revoked_after_ms: None,
-            placement: GrantPlacement::SelfScope,
-            cites: &[],
-            trusted_through: &[],
-            asserted_at_ms: 5_000,
-        },
-        &general.0,
-    )
-    .expect("revocation draft");
+    let general = &w.background[w.background.len() - 6];
+    let rv = claim_withdraw(&w.pb.pen, general, None, 5_000).expect("withdrawal draft");
     let st = w.pb.engine.sign_draft(&rv).await.expect("the person signs");
     keep_everywhere(&w, "the end of the general binding", &[st]).await;
     let (row, go) = look(
@@ -1937,23 +1925,6 @@ macro_rules! both {
             $($ign)*
             fn sqlite() {
                 big(|| $body("sqlite::memory:", "sqlite::memory:"));
-            }
-            #[cfg(feature = "postgres")]
-            #[test]
-            $($ign)*
-            fn postgres() {
-                big(|| async {
-                    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                        return;
-                    };
-                    let Some((dsn_b, base_b, name_b)) = fresh_pg::fresh_pg().await else {
-                        return;
-                    };
-                    $body(&dsn, &dsn_b).await;
-                    fresh_pg::drop_pg(&base, &name).await;
-                    fresh_pg::drop_pg(&base_b, &name_b).await;
-                });
             }
         }
     };

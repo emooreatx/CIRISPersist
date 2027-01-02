@@ -36,24 +36,8 @@ use super::pool_checkout_gate::{blank, fn_body, rust_files};
 /// reason no foreign copy of persist's code reads it as data. Adding a holder
 /// here is a review event: name how the foreign copy is kept off it.
 const ALLOWED: &[(&str, &str, &str)] = &[
-    (
-        "src/store/postgres_runtime_connect.rs",
-        "PersistRuntimeConnect",
-        "deadpool holds it as the `Box<dyn Connect>` persist's .so built; only that vtable's code reads the Handle (#705)",
-    ),
-    (
-        "src/store/postgres_runtime_connect.rs",
-        "CapturedRuntime",
-        "held only as `Arc<dyn PersistRuntimeTimer>` persist's .so built (#1231)",
-    ),
     // v62.0.0 (P8): `PgMerkleStore` and `SqliteMerkleStore` hold no runtime
     // type any more (async end to end / synchronous), so they left this list.
-    (
-        "src/audit/hybrid_head_1233_invariants.rs",
-        "PgSync",
-        "test-only: the I1564/I1565 bridge from the sync witnesses to the async PG store, \
-         built from the test's own `Handle::current()` and dropped in that test",
-    ),
     (
         "src/ffi/pyo3.rs",
         "SharedRuntime",
@@ -62,7 +46,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
 ];
 
 /// The backends a foreign copy is HANDED and walks as data. Never a holder.
-const HANDED_TO_FOREIGN_COPIES: [&str; 2] = ["PostgresBackend", "SqliteBackend"];
+const HANDED_TO_FOREIGN_COPIES: [&str; 1] = ["SqliteBackend"];
 
 fn is_ident(c: u8) -> bool {
     c == b'_' || c.is_ascii_alphanumeric()
@@ -178,8 +162,7 @@ fn root() -> PathBuf {
 
 /// **I1555.** No struct or enum anywhere in `src/` (tests included) holds a
 /// tokio `Handle` or `Runtime` unless [`ALLOWED`] names it with its reason.
-/// Neither backend a foreign copy is handed ever holds one, on postgres or
-/// sqlite.
+/// Neither backend a foreign copy is handed ever holds one, on sqlite.
 #[test]
 fn i1555_no_backend_a_foreign_copy_walks_holds_a_raw_runtime() {
     let root = root();
@@ -211,7 +194,7 @@ fn i1555_no_backend_a_foreign_copy_walks_holds_a_raw_runtime() {
                 offenders.push(format!(
                     "  {rel}:{line}: `{ty}` holds a raw `{word}`; a foreign copy of persist \
                      walks this backend as data (#1231). Hold an `Arc<dyn …>` persist's .so \
-                     builds instead (`postgres_runtime_connect::PersistTimer`)"
+                     builds instead"
                 ));
             } else if ALLOWED.iter().any(|(f, t, _)| *f == rel && *t == ty) {
                 found.insert((rel.clone(), ty));
@@ -243,47 +226,16 @@ fn i1555_no_backend_a_foreign_copy_walks_holds_a_raw_runtime() {
     );
 }
 
-/// **I1556.** The functions a foreign copy runs on the checkout path,
-/// `checkout_bounded` and the retry `pause`, name a `Handle` only to ask
-/// the running copy's own tokio (`Handle::try_current()`). Their signatures
-/// and bodies carry no `Handle` of persist's.
-#[test]
-fn i1556_the_checkout_path_takes_no_raw_handle() {
-    let root = root();
-    for (file, sig) in [
-        ("src/store/postgres.rs", "fn checkout_bounded("),
-        ("src/store/postgres_runtime_connect.rs", "fn pause("),
-    ] {
-        let code = blank(&super::tree_read::read(&root.join(file)));
-        let at = code
-            .find(sig)
-            .unwrap_or_else(|| panic!("I1556: {file} has no `{sig}`; the anchor moved"));
-        let (_, end) = fn_body(&code, sig).unwrap_or_else(|| panic!("I1556: `{sig}` has no body"));
-        let region = &code[at..end];
-        assert!(
-            region.contains("Handle::try_current()"),
-            "I1556: `{sig}` no longer asks the running copy's tokio; the anchor moved"
-        );
-        assert_eq!(
-            raw_handles(region),
-            0,
-            "CIRISPersist#1231: `{sig}` in {file} takes or builds a raw tokio `Handle`. A \
-             foreign copy of it would walk persist's runtime with its own tokio. Go \
-             through `postgres_runtime_connect::PersistRuntimeTimer`"
-        );
-    }
-    super::tree_read::assert_unmoved();
-}
-
 /// **I1557.** The scanners read fields and calls, not mentions: a planted
 /// raw `Handle` field is found on its line, and `JoinHandle`, a comment, a
 /// string and `Handle::try_current()` are not.
 #[test]
 fn i1557_the_gates_read_types_not_mentions() {
-    let planted = "pub struct PostgresBackend {\n    pool: Pool,\n    rt: Option<tokio::runtime::Handle>,\n}\n";
+    let planted =
+        "pub struct SqliteBackend {\n    pool: Pool,\n    rt: Option<tokio::runtime::Handle>,\n}\n";
     assert_eq!(
         stored_runtime_types(&blank(planted)),
-        vec![("PostgresBackend".to_owned(), 3, "Handle")]
+        vec![("SqliteBackend".to_owned(), 3, "Handle")]
     );
     let tuple = "struct Holder(Arc<Runtime>);";
     assert_eq!(
@@ -307,241 +259,3 @@ fn i1557_the_gates_read_types_not_mentions() {
 }
 
 // ── runtime: the arm a foreign copy takes ────────────────────────────────
-
-#[cfg(feature = "postgres")]
-mod runtime {
-    use std::future::Future;
-    use std::sync::atomic::Ordering;
-    use std::sync::Arc;
-    use std::task::{Context, Poll, Wake};
-    use std::time::{Duration, Instant};
-
-    use crate::store::postgres_runtime_connect::{
-        capture_persist_timer, pause, PersistTimer, TIMER_STARTS,
-    };
-
-    /// Poll `f` to completion on THIS thread with no tokio runtime at all.
-    /// To persist's tokio, a foreign tokio copy's thread looks like this.
-    fn block_on_no_runtime<F: Future>(f: F) -> F::Output {
-        struct Unpark(std::thread::Thread);
-        impl Wake for Unpark {
-            fn wake(self: Arc<Self>) {
-                self.0.unpark();
-            }
-        }
-        let waker = Arc::new(Unpark(std::thread::current())).into();
-        let mut cx = Context::from_waker(&waker);
-        let mut f = std::pin::pin!(f);
-        loop {
-            match f.as_mut().poll(&mut cx) {
-                Poll::Ready(v) => return v,
-                Poll::Pending => std::thread::park(),
-            }
-        }
-    }
-
-    fn persist_runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("persist runtime")
-    }
-
-    fn captured(rt: &tokio::runtime::Runtime) -> PersistTimer {
-        rt.block_on(async { capture_persist_timer() })
-            .expect("a timer is captured on persist's runtime")
-    }
-
-    /// Wait (bounded) for persist's runtime to hold `want` live tasks.
-    fn settle_to(rt: &tokio::runtime::Runtime, want: usize, what: &str) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while rt.metrics().num_alive_tasks() != want {
-            assert!(
-                Instant::now() < deadline,
-                "{what}: persist's runtime still holds {} live tasks, want {want}",
-                rt.metrics().num_alive_tasks()
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// **I1550.** A timer captured on persist's runtime and polled from a
-    /// thread with no runtime waits its full duration. The task runs on
-    /// persist's runtime, started by persist's code through the vtable.
-    /// Off-runtime capture is `None`.
-    #[test]
-    fn i1550_the_persist_timer_waits_on_a_thread_without_a_runtime() {
-        assert!(
-            capture_persist_timer().is_none(),
-            "I1550: no runtime on the constructing thread means no timer"
-        );
-        let rt = persist_runtime();
-        let timer = captured(&rt);
-        let before = TIMER_STARTS.load(Ordering::Relaxed);
-        let wait = Duration::from_millis(80);
-        let started = Instant::now();
-        block_on_no_runtime(timer.sleep(wait));
-        assert!(
-            started.elapsed() >= wait,
-            "I1550: the timer fired after {:?}, before its {wait:?}",
-            started.elapsed()
-        );
-        assert!(
-            TIMER_STARTS.load(Ordering::Relaxed) > before,
-            "I1550: the wait was started by persist's timer"
-        );
-        rt.shutdown_background();
-    }
-
-    /// **I1551.** Dropping the timer's future, which the checkout does when
-    /// it wins the race, aborts the timer task on persist's runtime. Without
-    /// the abort a sleeping task stays there for the rest of the wait (30 s
-    /// in production).
-    #[test]
-    fn i1551_dropping_the_timer_aborts_its_task() {
-        let rt = persist_runtime();
-        let timer = captured(&rt);
-        let base = rt.metrics().num_alive_tasks();
-        let fired = timer.sleep(Duration::from_secs(3600));
-        assert_eq!(
-            rt.metrics().num_alive_tasks(),
-            base + 1,
-            "I1551: the timer runs as a task on persist's runtime"
-        );
-        drop(fired);
-        settle_to(&rt, base, "I1551: a dropped timer is aborted");
-        rt.shutdown_background();
-    }
-
-    /// **I1552.** The retry pause never asks a runtime-less thread for a
-    /// reactor. It waits on persist's timer when there is one and returns
-    /// at once when there is none. `tokio::time::sleep` panicked there.
-    #[test]
-    fn i1552_the_retry_pause_off_runtime_uses_persist_timer() {
-        let rt = persist_runtime();
-        let timer = captured(&rt);
-        let before = TIMER_STARTS.load(Ordering::Relaxed);
-        let wait = Duration::from_millis(80);
-        let started = Instant::now();
-        let t = timer.clone();
-        let joined = std::thread::spawn(move || block_on_no_runtime(pause(wait, Some(&*t)))).join();
-        assert!(
-            joined.is_ok(),
-            "I1552: an off-runtime pause panicked instead of waiting on persist's timer"
-        );
-        assert!(started.elapsed() >= wait, "I1552: {:?}", started.elapsed());
-        assert!(TIMER_STARTS.load(Ordering::Relaxed) > before, "I1552");
-        let started = Instant::now();
-        let joined = std::thread::spawn(move || {
-            block_on_no_runtime(pause(Duration::from_secs(3600), None));
-        })
-        .join();
-        assert!(joined.is_ok(), "I1552: no timer, no panic");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "I1552: with no timer anywhere the pause returns at once"
-        );
-        drop(timer);
-        rt.shutdown_background();
-    }
-
-    /// **I1553 (postgres).** A backend built on persist's runtime and
-    /// polled on a starved pool from a thread with no runtime answers a
-    /// typed `PoolExhausted` within its wait. The wait is timed by persist's
-    /// timer, not by a raw `Handle` the polling copy spawns on.
-    #[test]
-    fn i1553_a_starved_pool_off_runtime_is_timed_by_persist_timer() {
-        let Some(dsn) = crate::test_pg::isolated_dsn() else {
-            eprintln!("skipping: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        let rt = persist_runtime();
-        let wait = Duration::from_secs(2);
-        let backend = Arc::new(
-            rt.block_on(
-                crate::store::postgres::PostgresBackend::connect_with_pool_for_test(&dsn, 1, wait),
-            )
-            .expect("connect"),
-        );
-        let held = rt
-            .block_on(backend.get_client())
-            .expect("the only connection");
-        let before = TIMER_STARTS.load(Ordering::Relaxed);
-        let b = backend.clone();
-        let started = Instant::now();
-        let joined = std::thread::spawn(move || {
-            block_on_no_runtime(async move { b.get_client().await.map(|_| ()) })
-        })
-        .join();
-        match joined {
-            Ok(Err(crate::store::Error::PoolExhausted { waited })) => assert_eq!(waited, wait),
-            other => panic!(
-                "I1553: a typed exhaustion, not {:?}",
-                other.map(|r| r.err())
-            ),
-        }
-        assert!(
-            started.elapsed() < wait * 3,
-            "I1553: {:?}",
-            started.elapsed()
-        );
-        assert!(
-            TIMER_STARTS.load(Ordering::Relaxed) > before,
-            "I1553: the off-runtime wait ran on persist's timer"
-        );
-        drop(held);
-        drop(backend);
-        rt.shutdown_background();
-    }
-
-    /// **I1554 (postgres).** A free pool polled from a thread with no
-    /// runtime hands back its connection, and the timer it raced is aborted
-    /// on persist's runtime rather than left sleeping out the 30 s wait.
-    #[test]
-    fn i1554_a_free_pool_off_runtime_returns_and_cancels_its_timer() {
-        let Some(dsn) = crate::test_pg::isolated_dsn() else {
-            eprintln!("skipping: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        let rt = persist_runtime();
-        let backend = Arc::new(
-            rt.block_on(
-                crate::store::postgres::PostgresBackend::connect_with_pool_for_test(
-                    &dsn,
-                    1,
-                    Duration::from_secs(30),
-                ),
-            )
-            .expect("connect"),
-        );
-        // Warm the one connection on persist's runtime so the off-runtime
-        // checkout reuses it (its driver task is part of the baseline).
-        drop(rt.block_on(backend.get_client()).expect("warm"));
-        let base = rt.metrics().num_alive_tasks();
-        let before = TIMER_STARTS.load(Ordering::Relaxed);
-        let b = backend.clone();
-        let joined = std::thread::spawn(move || {
-            block_on_no_runtime(async move {
-                let client = b.get_client().await.map_err(|e| e.to_string())?;
-                let row = client
-                    .query_one("SELECT 1::INT4", &[])
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok::<i32, String>(row.get(0))
-            })
-        })
-        .join();
-        assert!(
-            matches!(joined, Ok(Ok(1))),
-            "I1554: an off-runtime checkout on a free pool returns a working connection"
-        );
-        assert!(
-            TIMER_STARTS.load(Ordering::Relaxed) > before,
-            "I1554: the checkout raced persist's timer"
-        );
-        settle_to(&rt, base, "I1554: the losing timer is aborted");
-        drop(backend);
-        rt.shutdown_background();
-    }
-}

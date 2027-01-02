@@ -331,7 +331,7 @@ pub(crate) mod test_clock {
         static AT: Cell<Option<chrono::DateTime<chrono::Utc>>> = const { Cell::new(None) };
     }
     /// Pin the purge clock to `at` (`None`: the system clock).
-    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[cfg(feature = "sqlite")]
     pub(crate) fn set(at: Option<chrono::DateTime<chrono::Utc>>) {
         AT.with(|c| c.set(at));
     }
@@ -1716,13 +1716,13 @@ impl ReversedTakedowns {
     /// v62.0.3 — the notices (row ids, lowercase hex) a door's pre-read found
     /// no longer in force (the rule crate's `seat::act_in_force`:
     /// [`crate::ask::takedown`]).
-    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    #[cfg(feature = "sqlite")]
     pub(crate) fn of(notices: impl IntoIterator<Item = String>) -> Self {
         Self(notices.into_iter().collect())
     }
 
     /// Add the reversals another address's pre-read found.
-    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    #[cfg(feature = "sqlite")]
     pub(crate) fn absorb(&mut self, other: Self) {
         self.0.extend(other.0);
     }
@@ -1767,7 +1767,7 @@ pub(crate) fn standing_notice(
 ///
 /// Scope: the address's OWN tombstone. A DAG child withheld only through its
 /// manifests (the [`purge_withheld`] walk) is still judged by the pre-read.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub(crate) fn refuse_tombstoned_at_write(
     sha256: &[u8],
     notices: Vec<String>,
@@ -1780,7 +1780,7 @@ pub(crate) fn refuse_tombstoned_at_write(
 /// v61 (CIRISPersist#934, S4a) — the refusal [`refuse_tombstoned_at_write`]
 /// decides: a standing notice names the address. A shared plan every byte
 /// write's executor re-asks inside its transaction.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 fn refuse_standing_notice(sha256: &[u8], notice: Option<String>) -> Result<(), TombstonedAtWrite> {
     match notice {
         None => Ok(()),
@@ -1796,14 +1796,14 @@ fn refuse_standing_notice(sha256: &[u8], notice: Option<String>) -> Result<(), T
 /// bytes-plane tombstone table exists (`false` only on a test schema below
 /// V187, the backends' `pre_purge_schema`), and the takedowns the pre-read
 /// found reversed ([`refuse_tombstoned_bytes`]).
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 #[derive(Debug, Clone)]
 pub(crate) struct TombstoneFloor {
     plane: bool,
     reversed: ReversedTakedowns,
 }
 
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 impl TombstoneFloor {
     /// The floor of a door whose pre-read found `reversed`.
     pub(crate) fn new(plane: bool, reversed: ReversedTakedowns) -> Self {
@@ -1818,7 +1818,7 @@ impl TombstoneFloor {
 
 /// [`refuse_tombstoned_at_write`]'s refusal as it leaves a backend's
 /// transaction closure (a typed payload a driver error can carry).
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TombstonedAtWrite {
     /// The address refused.
@@ -1827,7 +1827,7 @@ pub(crate) struct TombstonedAtWrite {
     pub(crate) notice_id: String,
 }
 
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 impl std::fmt::Display for TombstonedAtWrite {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -1838,10 +1838,10 @@ impl std::fmt::Display for TombstonedAtWrite {
     }
 }
 
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 impl std::error::Error for TombstonedAtWrite {}
 
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 impl From<TombstonedAtWrite> for super::BlobError {
     fn from(t: TombstonedAtWrite) -> Self {
         super::BlobError::Purged {
@@ -1849,15 +1849,6 @@ impl From<TombstonedAtWrite> for super::BlobError {
             notice_id: t.notice_id,
         }
     }
-}
-
-/// The postgres advisory-lock name of `sha256`'s bytes-plane tombstone: a
-/// byte write holds it SHARED from its in-transaction tombstone read to its
-/// commit, the tombstone's write takes it EXCLUSIVE, so the two serialize per
-/// address (the key is `hashtextextended` of this text).
-#[cfg(feature = "postgres")]
-pub(crate) fn bytes_tombstone_lock_key(sha256_hex: &str) -> String {
-    format!("ciris-persist:bytes-tombstone:{sha256_hex}")
 }
 
 /// [`identity_type_is_person`] as a SQL predicate over the text column
@@ -1871,24 +1862,6 @@ pub fn person_identity_sql(column: &str) -> String {
     )
 }
 
-/// v54.1.0 (Codex round 4 on PR #1057) — "the held attestation `fa` has a
-/// subject that is a person" as SQL: its `attested_key_id` or any
-/// `attestation_subjects` row resolves to a key [`person_identity_sql`]
-/// accepts. `prefix` is the schema prefix (`""` for SQLite, `"cirislens."`
-/// for Postgres). The serve read and the delete door ask this so a
-/// person-subject row that arrived after a tombstone stays served and held.
-#[must_use]
-pub fn person_subject_sql(fa: &str, prefix: &str) -> String {
-    format!(
-        "EXISTS (SELECT 1 FROM {prefix}federation_keys pk \
-           WHERE (pk.key_id = {fa}.attested_key_id \
-                  OR pk.key_id IN (SELECT ps.subject_key_id FROM {prefix}attestation_subjects ps \
-                                   WHERE ps.attestation_id = {fa}.attestation_id)) \
-             AND {})",
-        person_identity_sql("pk.identity_type")
-    )
-}
-
 /// v62.0.0 (WD-fix1; CC 2.4.1.1, CC 6.1.5 as ruled 11-21) — the purge
 /// `legal_basis` of a DESCENT: the tombstone an admitted rule 1–4
 /// `withdraws` / `recants` (the author's or a named subject's own act, by
@@ -1896,65 +1869,11 @@ pub fn person_subject_sql(fa: &str, prefix: &str) -> String {
 /// bytes that row alone bound. NEW in the vocabulary (the column is free
 /// text, not a hashed vocabulary: no position to pin). It is the only basis
 /// that lifts the INTERIM person-subject void, and only when the delete door
-/// re-derives it ([`withdrawal_descent_sql`], [`withdrawal_descent_lifts`]):
+/// re-derives it (`withdrawal_descent_sql`, [`withdrawal_descent_lifts`]):
 /// the tombstone's `derived_from` names a stored, ADMITTED withdrawal (its
 /// door stamp 1–4) that names this very row. A tombstone merely CLAIMING the
 /// basis lifts nothing.
 pub const WITHDRAWAL_DESCENT_BASIS: &str = "withdrawal_descent";
-
-/// v62.0.0 (WD-fix1) — **does an admitted withdrawal's descent lift the
-/// person-subject void for `fa`?** As SQL, re-derived from stored rows only:
-/// an `attestation` tombstone on `fa` whose execution's basis is
-/// [`WITHDRAWAL_DESCENT_BASIS`], whose `derived_from` is a stored `withdraws`
-/// / `recants` carrying the admission door's stamp 1–4 (never 0, 5, or the
-/// unset stamp of a held or deferred withdrawal), and whose envelope names
-/// `fa` as its target.
-#[must_use]
-pub fn withdrawal_descent_sql(
-    fa: &str,
-    prefix: &str,
-    dialect: super::attestation_query::Dialect,
-) -> String {
-    let names = match dialect {
-        super::attestation_query::Dialect::Sqlite => {
-            "json_extract(w.attestation_envelope, '$.references_attestation_id')".to_owned()
-        }
-        super::attestation_query::Dialect::Postgres => {
-            "(w.attestation_envelope::jsonb ->> 'references_attestation_id')".to_owned()
-        }
-    };
-    format!(
-        "EXISTS (SELECT 1 FROM {prefix}purge_tombstones dt \
-                 JOIN {prefix}purge_executions de ON de.notice_id = dt.notice_id \
-                 JOIN {prefix}federation_attestations w ON w.attestation_id = dt.derived_from \
-                 WHERE dt.plane = 'attestation' \
-                   AND dt.record_ref = {fa}.attestation_id \
-                   AND de.legal_basis = '{WITHDRAWAL_DESCENT_BASIS}' \
-                   AND w.attestation_type IN ('{}', '{}') \
-                   AND w.withdraws_admission_rule IN ({rules}) \
-                   AND {names} = {fa}.attestation_id)",
-        attestation_type::WITHDRAWS,
-        attestation_type::RECANTS,
-        rules = super::withdrawn_content::descending_rules_sql(),
-    )
-}
-
-/// v62.0.0 (WD-fix1) — the INTERIM person-subject void, as SQL: a person
-/// subject ([`person_subject_sql`]) AND no admitted withdrawal's descent
-/// ([`withdrawal_descent_sql`]). Every SQL site of the void asks THIS: the
-/// serve rule (`served_under_purge_sql`) and each backend's delete door.
-#[must_use]
-pub fn person_void_sql(
-    fa: &str,
-    prefix: &str,
-    dialect: super::attestation_query::Dialect,
-) -> String {
-    format!(
-        "({} AND NOT {})",
-        person_subject_sql(fa, prefix),
-        withdrawal_descent_sql(fa, prefix, dialect)
-    )
-}
 
 // ── #1040: the mock-run trace refusal (CC 3.1.5, CIRISConstitution#166) ──
 

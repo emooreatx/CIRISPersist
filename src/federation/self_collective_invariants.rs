@@ -14,4 +14,4 @@
 //! composite's identity-ref (`local_derived_key_id`), so they run on
 //! edition 2: the owner by kid, owner bindings voiced by the engine's alias.
 
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]

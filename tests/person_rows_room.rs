@@ -4,10 +4,6 @@
 //! and not to one who is not. Both backends.
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
     content_row, found_room, further_voice, ContentFacts, Founder, Founding, GroupKind, Pen,
@@ -149,15 +145,4 @@ async fn body(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_room_row_reaches_a_member_and_not_an_outsider_sqlite() {
     body("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_room_row_reaches_a_member_and_not_an_outsider_postgres() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    body(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

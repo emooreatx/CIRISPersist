@@ -242,6 +242,7 @@ async fn invited_person_accepts(dsn: &str, how: Accepts) -> (bool, bool) {
         &prop_row.0,
         None,
         &voice,
+        &[],
         // After D1's add (2_000): a device signs from its addition on.
         2_100,
     )
@@ -284,6 +285,7 @@ async fn invited_person_accepts(dsn: &str, how: Accepts) -> (bool, bool) {
             group: &founded.group,
             member: &p.a.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: 2_200,
             asserted_at_ms: 2_200,
             voice: RoomVoice::Public,
@@ -434,56 +436,45 @@ async fn mismatched_id_body(dsn: &str) {
 
 both!(
     sqlite_a_founding_row_no_listed_member_signed_is_no_candidate_for_the_rooms_id,
-    postgres_a_founding_row_no_listed_member_signed_is_no_candidate_for_the_rooms_id,
     copy_no_member_signed_body
 );
 both!(
     sqlite_two_founding_rows_signed_by_listed_members_stay_rivals,
-    postgres_two_founding_rows_signed_by_listed_members_stay_rivals,
     rival_by_member_body
 );
 both!(
     sqlite_a_founding_for_a_person_by_a_later_device_is_refused,
-    postgres_a_founding_for_a_person_by_a_later_device_is_refused,
     second_device_founding_is_refused_body
 );
 both!(
     sqlite_a_room_founded_with_the_persons_first_key_lists_both_founders,
-    postgres_a_room_founded_with_the_persons_first_key_lists_both_founders,
     second_device_founds_with_the_first_key_body
 );
 both!(
     sqlite_a_room_founded_by_a_later_device_alone_lists_the_other_founder,
-    postgres_a_room_founded_by_a_later_device_alone_lists_the_other_founder,
     second_device_founds_alone_body
 );
 both!(
     sqlite_a_founding_whose_id_does_not_recompute_is_no_candidate,
-    postgres_a_founding_whose_id_does_not_recompute_is_no_candidate,
     mismatched_id_body
 );
 both!(
     sqlite_an_invited_person_accepting_with_the_first_key_is_listed,
-    postgres_an_invited_person_accepting_with_the_first_key_is_listed,
     invited_first_key_body
 );
 both!(
     sqlite_an_invited_person_accepting_on_a_later_device_naming_no_head,
-    postgres_an_invited_person_accepting_on_a_later_device_naming_no_head,
     invited_later_device_public_body
 );
 both!(
     sqlite_an_invited_person_accepting_on_a_later_device_naming_the_roster_head,
-    postgres_an_invited_person_accepting_on_a_later_device_naming_the_roster_head,
     invited_later_device_roster_body
 );
 both!(
     sqlite_an_acceptance_beside_its_devices_removal_keeps_the_seat,
-    postgres_an_acceptance_beside_its_devices_removal_keeps_the_seat,
     invited_later_device_removed_body
 );
 both!(
     sqlite_a_later_devices_acceptance_presents_the_row_that_added_it,
-    postgres_a_later_devices_acceptance_presents_the_row_that_added_it,
     later_device_acceptance_presents_its_add_body
 );

@@ -60,6 +60,12 @@
 #[cfg(test)]
 extern crate self as ciris_persist;
 
+#[cfg(all(feature = "ceg", feature = "_pyffi"))]
+compile_error!(
+    "the feature `ceg` (the CEG store, CIRISPersist#1389) is not built together with the Python surface: \
+     take away `ceg`, or take away `pyo3`, `pyo3-sqlite` and `_pyffi`"
+);
+
 /// v62.0.0 — the statement door and the reads on `ciris-kernel`.
 pub mod ask;
 #[cfg(feature = "cirisaudit")]
@@ -107,7 +113,7 @@ pub mod ingest;
 pub mod ledgers;
 #[cfg(feature = "cirislens_legacy_migration")]
 pub mod legacy_migration;
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub mod maintenance;
 #[cfg(feature = "cirislens_maintenance_locks")]
 pub mod maintenance_locks;
@@ -119,7 +125,7 @@ pub mod prelude;
 /// v62.0.0 — presentation: a stored row as the views `ciris-kernel` 0.5.0 reads.
 pub mod present;
 pub mod read;
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub mod retention;
 pub mod schema;
 pub mod scope;
@@ -181,13 +187,6 @@ mod future_size_gate;
 static CIRIS_PERSIST_BUILD_VERSION: &[u8] =
     concat!("ciris-persist ", env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
-/// v30.2.0 (CIRISPersist#17) — one postgres database per test process, so the
-/// suite stops needing `--test-threads=1`. See the module docs for the measured
-/// 2.8x serial penalty this removes, and for why
-/// `#[serial_test::serial(postgres)]` was never the remedy.
-#[cfg(all(test, feature = "postgres"))]
-mod test_pg;
-
 #[cfg(test)]
 mod build_version_tests {
     /// The embedded literal carries the live `CARGO_PKG_VERSION` and is
@@ -203,16 +202,19 @@ mod build_version_tests {
     }
 }
 
-#[cfg(all(feature = "cirisaudit", any(feature = "postgres", feature = "sqlite")))]
+#[cfg(all(feature = "cirisaudit", feature = "sqlite"))]
 pub use engine::AuditDispatch;
 pub use engine::{
     BackendDispatch, Engine, EngineError, RootAcceptance, RootStanding, RootedThrough,
 };
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub use engine::{
-    GoneBecause, LocalDeviceKeys, OwnCopyAnswered, OwnCopyReading, OwnCopyWaiting, RemovalAsk,
-    Silence, WithdrawalSweep,
+    GoneBecause, KeptTables, LocalDeviceKeys, OwnCopyAnswered, OwnCopyReading, OwnCopyWaiting,
+    RemovalAsk, Silence, WithdrawalSweep,
 };
+// v63.8.0 — what the verbs over an agent's graph and its records answer.
+#[cfg(all(feature = "sqlite", feature = "cirisgraph"))]
+pub use engine::{agent_rows_written, AgentPut, AgentRecordsError, AgentSync, GraphNodeAt};
 // v11.9.0 (CIRISPersist#337) — CC 0.7 wire-vocabulary range-steward surface
 // at the crate root so consumers `use ciris_persist::{TRACE_BATCH_KIND,
 // WIRE_VOCABULARY_HASH}` alongside `Engine`. CIRISServer/lens-core repins its
@@ -256,7 +258,7 @@ pub use host::{Lifecycle, LifecycleEvent};
 // `archive_audit_range`) consume these; re-export at the crate root
 // so callers can `use ciris_persist::{StorageSummary, TableUsage,
 // ArchiveHandle}` alongside the Engine type.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub use retention::{ArchiveHandle, RetentionError, StorageSummary, TableUsage};
 
 // Phase 1 surfaces still pending implementation:

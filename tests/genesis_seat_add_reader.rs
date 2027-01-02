@@ -7,10 +7,7 @@
 //! voice is held and in force for no reader.
 //!
 //! On sqlite, and on postgres when `CIRIS_PERSIST_TEST_PG_URL` is set.
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{accept_root, BindingScope, Pen};
@@ -292,26 +289,6 @@ async fn sqlite_one_voice_second_bundle_is_in_force_for_no_reader() {
     one_voice_world("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_seat_add_reads_at_the_anchor_then_at_the_node_reader() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        return;
-    };
-    world(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_one_voice_second_bundle_is_in_force_for_no_reader() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        return;
-    };
-    one_voice_world(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_dropped_seat_stops_being_canonical_once_accepted() {
@@ -322,24 +299,4 @@ async fn sqlite_a_dropped_seat_stops_being_canonical_once_accepted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_reseated_seat_reads_v1s_placement_until_accepted() {
     reseat_world("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_dropped_seat_stops_being_canonical_once_accepted() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        return;
-    };
-    drop_world(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_reseated_seat_reads_v1s_placement_until_accepted() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        return;
-    };
-    reseat_world(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

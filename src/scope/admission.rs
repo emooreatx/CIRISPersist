@@ -24,7 +24,7 @@
 use std::collections::BTreeSet;
 
 use super::KeyId;
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 use crate::engine::Engine;
 
 /// Private seal — prevents external struct-literal construction of
@@ -99,7 +99,7 @@ pub struct CallerAdmission {
 ///
 /// Backend-gated: admission resolution requires a `FederationDirectory`,
 /// which only exists with a `postgres`/`sqlite` backend.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 #[derive(Debug, thiserror::Error)]
 pub enum AdmissionError {
     /// A `FederationDirectory` read (identity-occurrence lookup, family
@@ -135,7 +135,7 @@ pub enum AdmissionError {
 ///
 /// Backend-gated: resolution goes through `Engine::federation_directory`,
 /// which only exists when a `postgres`/`sqlite` backend is compiled in.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub async fn build_caller_admission(
     engine: &Engine,
     occurrence_key_id: &KeyId,

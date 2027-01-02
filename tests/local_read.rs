@@ -7,10 +7,6 @@
 //! backends.
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
     content_row, found_room, further_voice, ContentFacts, Founder, Founding, GroupKind, Pen,
@@ -209,26 +205,4 @@ async fn a_host_reads_its_own_community_rows_opened_sqlite() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_host_reads_its_own_family_rows_opened_sqlite() {
     body("sqlite::memory:", GroupKind::Family).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_host_reads_its_own_community_rows_opened_postgres() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    body(&dsn, GroupKind::Community).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_host_reads_its_own_family_rows_opened_postgres() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    body(&dsn, GroupKind::Family).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

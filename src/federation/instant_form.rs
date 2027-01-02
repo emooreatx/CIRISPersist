@@ -71,13 +71,13 @@ pub trait InstantFormStore {
 
 /// The engine's store for the pass: the backend's corpus and set-aside doors,
 /// and the engine's own emit door (software and hardware-hybrid signers alike).
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub(crate) struct EngineStore<'a, D> {
     pub(crate) engine: &'a crate::Engine,
     pub(crate) backend: &'a D,
 }
 
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 impl<D> InstantFormStore for EngineStore<'_, D>
 where
     D: super::attestation_admit::AttestationStore + Sync,

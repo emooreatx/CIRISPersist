@@ -51,8 +51,6 @@
 //!   `wa_cert_invalid_argument`, `wa_cert_not_found`,
 //!   `wa_cert_conflict`, `wa_cert_backend`, `wa_cert_internal`.
 
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod service;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

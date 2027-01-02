@@ -15,12 +15,7 @@
 //!
 //! Postgres runs when `CIRIS_PERSIST_TEST_PG_URL` is set.
 
-#![cfg(all(
-    feature = "sqlite",
-    feature = "postgres",
-    feature = "scrub",
-    feature = "test-anchor"
-))]
+#![cfg(all(feature = "sqlite", feature = "scrub", feature = "test-anchor"))]
 
 use std::sync::Arc;
 
@@ -44,47 +39,11 @@ use ed25519_dalek::SigningKey;
 
 struct Store {
     dsn: String,
-    drop: Option<(String, String)>,
 }
 
 fn sqlite() -> Store {
     Store {
         dsn: "sqlite::memory:".into(),
-        drop: None,
-    }
-}
-
-async fn postgres(test: &str) -> Option<Store> {
-    let Ok(base) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("{test}: postgres half skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return None;
-    };
-    let name = format!("agecheck_{}", uuid::Uuid::new_v4().simple());
-    let (client, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    client
-        .batch_execute(&format!("CREATE DATABASE {name}"))
-        .await
-        .expect("create db");
-    let (head, _) = base.rsplit_once('/').expect("a DSN with a database");
-    Some(Store {
-        dsn: format!("{head}/{name}"),
-        drop: Some((base.clone(), name)),
-    })
-}
-
-async fn drop_store(s: Store) {
-    if let Some((base, name)) = s.drop {
-        let (client, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-            .await
-            .expect("connect base");
-        tokio::spawn(conn);
-        client
-            .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-            .await
-            .expect("drop db");
     }
 }
 
@@ -301,15 +260,6 @@ async fn age_self_declared_sqlite() {
     body(&sqlite()).await;
 }
 
-#[tokio::test]
-async fn age_self_declared_postgres() {
-    let Some(s) = postgres("age_self_declared").await else {
-        return;
-    };
-    body(&s).await;
-    drop_store(s).await;
-}
-
 /// The owner's second device, seated by the owner's own occurrence row.
 async fn second_device(k: &Person, owner: &Person) -> Person {
     second_device_added(k, owner).await.0
@@ -514,15 +464,6 @@ async fn age_device_caller_sqlite() {
     device_caller_body(&sqlite()).await;
 }
 
-#[tokio::test]
-async fn age_device_caller_postgres() {
-    let Some(s) = postgres("age_device_caller").await else {
-        return;
-    };
-    device_caller_body(&s).await;
-    drop_store(s).await;
-}
-
 /// Two devices of one person state different bands: the answer follows the
 /// rule for two bands from one key (the newest `asserted_at` wins), whichever
 /// device's row arrives first.
@@ -575,28 +516,8 @@ async fn age_two_device_bands_sqlite() {
 }
 
 #[tokio::test]
-async fn age_two_device_bands_postgres() {
-    for (newer, first) in [(true, true), (true, false), (false, true), (false, false)] {
-        let Some(s) = postgres("age_two_device_bands").await else {
-            return;
-        };
-        two_bands_body(&s, newer, first).await;
-        drop_store(s).await;
-    }
-}
-
-#[tokio::test]
 async fn age_second_device_sqlite() {
     device_body(&sqlite()).await;
-}
-
-#[tokio::test]
-async fn age_second_device_postgres() {
-    let Some(s) = postgres("age_second_device").await else {
-        return;
-    };
-    device_body(&s).await;
-    drop_store(s).await;
 }
 
 const DAY_MS: u64 = 86_400_000;
@@ -623,15 +544,6 @@ async fn lapsed_record_body(store: &Store) {
 #[tokio::test]
 async fn age_lapsed_record_waits_and_names_the_reason_sqlite() {
     lapsed_record_body(&sqlite()).await;
-}
-
-#[tokio::test]
-async fn age_lapsed_record_waits_and_names_the_reason_postgres() {
-    let Some(s) = postgres("age_lapsed_record").await else {
-        return;
-    };
-    lapsed_record_body(&s).await;
-    drop_store(s).await;
 }
 
 /// The owner reading of the node `k`, printed as its owner and live bindings.
@@ -672,15 +584,6 @@ async fn lapsed_after_binding_body(store: &Store) {
 #[tokio::test]
 async fn age_record_lapsed_after_binding_is_printed_sqlite() {
     lapsed_after_binding_body(&sqlite()).await;
-}
-
-#[tokio::test]
-async fn age_record_lapsed_after_binding_is_printed_postgres() {
-    let Some(s) = postgres("age_lapsed_after").await else {
-        return;
-    };
-    lapsed_after_binding_body(&s).await;
-    drop_store(s).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -772,34 +675,23 @@ async fn stranger_body(store: &Store, kind: &str) {
 }
 
 macro_rules! stranger_case {
-    ($sqlite:ident, $pg:ident, $kind:expr) => {
+    ($sqlite:ident, $kind:expr) => {
         #[tokio::test]
         async fn $sqlite() {
             stranger_body(&sqlite(), $kind).await;
-        }
-        #[tokio::test]
-        async fn $pg() {
-            let Some(s) = postgres("age_stranger").await else {
-                return;
-            };
-            stranger_body(&s, $kind).await;
-            drop_store(s).await;
         }
     };
 }
 
 stranger_case!(
     age_a_strangers_adult_row_with_an_unheld_ref_cannot_freeze_sqlite,
-    age_a_strangers_adult_row_with_an_unheld_ref_cannot_freeze_postgres,
     "adult"
 );
 stranger_case!(
     age_a_strangers_minor_row_with_an_unheld_ref_is_left_out_sqlite,
-    age_a_strangers_minor_row_with_an_unheld_ref_is_left_out_postgres,
     "minor"
 );
 stranger_case!(
     age_a_strangers_adult_row_does_not_lift_a_real_minor_row_sqlite,
-    age_a_strangers_adult_row_does_not_lift_a_real_minor_row_postgres,
     "real_minor"
 );
