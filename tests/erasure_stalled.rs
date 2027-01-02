@@ -11,7 +11,7 @@ mod erase_scene;
 use ciris_persist::ask::produce::{
     counted_removal, file_row, found_room, further_voice, key_record, occurrence, takedown_notice,
     BindingScope, Change, ContentFacts, FileAddress, FileBody, Founder, Founding, GroupKind,
-    KeyRecord, Occurrence, OccurrenceKind, RoomKeyFacts, RoomVoice, TakedownNotice,
+    KeyRecord, Occurrence, OccurrenceKind, Pen, RoomKeyFacts, RoomVoice, TakedownNotice,
 };
 use ciris_persist::federation::edition2::names::RowId;
 use ciris_persist::federation::Error;
@@ -62,6 +62,10 @@ async fn holds(e: &Engine, sha: &[u8; 32]) -> bool {
     if let Some(b) = e.sqlite_backend() {
         return has(b.as_ref(), &[*sha]).await.unwrap()[0];
     }
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(b) = e.backend() {
+        return has(b.as_ref(), &[*sha]).await.unwrap()[0];
+    }
     #[cfg(feature = "postgres")]
     if let Some(b) = e.postgres_backend() {
         return has(b.as_ref(), &[*sha]).await.unwrap()[0];
@@ -74,7 +78,10 @@ async fn holds(e: &Engine, sha: &[u8; 32]) -> bool {
 enum Signer {
     /// The holder's own key; the row is about that key.
     FirstDevice,
-    /// A second device of the holder; the row is about the holder.
+    /// A second device of the holder, which signs as the holder (CC 2.6.1.7: "A
+    /// statement's key MUST be a key of its `iss`"; a row that names the device
+    /// itself as its author is nobody's, Kernel 0.19, `KEY_IN_ROOM.md` 2a); the
+    /// row is about the holder.
     SecondDevice,
     /// A further ROOM key of the holder, seated in the room as the holder's
     /// voice; the row is about the holder.
@@ -249,8 +256,15 @@ async fn body(node_dsn: &str, which: Signer) {
     let sha: [u8; 32] = sha2::Sha256::digest(&bytes).into();
     // The notice, signed by the holder or by the holder's second device.
     let holders: Vec<&str> = vec![c.pen.iss.as_str()];
+    let pen = Pen {
+        kid: signer_is.pen.kid,
+        iss: match which {
+            Signer::SecondDevice => p.pen.iss.clone(),
+            _ => signer_is.pen.iss.clone(),
+        },
+    };
     let nd = takedown_notice(
-        &signer_is.pen,
+        &pen,
         &TakedownNotice {
             legal_basis: "community_standards",
             kind: GroupKind::Community,
@@ -259,7 +273,7 @@ async fn body(node_dsn: &str, which: Signer) {
             content_row: &file_id.0,
             content_sha256: &sha,
             content_holders: &holders,
-            claimant: &signer_is.pen.iss,
+            claimant: &pen.iss,
             jurisdiction: "US",
             good_faith_statement: "in good faith",
             claim_text: "breaks the room's standards",
@@ -347,6 +361,7 @@ async fn body(node_dsn: &str, which: Signer) {
                 group: &founded.group,
                 member,
                 head: over,
+                further_heads: &[],
                 effective_at_ms: at,
                 asserted_at_ms: at,
                 voice: RoomVoice::Public,

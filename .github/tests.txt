@@ -1,0 +1,2 @@
+--test persons_in_rooms --test persons_in_moderation --test ask_moderation --test ask_audience --test ask_objection_after_window --test audience_parity --test object_to_removal --test removed_item_stays_gone --test who_holds_up_a_reading --test persons_and_devices --test let_in_after_a_removal --test removal_closes_the_room --test two_removal_requests
+not test(/postgres|said_by_a_device/)
