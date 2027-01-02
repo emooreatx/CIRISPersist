@@ -1,0 +1,43 @@
+name: records of a host
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  named:
+    name: ${{ matrix.on }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: "the new store", without: " none" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: build
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ none/}"; echo "F=$F" >> "$GITHUB_ENV"
+          cargo nextest run --no-run --features "$F" --test tables_tasks --test tables_thoughts --test tables_tickets --test answers_module
+      - name: the tests as they are
+        run: |
+          cargo nextest run --no-fail-fast --features "$F" --test tables_tasks --test tables_thoughts --test tables_tickets --test answers_module 2>&1 | tail -6
+      - name: plant, the literals of the not-read-back scene changed
+        run: |
+          sed -i 's/assert_eq!(one, "tasks_backend");/assert_eq!(one, "ok");/; s/assert!(ceg.get_task("x").await.unwrap().is_none());/assert!(ceg.get_task("x").await.unwrap().is_some());/' tests/tables_tasks.rs
+          git diff --stat | tail -1
+          cargo nextest run --no-fail-fast --features "$F" --test tables_tasks -E 'test(/does_not_read_back_is_refused_as_on_sqlite/)' 2>&1 | grep -E "FAIL|PASS|left|right|Summary" | head
