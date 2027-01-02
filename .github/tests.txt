@@ -1,0 +1,2 @@
+--test tables_sealed --no-capture --run-ignored all
+test(=mutants)
