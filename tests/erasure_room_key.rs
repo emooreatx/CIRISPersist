@@ -234,6 +234,7 @@ async fn pair_with(dsn: &str, dsn_b: &str, general: BindingScope<'_>) -> Pair {
         &prop_row.0,
         None,
         &RoomVoice::Private(&head_b.0),
+        &[],
         1_300,
     )
     .expect("acceptance");
@@ -247,6 +248,7 @@ async fn pair_with(dsn: &str, dsn_b: &str, general: BindingScope<'_>) -> Pair {
             group: &group,
             member: &rb.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: 1_400,
             asserted_at_ms: 1_400,
             voice: RoomVoice::Private(&head_a.0),
@@ -630,6 +632,7 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
                 group: &w.group,
                 member,
                 head: over,
+                further_heads: &[],
                 effective_at_ms: at,
                 asserted_at_ms: at,
                 // RA's voice at its current head: the add of rk moved it
@@ -671,6 +674,10 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
             if let Some(b) = node.sqlite_backend() {
                 return has(b.as_ref(), &[sha]).await.unwrap()[0];
             }
+            #[cfg(feature = "ceg")]
+            if let ciris_persist::BackendDispatch::Ceg(b) = node.backend() {
+                return has(b.as_ref(), &[sha]).await.unwrap()[0];
+            }
             #[cfg(feature = "postgres")]
             if let Some(b) = node.postgres_backend() {
                 return has(b.as_ref(), &[sha]).await.unwrap()[0];
@@ -688,6 +695,7 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
         &ciris_persist::ask::produce::ResignRefs::PrivateRoom {
             head: &w.widening.0,
             voice: &occ.0,
+            cites: &[],
             trusted_through: &[],
         },
         None,
