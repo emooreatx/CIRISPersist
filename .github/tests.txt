@@ -1,0 +1,2 @@
+--lib --test tables_tasks --test tables_thoughts --test tables_tickets
+all()
