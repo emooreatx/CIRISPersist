@@ -1,0 +1,42 @@
+name: the move, a review
+on:
+  push:
+    branches: ['try/rev-move**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+jobs:
+  rev:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: "test build", cut: "none" }
+          - { part: "as a host builds it", cut: " ceg-under-test" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - name: the review's tests
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/${{ matrix.cut }}/}"; echo "F=$F" >> "$GITHUB_ENV"; echo "$F"
+          cargo nextest run --no-fail-fast --test-threads 1 --success-output immediate --features "$F" --test rev_move
+      - name: the builder's tests with each of these mistakes
+        if: always() && matrix.cut == 'none'
+        run: |
+          cargo nextest run --no-run --features "$F" --lib --test move_work
+          for p in none swap cut drop double micro status empty ticket_null task_flag place_rare place_wide correlation; do
+            if REV_PLANT=$p cargo nextest run --no-fail-fast --features "$F" --lib --test move_work -E 'test(/tables::work::/) | test(/a_damaged_line_of_work/) | test(/something_in_every_table_is_moved/) | test(/a_stopped_move_of_work/)' > /tmp/o.txt 2>&1; then echo "REV BUILDER $p: GREEN"; else echo "REV BUILDER $p: RED"; grep -E "^ +FAIL" /tmp/o.txt | sort -u | head -6; fi
+          done
