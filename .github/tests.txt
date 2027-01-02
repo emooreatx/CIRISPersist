@@ -1,0 +1,2 @@
+--test shared_traces_mem --run-ignored only --no-capture
+all()
