@@ -16,7 +16,7 @@
 //! skipped (printed) without it. Each run's instants are fresh, so its rows
 //! are new to a shared database.
 
-#![cfg(all(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::blobs::{file_row_of, may_offer_blob, may_receive_blob, own_receipt};
@@ -610,7 +610,8 @@ async fn run(dsn: &str, dsn_n: &str, base: u64) {
         };
         let held = match en.backend() {
             BackendDispatch::Sqlite(b) => admit_trace_row(b.as_ref(), &sealed).await,
-            BackendDispatch::Postgres(b) => admit_trace_row(b.as_ref(), &sealed).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => admit_trace_row(b.as_ref(), &sealed).await,
         }
         .expect("trace row admitted");
         assert!(!held, "the trace row is admitted, not held");
@@ -712,34 +713,6 @@ fn fresh_base() -> u64 {
     now - 3_600_000
 }
 
-/// A database of the test's own on `CIRIS_PERSIST_TEST_PG_URL`'s server
-/// (never the shared one: a seat question over every other test's rooms is
-/// not this test's), dropped by [`drop_pg`].
-async fn fresh_pg() -> Option<(String, String, String)> {
-    let base = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok()?;
-    let name = format!("t_{}", uuid::Uuid::new_v4().simple());
-    let (client, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    client
-        .batch_execute(&format!("CREATE DATABASE {name}"))
-        .await
-        .expect("create db");
-    let (head, _) = base.rsplit_once('/').expect("a DSN with a database");
-    Some((format!("{head}/{name}"), base, name))
-}
-
-async fn drop_pg(base: &str, name: &str) {
-    let (client, conn) = tokio_postgres::connect(base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    let _ = client
-        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .await;
-}
-
 /// The test body on a thread with room for it. In a debug build the frame of
 /// [`run`] alone is about half of the 2 MiB a test thread has by default, and
 /// the ML-DSA key check at the door takes the rest.
@@ -767,20 +740,6 @@ where
 fn custody_receipts_and_small_file_erasure_sqlite() {
     on_a_big_stack(|| async {
         run("sqlite::memory:", "sqlite::memory:", fresh_base()).await;
-    });
-}
-
-#[test]
-fn custody_receipts_and_small_file_erasure_postgres() {
-    on_a_big_stack(|| async {
-        let Some((dsn, base, name)) = fresh_pg().await else {
-            eprintln!("custody_receipts_and_small_file_erasure_postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        let (dsn_n, base_n, name_n) = fresh_pg().await.expect("a second database");
-        run(&dsn, &dsn_n, fresh_base()).await;
-        drop_pg(&base, &name).await;
-        drop_pg(&base_n, &name_n).await;
     });
 }
 
@@ -1126,18 +1085,6 @@ async fn withdrawal_parties_erase_sqlite() {
     run_parties("sqlite::memory:", "sqlite::memory:", fresh_base()).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn withdrawal_parties_erase_postgres() {
-    let Some((dsn, base, name)) = fresh_pg().await else {
-        eprintln!("withdrawal_parties_erase_postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let (dsn_n, base_n, name_n) = fresh_pg().await.expect("a second database");
-    run_parties(&dsn, &dsn_n, fresh_base()).await;
-    drop_pg(&base, &name).await;
-    drop_pg(&base_n, &name_n).await;
-}
-
 // ── a receipt reaches whoever its file row reaches (Kernel K16/K17) ──
 
 async fn run_reach(dsn: &str, base: u64) {
@@ -1230,17 +1177,6 @@ async fn a_receipt_reaches_whoever_its_file_row_reaches_sqlite() {
     run_reach("sqlite::memory:", fresh_base()).await;
 }
 
-/// As the sqlite case.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_receipt_reaches_whoever_its_file_row_reaches_postgres() {
-    let Some((dsn, base, name)) = fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    run_reach(&dsn, fresh_base()).await;
-    drop_pg(&base, &name).await;
-}
-
 // ── v63.5.0: bytes held for another purpose are no file ──
 
 /// The bytes of a held trace and the words of a held message stand on the blob
@@ -1308,7 +1244,8 @@ async fn run_purpose(dsn: &str, base: u64) {
     };
     match e.backend() {
         BackendDispatch::Sqlite(s) => admit_trace_row(s.as_ref(), &sealed).await,
-        BackendDispatch::Postgres(s) => admit_trace_row(s.as_ref(), &sealed).await,
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(s) => admit_trace_row(s.as_ref(), &sealed).await,
     }
     .expect("trace row admitted");
 
@@ -1333,7 +1270,8 @@ async fn run_purpose(dsn: &str, base: u64) {
             s.store_trace_blob(&old_sha, old.clone(), "federation", None, &a.pen.iss)
                 .await
         }
-        BackendDispatch::Postgres(s) => {
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(s) => {
             s.store_trace_blob(&old_sha, old.clone(), "federation", None, &a.pen.iss)
                 .await
         }
@@ -1481,19 +1419,6 @@ fn bytes_held_for_another_purpose_are_no_file_sqlite() {
     });
 }
 
-#[cfg(feature = "test-anchor")]
-#[test]
-fn bytes_held_for_another_purpose_are_no_file_postgres() {
-    on_a_big_stack(|| async {
-        let Some((dsn, base, name)) = fresh_pg().await else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        run_purpose(&dsn, fresh_base()).await;
-        drop_pg(&base, &name).await;
-    });
-}
-
 // ── one blob in two rooms: a receipt follows the row at its own placement ──
 
 /// v63.4.0 -- one blob named by a file row in each of two rooms. A receipt
@@ -1638,17 +1563,6 @@ async fn a_receipt_follows_the_row_at_its_own_placement_sqlite() {
     run_two_rooms("sqlite::memory:", fresh_base()).await;
 }
 
-/// As the sqlite case.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_receipt_follows_the_row_at_its_own_placement_postgres() {
-    let Some((dsn, base, name)) = fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    run_two_rooms(&dsn, fresh_base()).await;
-    drop_pg(&base, &name).await;
-}
-
 // ── the bytes are offered for the audience they were received for ──
 
 /// v63.4.0 (CC 3.1.3.3): "a" holds a file received under B's row in the room
@@ -1745,17 +1659,6 @@ async fn bytes_are_offered_for_the_row_they_came_under_sqlite() {
     run_received_under("sqlite::memory:", fresh_base()).await;
 }
 
-/// As the sqlite case.
-#[tokio::test(flavor = "multi_thread")]
-async fn bytes_are_offered_for_the_row_they_came_under_postgres() {
-    let Some((dsn, base, name)) = fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    run_received_under(&dsn, fresh_base()).await;
-    drop_pg(&base, &name).await;
-}
-
 // ── C24: the kept list binds rules 2 to 4, never the signer ──
 
 /// A row of `family` (a registry pattern) by `a`, naming `b` in
@@ -1845,18 +1748,21 @@ async fn run_kept(dsn: &str) {
         "a named subject withdraws a row off the kept list (rule 2)"
     );
     assert!(by_signer);
+    // And so they do where their key says of itself besides that it is a machine's: that takes
+    // nothing back of what they withdrew (CIRISConstitution#335).
+    for (seed, what) in [(0xE7, "agent"), (0xE8, "node")] {
+        let c = person(seed, dsn).await;
+        let word = person_typed(seed, "sqlite::memory:", what).await.record;
+        for st in [&c.record, &word] {
+            let kept = a.engine.put_edition2_statement(st, None).await;
+            kept.expect("the door keeps both records of the key");
+        }
+        let said = kept_case(&a, &c, "chat:*", "chat:message:v1", 7_200).await;
+        assert_eq!(said, (true, true), "{what}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_kept_list_binds_named_parties_not_the_signer_sqlite() {
     run_kept("sqlite::memory:").await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_kept_list_binds_named_parties_not_the_signer_postgres() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    run_kept(&dsn).await;
 }

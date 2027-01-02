@@ -34,8 +34,6 @@
 //!   `tasks_invalid_argument`, `tasks_not_found`, `tasks_conflict`,
 //!   `tasks_backend`, `tasks_internal`.
 
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod service;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

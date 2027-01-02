@@ -27,9 +27,6 @@
 #![cfg(feature = "sqlite")]
 #![allow(clippy::too_many_lines, clippy::too_many_arguments)]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
 #[path = "common/verdict_log.rs"]
 mod verdict_log;
 
@@ -975,6 +972,7 @@ async fn found(founders: &[&Person]) -> Result<Founded, Fail> {
         })
         .collect();
     let nonce = fresh();
+    let holder = [founders[0].pen.iss.as_str()];
     let f = setup(
         "found_room",
         found_room(
@@ -983,7 +981,7 @@ async fn found(founders: &[&Person]) -> Result<Founded, Fail> {
                 kind: GroupKind::Community,
                 name: "table",
                 founders: &fs,
-                duty_holders: &[],
+                duty_holders: &[("moderate", &holder)],
                 consensus_protocol: "majority",
                 founded_at_ms: 1_000,
                 nonce: &nonce,
@@ -1087,6 +1085,7 @@ async fn accept_scene(c: &Cast, plan: &Plan) -> Result<Scene, Fail> {
                     &prop_row.0,
                     None,
                     &rv(&s.voice),
+                    &[],
                     s.at,
                 ),
             )?
@@ -1122,6 +1121,7 @@ async fn accept_scene(c: &Cast, plan: &Plan) -> Result<Scene, Fail> {
                 group: &fo.group,
                 member: &c.a.pen.iss,
                 head: &fo.row.0,
+                further_heads: &[],
                 effective_at_ms: 7_000,
                 asserted_at_ms: 7_000,
                 voice: RoomVoice::Public,
@@ -1199,6 +1199,7 @@ async fn vote_scene(c: &Cast, plan: &Plan, votes: Votes) -> Result<Scene, Fail> 
                 group: &fo.group,
                 member: &c.x.pen.iss,
                 head: &fo.row.0,
+                further_heads: &[],
                 effective_at_ms: 5_500,
                 asserted_at_ms: 5_500,
                 // the row names the newest place of the device that signs it
@@ -1875,7 +1876,7 @@ where
 /// The table, one act at a time on each backend: a test apiece, so a slow
 /// runner reads the acts side by side and none nears its time bound.
 macro_rules! table {
-    ($sqlite:ident, $postgres:ident, $act:expr) => {
+    ($sqlite:ident, $act:expr) => {
         #[test]
         fn $sqlite() {
             big(|| async {
@@ -1884,49 +1885,9 @@ macro_rules! table {
                     .assert();
             });
         }
-
-        #[cfg(feature = "postgres")]
-        #[test]
-        fn $postgres() {
-            big(|| async {
-                let mut dbs: Vec<(String, String, String)> = Vec::new();
-                for _ in 0..3 {
-                    let Some(d) = fresh_pg::fresh_pg().await else {
-                        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                        for (_, base, name) in dbs {
-                            fresh_pg::drop_pg(&base, &name).await;
-                        }
-                        return;
-                    };
-                    dbs.push(d);
-                }
-                let report = run(
-                    [dbs[0].0.as_str(), dbs[1].0.as_str(), dbs[2].0.as_str()],
-                    "postgres",
-                    &[$act],
-                )
-                .await;
-                for (_, base, name) in dbs {
-                    fresh_pg::drop_pg(&base, &name).await;
-                }
-                report.assert();
-            });
-        }
     };
 }
 
-table!(
-    sqlite_persons_and_devices_accept,
-    postgres_persons_and_devices_accept,
-    Act::Accept
-);
-table!(
-    sqlite_persons_and_devices_vote,
-    postgres_persons_and_devices_vote,
-    Act::Vote
-);
-table!(
-    sqlite_persons_and_devices_withdraw,
-    postgres_persons_and_devices_withdraw,
-    Act::Withdraw
-);
+table!(sqlite_persons_and_devices_accept, Act::Accept);
+table!(sqlite_persons_and_devices_vote, Act::Vote);
+table!(sqlite_persons_and_devices_withdraw, Act::Withdraw);

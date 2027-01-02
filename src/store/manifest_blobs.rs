@@ -2,7 +2,7 @@
 //! ([`crate::federation::blobs::ManifestBlobs`]), for the backends that hold
 //! both the statements and the bytes.
 
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 async fn inline<B: crate::federation::BlobStorage + ?Sized>(
     b: &B,
     sha256: &[u8; 32],
@@ -19,17 +19,6 @@ async fn inline<B: crate::federation::BlobStorage + ?Sized>(
 #[cfg(feature = "sqlite")]
 #[async_trait::async_trait]
 impl crate::federation::blobs::ManifestBlobs for super::sqlite::SqliteBackend {
-    async fn manifest_blob(
-        &self,
-        sha256: &[u8; 32],
-    ) -> Result<Option<Vec<u8>>, crate::federation::Error> {
-        inline(self, sha256).await
-    }
-}
-
-#[cfg(feature = "postgres")]
-#[async_trait::async_trait]
-impl crate::federation::blobs::ManifestBlobs for super::postgres::PostgresBackend {
     async fn manifest_blob(
         &self,
         sha256: &[u8; 32],

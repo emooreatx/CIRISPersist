@@ -46,8 +46,6 @@ use super::caller::CallerScope;
 /// when calling this helper.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BackendKind {
-    /// Postgres dialect (`$n` placeholders, `= ANY($n)` array membership).
-    Postgres,
     /// SQLite dialect (`?` placeholders, `IN (?,?,…)` membership).
     Sqlite,
 }
@@ -275,17 +273,9 @@ pub fn cohort_scope_sql_predicate_full(
                         .rsplit_once('.')
                         .map_or(String::new(), |(q, _)| format!("{q}."));
                     let subjects = match backend {
-                        BackendKind::Postgres => "cirislens.attestation_subjects",
                         BackendKind::Sqlite => "attestation_subjects",
                     };
                     let keys = match backend {
-                        BackendKind::Postgres => {
-                            let ph = placeholder(backend, &mut next);
-                            params.push(ScopeParam::KeyList(
-                                admission.self_key_ids.iter().cloned().collect(),
-                            ));
-                            format!("= ANY({ph})")
-                        }
                         BackendKind::Sqlite => {
                             let phs: Vec<String> = admission
                                 .self_key_ids
@@ -319,15 +309,10 @@ pub fn cohort_scope_sql_predicate_full(
     }
 }
 
-/// Emit a `$n` (Postgres) or `?` (SQLite) placeholder, advancing the
-/// Postgres counter.
-fn placeholder(backend: BackendKind, next: &mut usize) -> String {
+/// Emit a `?` (SQLite) placeholder. The counter is kept for the callers
+/// that thread it; SQLite's placeholders do not count.
+fn placeholder(backend: BackendKind, _next: &mut usize) -> String {
     match backend {
-        BackendKind::Postgres => {
-            let s = format!("${next}");
-            *next += 1;
-            s
-        }
         BackendKind::Sqlite => "?".to_string(),
     }
 }
@@ -366,13 +351,6 @@ fn target_membership_branch(
     }
 
     let membership = match backend {
-        BackendKind::Postgres => {
-            let ph = placeholder(backend, next); // single array param
-            params.push(ScopeParam::KeyList(
-                admission_keys.iter().cloned().collect(),
-            ));
-            format!("{target_col} = ANY({ph})")
-        }
         BackendKind::Sqlite => {
             let mut phs = Vec::with_capacity(admission_keys.len());
             for k in admission_keys {
@@ -418,7 +396,7 @@ mod tests {
 
     #[test]
     fn unauthenticated_admits_only_broad_tiers_both_backends() {
-        for backend in [BackendKind::Postgres, BackendKind::Sqlite] {
+        for backend in [BackendKind::Sqlite] {
             let (frag, params) = cohort_scope_sql_predicate(
                 backend,
                 "t.cohort_scope",
@@ -438,30 +416,6 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_singleton_postgres_self_target_eq_identity() {
-        let (frag, params) = cohort_scope_sql_predicate(
-            BackendKind::Postgres,
-            "t.cohort_scope",
-            "t.cohort_target_id",
-            &auth_singleton(),
-        );
-        // broad tiers (no community — it's membership-gated now)
-        assert!(frag.contains("t.cohort_scope IN ('species','biosphere','federation')"));
-        // self: target == reader identity ($1). No join, no subquery.
-        assert!(frag.contains("(t.cohort_scope = 'self' AND t.cohort_target_id = ANY($1))"));
-        assert!(
-            !frag.contains("EXISTS"),
-            "target-membership uses no subquery"
-        );
-        assert!(!frag.contains("occurrence_key_id"), "no emitter join");
-        // family + community constant-false (no admission sets)
-        assert!(frag.contains("(t.cohort_scope = 'family' AND 1=0)"));
-        assert!(frag.contains("(t.cohort_scope IN ('community','affiliations') AND 1=0)"));
-        // only the identity param
-        assert_eq!(params, vec![ScopeParam::KeyList(vec!["occ-1".to_string()])]);
-    }
-
-    #[test]
     fn authenticated_singleton_sqlite_uses_question_placeholder() {
         let (frag, params) = cohort_scope_sql_predicate(
             BackendKind::Sqlite,
@@ -473,35 +427,6 @@ mod tests {
         assert!(!frag.contains("$1"), "sqlite never emits $n");
         assert!(frag.contains("(t.cohort_scope = 'family' AND 1=0)"));
         assert_eq!(params, vec![ScopeParam::Key("occ-1".to_string())]);
-    }
-
-    #[test]
-    fn authenticated_full_postgres_target_any_arrays() {
-        let (frag, params) = cohort_scope_sql_predicate(
-            BackendKind::Postgres,
-            "t.cohort_scope",
-            "t.cohort_target_id",
-            &auth_full(),
-        );
-        // self: target ∈ {id-1, occ-1} via ANY($1) (v46.3.1)
-        assert!(frag.contains("(t.cohort_scope = 'self' AND t.cohort_target_id = ANY($1))"));
-        // family: target ∈ reader families via ANY($2)
-        assert!(frag.contains("(t.cohort_scope = 'family' AND t.cohort_target_id = ANY($2))"));
-        // community: target ∈ reader communities via ANY($3)
-        assert!(frag.contains(
-            "(t.cohort_scope IN ('community','affiliations') AND t.cohort_target_id = ANY($3))"
-        ));
-        assert!(!frag.contains("EXISTS"));
-        assert!(!frag.contains("federation_families"), "no roster join");
-        // params: identity, family-set, community-set (BTreeSet sorts F1<F2)
-        assert_eq!(
-            params,
-            vec![
-                ScopeParam::KeyList(vec!["id-1".to_string(), "occ-1".to_string()]),
-                ScopeParam::KeyList(vec!["F1".to_string(), "F2".to_string()]),
-                ScopeParam::KeyList(vec!["C1".to_string()]),
-            ]
-        );
     }
 
     #[test]
@@ -532,18 +457,11 @@ mod tests {
 
     #[test]
     fn with_dimension_keeps_sensitive_leaves_node_only_both_backends() {
-        for (backend, expect_occ, expect_dim) in [
-            (
-                BackendKind::Postgres,
-                "= $2",
-                "substr(t.dimension, 1, 17) = 'config:admission:'",
-            ),
-            (
-                BackendKind::Sqlite,
-                "= ?",
-                "substr(t.dimension, 1, 17) = 'config:admission:'",
-            ),
-        ] {
+        for (backend, expect_occ, expect_dim) in [(
+            BackendKind::Sqlite,
+            "= ?",
+            "substr(t.dimension, 1, 17) = 'config:admission:'",
+        )] {
             let (frag, params) = cohort_scope_sql_predicate_with_dimension(
                 backend,
                 "t.cohort_scope",
@@ -588,14 +506,6 @@ mod tests {
     #[test]
     fn local_tier_rows_are_their_producers_alone() {
         let (frag, params) = local_tier_sql_predicate(
-            BackendKind::Postgres,
-            "tier",
-            "attesting_key_id",
-            &auth_singleton(),
-        );
-        assert_eq!(frag, "(tier <> 'local' OR attesting_key_id = $1)");
-        assert_eq!(params, vec![ScopeParam::Key("occ-1".to_string())]);
-        let (frag, params) = local_tier_sql_predicate(
             BackendKind::Sqlite,
             "tier",
             "attesting_key_id",
@@ -624,7 +534,7 @@ mod tests {
     /// sensitive leaves to the collective again.
     #[test]
     fn every_attestation_door_composes_the_dimension_aware_predicate() {
-        for file in ["src/store/sqlite.rs", "src/store/postgres.rs"] {
+        for file in ["src/store/sqlite.rs"] {
             let src =
                 std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/").to_owned() + file)
                     .unwrap();
@@ -664,16 +574,16 @@ mod tests {
     #[test]
     fn community_row_targeted_elsewhere_is_not_admitted() {
         let (frag, _) = cohort_scope_sql_predicate(
-            BackendKind::Postgres,
+            BackendKind::Sqlite,
             "t.cohort_scope",
             "t.cohort_target_id",
             &auth_full(), // admitted community = {C1}
         );
-        // The only community admission is target ∈ ANY($3) where $3 = [C1].
+        // The only community admission is target IN (?) where ? = C1.
         // A row with cohort_target_id = 'C2' fails that membership — there
         // is no emitter-shared-cohort path that could admit it.
         assert!(frag.contains(
-            "(t.cohort_scope IN ('community','affiliations') AND t.cohort_target_id = ANY($3))"
+            "(t.cohort_scope IN ('community','affiliations') AND t.cohort_target_id IN (?))"
         ));
         assert!(
             !frag.contains("members"),
@@ -684,7 +594,7 @@ mod tests {
     #[test]
     fn fragment_is_parenthesized_for_and_composition() {
         for scope in [unauth(), auth_singleton(), auth_full()] {
-            for backend in [BackendKind::Postgres, BackendKind::Sqlite] {
+            for backend in [BackendKind::Sqlite] {
                 let (frag, _) = cohort_scope_sql_predicate(
                     backend,
                     "t.cohort_scope",

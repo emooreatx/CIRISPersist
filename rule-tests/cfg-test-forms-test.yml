@@ -21,7 +21,7 @@ valid:
   - |
     #[cfg(all(
         any(test, feature = "test-anchor"),
-        any(feature = "postgres", feature = "sqlite")
+        any(feature = "ceg", feature = "sqlite")
     ))]
     mod t {}
 invalid:

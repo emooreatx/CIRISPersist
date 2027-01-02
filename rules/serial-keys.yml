@@ -1,11 +1,6 @@
 # CIRISPersist#1003 — every `#[serial_test::serial(…)]` names the shared
 # resource it guards, from this closed list, one line of reason each:
 #
-#   postgres               under `cargo test` (one process) `test_pg::dsn()` hands
-#                          every test that process's ONE database; this lock is
-#                          what isolates them there. Inert under nextest (a process,
-#                          so a database, per test). A test that owns its database
-#                          (`isolated_dsn`/`empty_dsn`) or touches none carries none.
 #   test_anchor_env        mutates the anchor environment variables (process-global;
 #                          integration binaries only, #738).
 #   engine_singleton       installs the process-global PyO3 `ENGINE_SINGLETON`.
@@ -27,7 +22,7 @@ rule:
   kind: attribute_item
   regex: '^#\[\s*(serial_test::)?(serial|parallel|file_serial)\b'
   not:
-    regex: '^#\[\s*serial_test::serial\s*\(\s*(postgres|test_anchor_env|engine_singleton|gil_teardown|runtime_teardown_gauge|env_ciris_data_dir|genesis_scratch)(\s*,\s*(postgres|test_anchor_env|engine_singleton|gil_teardown|runtime_teardown_gauge|env_ciris_data_dir|genesis_scratch))*\s*\)\s*\]$'
+    regex: '^#\[\s*serial_test::serial\s*\(\s*(test_anchor_env|engine_singleton|gil_teardown|runtime_teardown_gauge|env_ciris_data_dir|genesis_scratch)(\s*,\s*(test_anchor_env|engine_singleton|gil_teardown|runtime_teardown_gauge|env_ciris_data_dir|genesis_scratch))*\s*\)\s*\]$'
 files:
   - src/**/*.rs
   - tests/**/*.rs

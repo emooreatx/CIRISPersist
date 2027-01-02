@@ -159,25 +159,12 @@ fn the_agent_engine_survives_the_node_seat_sqlite() {
     the_agent_engine_survives_the_node_taking_the_seat(&dsn, "sqlite");
 }
 
-#[cfg(feature = "postgres")]
-#[test]
-fn the_agent_engine_survives_the_node_seat_postgres() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipping: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    the_agent_engine_survives_the_node_taking_the_seat(&dsn, "postgres");
-    eprintln!("node_seat_view postgres: RAN");
-}
-
 /// The node key the backend holds right after the Python open, read off the
 /// backend itself (a per-call view would fill an empty seat and hide the
 /// constructor's own answer).
 fn held_after_open(e: &PyEngine) -> Option<String> {
     use crate::federation::FederationDirectory as _;
     match e.engine_dispatch() {
-        #[cfg(feature = "postgres")]
-        crate::engine::BackendDispatch::Postgres(b) => b.node_key_id(),
         #[cfg(feature = "sqlite")]
         crate::engine::BackendDispatch::Sqlite(b) => b.node_key_id(),
     }
@@ -218,14 +205,4 @@ fn the_python_open_sets_the_identity_ref_sqlite() {
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("sqlite:///{}", dir.path().join("node.db").display());
     the_python_open_tells_the_backend_the_identity_ref(&dsn, "sqlite");
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-fn the_python_open_sets_the_identity_ref_postgres() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipping: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    the_python_open_tells_the_backend_the_identity_ref(&dsn, "postgres");
 }

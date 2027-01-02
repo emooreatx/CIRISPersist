@@ -7,7 +7,7 @@
 //! A successor bundle cannot be made in a test (it needs the holders'
 //! keys), so the success of a withdraw/supersede is not witnessed here; every
 //! refusal before and after the kernel is.
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
 
 use ciris_persist::ask::accord_root::{
     holders_in_force, node_reader, seat_change, HolderSignatureError,

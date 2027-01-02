@@ -2,9 +2,6 @@
 //! counted, once, and only then. Both backends. Its own file: the count is the
 //! process's.
 #![cfg(feature = "sqlite")]
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
@@ -113,11 +110,9 @@ async fn slot(e: &Engine, sha: &[u8; 32], key: &str) -> Option<(String, String, 
     if let Some(b) = e.sqlite_backend() {
         return b.get_at_rest_grant_row(sha, key).await.expect("slot");
     }
-    #[cfg(feature = "postgres")]
-    {
-        if let Some(b) = e.postgres_backend() {
-            return b.get_at_rest_grant_row(sha, key).await.expect("slot");
-        }
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(b) = e.backend() {
+        return b.get_at_rest_grant_row(sha, key).await.expect("slot");
     }
     panic!("no backend");
 }
@@ -227,13 +222,4 @@ async fn unprojected_counted(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unprojected_content_grant_is_counted_once() {
     unprojected_counted("sqlite::memory:").await;
-    #[cfg(feature = "postgres")]
-    {
-        if let Some((dsn, base, name)) = fresh_pg::fresh_pg().await {
-            unprojected_counted(&dsn).await;
-            fresh_pg::drop_pg(&base, &name).await;
-        } else {
-            eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        }
-    }
 }

@@ -152,17 +152,3 @@ async fn the_people_count_is_distinct_production_benefit_in_the_window_sqlite() 
     b.run_migrations().await.unwrap();
     body(&b, &uuid::Uuid::new_v4().simple().to_string()).await
 }
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn the_people_count_is_distinct_production_benefit_in_the_window_postgres() {
-    use crate::store::Backend as _;
-    let Some(dsn) = crate::test_pg::empty_dsn() else {
-        return;
-    };
-    let b = crate::store::postgres::PostgresBackend::connect(&dsn)
-        .await
-        .unwrap();
-    b.run_migrations().await.unwrap();
-    body(&b, &uuid::Uuid::new_v4().simple().to_string()).await
-}

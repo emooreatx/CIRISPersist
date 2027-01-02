@@ -7,7 +7,7 @@
 //!
 //! Both backends; Postgres on `CIRIS_PERSIST_TEST_PG_URL`, skipped without it.
 
-#![cfg(all(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::blobs::{may_offer_blob, rooms_read_for};
@@ -232,26 +232,4 @@ fn fresh_base() -> u64 {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unrelated_waiting_room_is_not_read_sqlite() {
     run("sqlite::memory:", fresh_base()).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unrelated_waiting_room_is_not_read_postgres() {
-    let Ok(base) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("an_unrelated_waiting_room_is_not_read_postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let name = format!("t_{}", uuid::Uuid::new_v4().simple());
-    let (client, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    client
-        .batch_execute(&format!("CREATE DATABASE {name}"))
-        .await
-        .expect("create db");
-    let (head, _) = base.rsplit_once('/').expect("a DSN with a database");
-    run(&format!("{head}/{name}"), fresh_base()).await;
-    let _ = client
-        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .await;
 }

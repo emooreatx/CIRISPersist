@@ -1,0 +1,43 @@
+name: pgout, every test that exists, per feature set
+on:
+  push:
+    branches: ['try/pgout-list**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+jobs:
+  list:
+    name: list ${{ matrix.set }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        set: [default, core, cirisaudit, secrets, cirisgraph, telemetry, rest, test-anchor, test-anchor-pg, ceg, ceg-shipped]
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - name: list
+        run: |
+          mkdir -p out
+          if [ "${{ matrix.set }}" = default ]; then F=""; else
+            F="$(python3 scripts/ci_feature_matrix.py set '${{ matrix.set }}')" || { echo "no such set in this tree"; echo none > out/${{ matrix.set }}.txt; exit 0; }
+          fi
+          echo "features: $F" | tee out/${{ matrix.set }}.features
+          cargo nextest list --features "$F" --all-targets -E 'not kind(bench)' --message-format oneline 2> out/${{ matrix.set }}.err | sort > out/${{ matrix.set }}.txt
+          wc -l out/${{ matrix.set }}.txt
+          tail -5 out/${{ matrix.set }}.err
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: list-${{ matrix.set }}
+          path: out
