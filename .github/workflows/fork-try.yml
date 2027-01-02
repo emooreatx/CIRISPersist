@@ -1,0 +1,62 @@
+name: records of a host, and the build of a host
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  named:
+    name: green, and the planted
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: green
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; echo "F=$F" >> "$GITHUB_ENV"
+          cargo nextest run --no-fail-fast --features "$F" --lib --test ceg_rows_clock --test ceg_keys -E 'test(/agent_records::tests|rows::tests|agent_/) or binary(ceg_rows_clock) or binary(ceg_keys)'
+      - name: the planted mistakes
+        if: always()
+        run: |
+          cp -r src /tmp/src; cp -r tests/answers /tmp/answers
+          back() { cp -r /tmp/src/store/ceg/. src/store/ceg/; touch src/store/ceg/*.rs src/store/ceg/rows/*.rs; rm -rf tests/answers; cp -r /tmp/answers tests/answers; }
+          W='test(agent_records::tests::the_same_answers_as_sqlite) or test(every_read_answers) or test(a_genesis_is_written) or test(a_genesis_that_was_cut) or test(receipts_are_merged) or test(a_writer_that_panicked)'
+          try() { echo "PLANTED $1"; git diff --stat | tail -4; cargo nextest run --no-fail-fast --features "$F" --lib -E "$W" > /tmp/out 2>&1 && echo "STAYED GREEN"; grep -aE "^error|  (PASS|FAIL) |Summary" /tmp/out | sort -u; grep -a -A4 "panicked at" /tmp/out | cut -c1-700 | head -40; back; }
+          cat > /tmp/one.py <<'P'
+          import gzip, glob, json, re
+          for f in glob.glob('tests/answers/agent_records/*') + glob.glob('tests/answers/statements/*'):
+              l = gzip.open(f, 'rt').read().split('\n')
+              # the last line whose answer holds a text of a row or a statement: its first digit is another one
+              k = max(n for n, x in enumerate(l) if n and re.search(r'"[0-9a-f]{64}"', x))
+              a, b, c = l[k].split(' ', 2)
+              c = re.sub(r'"([0-9a-f])([0-9a-f]{63})"', lambda m: '"%x%s"' % (int(m[1], 16) ^ 1, m[2]), c, count=1)
+              json.loads(c); l[k] = ' '.join([a, b, c]); print('CHANGED', f, 'line', k)
+              gzip.open(f, 'wt').write('\n'.join(l))
+          P
+          python3 /tmp/one.py; try "one answer of each file"
+          rm -r tests/answers/agent_records tests/answers/statements; try "the files are away"
+          sed -i 's/since_ms: 5 + row/since_ms: 6 + row/' src/store/ceg/agent_tests.rs
+          sed -i 's/"S-att"/"S-atu"/; s/4001/4001/; s/fn receipt(n: u8) -> Vec<u8> {/fn receipt(n: u8) -> Vec<u8> {\n    let n = n ^ 64;/; s/Value::Uint(1_000 + n)/Value::Uint(1_001 + n)/' src/store/ceg/rows/tests.rs
+          try "the generators make other calls"
+          sed -i '/assert_eq!.*AT-THE-CUT/d' src/store/ceg/agent_tests.rs src/store/ceg/rows/tests.rs
+          try "NO MISTAKE, without the comparison with SQLite (is green)"
+          sed -i '/assert_eq!.*AT-THE-CUT/d' src/store/ceg/agent_tests.rs src/store/ceg/rows/tests.rs
+          sed -i 's/Ok(notes(store, rows, limit as usize)?)/Ok(notes(store, rows, limit as usize + 1)?)/' src/store/ceg/agent_records.rs
+          sed -i 's/Ok(s.subjects(&family, after.as_deref(), limit)?)/Ok(s.subjects(\&family, after.as_deref(), limit + 1)?)/' src/store/ceg/rows.rs
+          try "the store answers wrongly, without the comparison with SQLite"
+      - name: Clippy
+        if: always()
+        run: git checkout -q . && cargo clippy --features "$F" --lib --tests -- -D warnings
