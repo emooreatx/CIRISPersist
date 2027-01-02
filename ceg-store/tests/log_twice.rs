@@ -3,7 +3,7 @@
 mod log_common;
 use ceg_store::{
     files::{Durability, Files},
-    log::{Change, Damage, Log, Settings, LOOSE, PIECES},
+    log::{Change, Damage, Harm, Log, Settings, LOOSE, PIECES},
     types::{Id, Put},
     Error,
 };
@@ -21,6 +21,9 @@ impl Files for Disk1 {
     }
     fn delete(&self, name: &str) -> ceg_store::Result<()> {
         self.0.delete(name)
+    }
+    fn names(&self, folder: &str) -> ceg_store::Result<Option<Vec<String>>> {
+        self.0.names(folder)
     }
     fn free_space(&self) -> ceg_store::Result<Option<u64>> {
         Ok(None)
@@ -80,7 +83,7 @@ fn look_as(files: &Disk1, mut m: Model, settings: Settings) -> Result<Shown, Err
     if some {
         // what was overwritten just now is damaged no more
         let still = log.walk(Default::default(), &TestRule, &mut |_| Ok(()))?;
-        damage.retain(|d| still.contains(d));
+        damage.retain(|d| has(&still, d));
     }
     let mut things = BTreeMap::new();
     let mut say = |name: String, is| match is {
@@ -103,20 +106,31 @@ fn look_as(files: &Disk1, mut m: Model, settings: Settings) -> Result<Shown, Err
     Ok(Shown { things, damage, cut: found.cut, index: m })
 }
 
+/// Whether this is told of too. What stands next to it depends on where the reading began.
+fn has(told: &[Damage], d: &Damage) -> bool {
+    let what = |d: &Damage| (d.kind, d.file.clone(), d.at, d.len, d.statement);
+    told.iter().any(|t| what(t) == what(d))
+}
+
 /// These are mended by the open that tells of them: the next one has nothing to tell.
 fn is_mended(d: &Damage) -> bool {
-    d.file == "tidying" || d.file == "own-first"
+    ["tidying", "own-first", "confirmed"].contains(&&*d.file)
 }
 
 /// What is not there any more, and that nothing on the disk says, is told once, by the open that sees it: a chain
 /// that was lost whole and is begun anew, and what only the index knew of.
 fn is_told_once(d: &Damage, before: &Image, bare: &Option<Shown>, now: &Image, told: &[Damage]) -> bool {
-    let nothing_there = before.get(&d.file).is_none_or(|f| d.at >= f.len() as u64);
-    let begun_anew = (d.at, d.len) == (0, 0) && now.contains_key(&d.file);
+    // a file that is no longer than a header and has none is no segment
+    let is_empty = |f: &[u8]| {
+        f.len() <= 1024 && [0, 512].iter().all(|at| f.get(*at..).is_none_or(|b| !b.starts_with(b"cegstor1")))
+    };
+    let nothing_there =
+        before.get(&d.file).is_none_or(|f| d.at >= f.len() as u64 || d.kind == Harm::Segment && is_empty(f));
+    let begun_anew = matches!(d.kind, Harm::BegunAnew | Harm::Note) && now.contains_key(&d.file);
     // the first segment of the own facts is lost, and nothing sound says where they begin: the next open says that
     let begins_later =
         d.file == "own-00000001" && (d.at, d.len) == (0, 0) && told.iter().any(|t| t.file == "own-first");
-    begun_anew || begins_later || nothing_there && bare.as_ref().is_none_or(|b| !b.damage.contains(d))
+    begun_anew || begins_later || nothing_there && bare.as_ref().is_none_or(|b| !has(&b.damage, d))
 }
 
 fn twice(image: &Image, durability: Durability, index: &Model, what: &str) -> Option<bool> {
@@ -126,8 +140,19 @@ fn twice(image: &Image, durability: Durability, index: &Model, what: &str) -> Op
     // with an index or with none, both open or both refuse, but where nothing but the index is left
     let left = image.iter().any(|(n, f)| match &n[..] {
         // where syncs are not kept, the notes of a first open may arrive alone
-        "newest-log" | "newest-own" => noted(f) > u32::from(durability == Durability::BestEffort),
+        // and it says nothing of the other log, if its own one is there
+        "newest-log" | "newest-own" => {
+            let own = if n == "newest-log" { "log-" } else { "own-0" };
+            let begun = |f: &(&String, &Vec<u8>)| f.0.starts_with(own) && f.1.starts_with(b"cegstor1");
+            noted(f) > u32::from(durability == Durability::BestEffort) && !image.iter().any(|f| begun(&f))
+        }
         n if n.starts_with("log-") || n.starts_with("own-0") => f.len() > 1024,
+        // the word of a log that is just begun says nothing either
+        "confirmed" => {
+            f.chunks(512).any(|w| w.starts_with(b"cegsures") && w.len() >= 32 && w[12..20] != [1, 0, 0, 0, 0, 4, 0, 0])
+        }
+        // what is in the reserve says nothing
+        "reserve" => false,
         n => !n.starts_with("bytes") && !f.is_empty(),
     });
     let bare_why = bare.is_none().then(|| why(look(&Disk1(Mem::from(image.clone()), durability), Model::default())));
@@ -162,8 +187,10 @@ fn twice(image: &Image, durability: Durability, index: &Model, what: &str) -> Op
         s.things.iter().filter(|t| *t.1 != Is::Damaged).map(|t| (t.0.clone(), t.1.clone())).collect()
     };
     for m in [first.index.clone(), Model::default()] {
+        all_can_go(&Disk1(Mem::from(files.0.image()), durability), m.clone(), what);
         goes_on(&Disk1(Mem::from(files.0.image()), durability), m, what);
     }
+    let begun_at = index.covers;
     for keep in [true, false] {
         let index = if keep { first.index.clone() } else { Model::default() };
         let files = Disk1(Mem::from(files.0.image()), durability);
@@ -192,12 +219,27 @@ fn twice(image: &Image, durability: Durability, index: &Model, what: &str) -> Op
         };
         if !keep {
             // from nothing the walk goes over all of the log
+            // the files of a log that was begun anew are removed, and that is told by the open that did it
+            let removed = |d: &Damage| refused && (d.at, d.len) == (0, 0) && !now.contains_key(&d.file);
+            // The place of the index can lie in a hole: from there only the rest of it is seen, and from nothing all of it. So the first one
+            // lies in one that is told now, in the same file.
+            let in_a_hole = |d: &Damage| {
+                let holds = |t: &&Damage| t.file == d.file && t.at < d.at && t.at + t.len >= d.at + d.len;
+                d.kind == Harm::Hole
+                    && d.at == u64::from(if d.file.starts_with("own") { begun_at.1.offset } else { begun_at.0.offset })
+                    && second.damage.iter().filter(|t| t.kind == Harm::Hole).any(|t| holds(&t))
+            };
+            // a record that was overwritten only half is told of by the open that does it once more
+            let mended = |d: &Damage| place(image, d) != place(&now, d) && place(&now, d).first() == Some(&0xCE);
             let missing: Vec<_> = first
                 .damage
                 .iter()
                 .filter(|d| {
                     !is_mended(d)
-                        && !second.damage.contains(d)
+                        && !removed(d)
+                        && !mended(d)
+                        && !has(&second.damage, d)
+                        && !in_a_hole(d)
                         && !is_told_once(d, image, &bare, &now, &second.damage)
                         && place(&now, d) == place(&after, d)
                 })
@@ -216,6 +258,31 @@ fn noted(f: &[u8]) -> u32 {
         (crc32fast::hash(&b[..16]) == number(16)).then(|| number(12))
     };
     one(0).max(one(512)).unwrap_or(0)
+}
+
+/// When every row is erased and every fact deleted, no text is in any file of the logs, whatever was damaged.
+fn all_can_go(files: &Disk1, m: Model, what: &str) {
+    let what = format!("{what}, then all goes, from {:?}", m.covers);
+    let mut s = open(files, SETTINGS, m).unwrap_or_else(|e| panic!("{what}: {e}")).0;
+    let before = files.0.image();
+    let (log, m) = &mut s;
+    for row in m.rows.values().map(|e| e.row).collect::<std::collections::BTreeSet<_>>() {
+        m.add(&log.erase(&row, &m.voices(&row), &TestRule).unwrap_or_else(|e| panic!("{what}: {e}")));
+    }
+    for (space, key) in m.facts.keys().filter(|k| k.0 < LOOSE).cloned().collect::<Vec<_>>() {
+        let c = log.change(&[Change { space, key: &key, value: None }], &|s, k| m.fact(s, k));
+        m.add(&c.unwrap_or_else(|e| panic!("{what}: {e}")));
+    }
+    let now = files.0.image();
+    assert!(s.0.aside().iter().all(|a| now[&a.file] == before[&a.file]), "{what}: a file set aside has changed");
+    for (name, f) in now {
+        // the files of a lost log are set aside, and no erasure reaches them
+        let aside = s.0.aside().iter().any(|a| a.file == name);
+        if (name.starts_with("log-") || name.starts_with("own-")) && !aside {
+            let text = tags(&f).next().map(String::from_utf8_lossy);
+            assert!(text.is_none(), "{what}: {text:?} is left in {name}");
+        }
+    }
 }
 
 /// After the open every kind of change is taken, and a third open, from nothing, shows what was written.
@@ -244,7 +311,7 @@ fn goes_on(files: &Disk1, m: Model, what: &str) {
     let c = log.change(&[Change { space: 7, key: b"new", value: Some(b"new") }], &|s, k| m.fact(s, k));
     m.add(&c.unwrap_or_else(|e| panic!("{what}: a new fact: {e}")));
     let piece = [5; 3000];
-    let c = log.put_piece(&[9; 32], piece.len() as u64, &mut &piece[..], &|s, k| m.fact(s, k));
+    let c = log.put_whole(&[9; 32], piece.len() as u64, &mut &piece[..], &|s, k| m.fact(s, k));
     m.add(&c.unwrap_or_else(|e| panic!("{what}: a piece: {e}")));
     // every second row that was there, and one of the new ones
     let gone: Vec<Id> = rows.into_iter().step_by(2).chain([[1; 32]]).collect();
@@ -265,7 +332,7 @@ fn goes_on(files: &Disk1, m: Model, what: &str) {
     for e in m.rows.values().filter(|e| gone.contains(&e.row)) {
         let read = log.statement(e.at, &e.statement);
         assert!(!matches!(read, Ok(s) if s.bytes.is_some()), "{what}: an erased row is served");
-        assert!(m.erased.contains(&e.row), "{what}: an erasure is forgotten");
+        assert!(m.erased.contains(&e.number), "{what}: an erasure is forgotten");
     }
 }
 
