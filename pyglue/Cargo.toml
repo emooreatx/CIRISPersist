@@ -1,0 +1,122 @@
+[package]
+name = "ciris-persist-py"
+version = "63.11.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "The Python surface of CIRISPersist."
+publish = false
+
+[lib]
+name = "ciris_persist_py"
+crate-type = ["cdylib", "rlib"]
+
+# a workspace of its own, wherever it stands
+[workspace]
+
+[features]
+default = []
+# the Python module: the interpreter brings its own symbols
+extension-module = ["pyo3/extension-module"]
+# tests only: a call that panics
+test-panic = []
+sqlite = ["ciris-persist/sqlite", "dep:rusqlite"]
+ceg = ["ciris-persist/ceg", "dep:ceg-store", "sqlite"]
+test-anchor = ["ciris-persist/test-anchor"]
+ceg-under-test = ["ciris-persist/ceg-under-test", "ceg"]
+classify = ["ciris-persist/classify"]
+scrub = ["ciris-persist/scrub", "classify"]
+secrets = ["ciris-persist/secrets", "classify"]
+encrypted-kv = ["ciris-persist/encrypted-kv", "sqlite"]
+cirisgraph = ["ciris-persist/cirisgraph"]
+cirisaudit = ["ciris-persist/cirisaudit"]
+telemetry = ["ciris-persist/telemetry", "cirisgraph"]
+cirisincident = ["ciris-persist/cirisincident"]
+cirislens_tasks = ["ciris-persist/cirislens_tasks"]
+cirislens_thoughts = ["ciris-persist/cirislens_thoughts"]
+cirislens_correlations = ["ciris-persist/cirislens_correlations"]
+cirislens_tickets = ["ciris-persist/cirislens_tickets"]
+cirislens_deferral_reports = ["ciris-persist/cirislens_deferral_reports"]
+cirislens_maintenance_locks = ["ciris-persist/cirislens_maintenance_locks"]
+cirislens_creation_ceremonies = ["ciris-persist/cirislens_creation_ceremonies"]
+cirislens_wa_cert = ["ciris-persist/cirislens_wa_cert"]
+cirislens_service_token_revocation = ["ciris-persist/cirislens_service_token_revocation"]
+cirislens_legacy_migration = ["ciris-persist/cirislens_legacy_migration"]
+
+[dependencies]
+ciris-persist = { path = "..", features = ["host"] }
+ceg-store = { path = "../ceg-store", optional = true }
+ciris-keyring = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.6.0", version = "27", default-features = false, features = ["software", "pqc-ml-dsa"] }
+ciris-verify-core = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.6.0", version = "27", default-features = false, features = ["std", "pqc"] }
+ciris-crypto = { git = "https://github.com/CIRISAI/CIRISVerify", tag = "v27.6.0", version = "27", features = ["ed25519", "pqc-ml-dsa", "hybrid-kex", "key-grant", "kdf"] }
+pyo3 = { version = "0.29", features = ["abi3-py310"] }
+libc = { version = "0.2" }
+# the lock of the first start
+fs4           = { version = "0.13" }
+rusqlite = { version = "0.41", features = ["backup", "serde_json", "functions"], optional = true }
+tokio = { version = "1", features = ["rt", "sync", "macros", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }
+serde_jcs = "=0.2.0"
+chrono = { version = "0.4", default-features = false, features = ["serde", "std", "clock"] }
+tracing = "0.1"
+base64 = "0.22"
+hex = "0.4"
+uuid = { version = "1", features = ["serde", "v4", "v5", "rng-getrandom"] }
+getrandom = { version = "0.2" }
+ed25519-dalek = { version = "2", features = ["rand_core", "zeroize"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.hybrid-array]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.x25519-dalek]
+opt-level = 3
+[profile.dev.package.x-wing]
+opt-level = 3
+[profile.dev.package.subtle]
+opt-level = 3
+[profile.dev.package.ciris-crypto]
+opt-level = 3
+
+[profile.dev.package.ceg-store]
+opt-level = 2
+[profile.dev.package.redb]
+opt-level = 2
+debug-assertions = false
+
+[profile.panic-debug]
+inherits = "release"
+debug = "full"
+strip = "none"
+incremental = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
+overflow-checks = true
