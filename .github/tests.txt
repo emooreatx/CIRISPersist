@@ -1,0 +1,2 @@
+none#--test ask_moderation --test takedown_rooms --test erasure_stalled --test erasure_room_key --test let_in_after_a_removal --test persons_in_moderation --test persons_in_rooms --test removal_closes_the_room --test beside_open_close|not test(/postgres/)
+mends#--test acts_of_a_removed_device --test persons_in_rooms --test persons_in_moderation --test ask_moderation --test erasure_stalled --test takedown_rooms|not test(/postgres/)

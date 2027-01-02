@@ -1,0 +1,281 @@
+--- a/src/ask/moderation.rs	2027-01-02 00:42:41.269769997 -0600
++++ b/src/ask/moderation.rs	2027-01-02 00:42:41.271299143 -0600
+@@ -1156,9 +1156,8 @@
+     })
+ }
+ 
+-/// Whether `r` is by one of `keys`: signed by it, or by a device that signed for it. The
+-/// device may have been taken off since; which of its rows still count is the Kernel's to
+-/// say, over the row's own past, and it is given every one.
++/// Whether `r` names one of `keys` as its signer or its author: enough to give the row to the
++/// Kernel, which says whose it is ([`seats::whose_row`]).
+ fn is_by(r: &PRow, keys: &BTreeSet<Key>) -> bool {
+     keys.contains(&r.signer) || r.author.as_ref().is_some_and(|a| keys.contains(a))
+ }
+@@ -1262,18 +1261,28 @@
+     // The Kernel counts no ballot of a key that is not seated at the
+     // proposal's head (the proposal's own signer apart): such a ballot is
+     // left out, complete or not.
++    // A device that wrote under its own name is not among the keys once it is off the list, and
++    // its ballot is its person's as before: the Kernel says so.
++    let mut by_the_seated: BTreeSet<RowId> = BTreeSet::new();
+     let ballots = match &standing {
+         Some(st) => {
+             let reporter = signer_of(dir, proposal).await?;
+             let mut mine = Vec::new();
+             for b in ballots {
+-                let theirs = match rows::load_row(dir, &b).await? {
++                let (seated, reporters) = match rows::load_row(dir, &b).await? {
+                     rows::Loaded::Row(p) => {
+-                        is_by(&p, &st.seated) || Some(&p.signer) == reporter.as_ref()
++                        let seated = is_by(&p, &st.seated)
++                            || seats::whose_held_row(dir, &b, &p.signer)
++                                .await?
++                                .is_some_and(|k| st.seated.contains(&k));
++                        (seated, Some(&p.signer) == reporter.as_ref())
+                     }
+-                    _ => true,
++                    _ => (true, false),
+                 };
+-                if theirs {
++                if seated {
++                    by_the_seated.insert(b);
++                }
++                if seated || reporters {
+                     mine.push(b);
+                 }
+             }
+@@ -1290,14 +1299,10 @@
+     // head, before any is left out: a ballot of a key seated there holds a
+     // removal back whether or not the key has left since, and a ballot that
+     // cannot be read yet is not for that reason no ballot.
+-    let mut counted = 0;
+-    for b in &all_ballots {
+-        let counts = match (&standing, rows::load_row(dir, b).await?) {
+-            (Some(st), rows::Loaded::Row(p)) => is_by(&p, &st.seated),
+-            _ => true,
+-        };
+-        counted += usize::from(counts);
+-    }
++    let counted = all_ballots
++        .iter()
++        .filter(|b| standing.is_none() || by_the_seated.contains(b))
++        .count();
+     let mut seed = steps;
+     seed.extend(ballots.iter().copied());
+     let own: Vec<RowId> = withdrawals
+@@ -1437,27 +1442,17 @@
+     // counted? A report on which one was is never removed. A person has one voice: their
+     // `for` beside their own `against` is none, and a ballot they took back is none.
+     let pres = with_window_facts(cr.presented(), false);
+-    let person = |k: &Key| {
+-        cr.keys_of()
+-            .iter()
+-            .find(|(_, ks)| ks.contains(k))
+-            .map_or_else(|| k.clone(), |(m, _)| m.clone())
+-    };
+-    // Whose voice a ballot is: the person its signer is a key of now, or was when it signed.
+-    let voice_of = |r: &PRow| {
+-        let of_now = person(&r.signer);
+-        let gone = of_now == r.signer && !cr.keys_of().contains_key(&of_now);
+-        let author = r.author.as_ref().filter(|_| gone);
+-        author.map_or(of_now, person)
+-    };
+     let law = pres.law();
+     let (raised, left, said, landings) = pres.read_windows(&tables, |c, cut| {
+         let raised = raises(c, proposal);
+         let left = left_beside(c, law, cut, proposal);
+         let said: Vec<(Key, Option<String>)> = standing_ballots(c, law, cut, &spec, proposal)
+             .into_iter()
+-            .filter(|r| seated.as_ref().is_none_or(|s| is_by(r, s)))
+-            .map(|r| (voice_of(r), r.win.says.clone()))
++            .filter_map(|r| {
++                let by = seats::whose_row(c, law, cut, c.g.idx(&r.id)?)?;
++                let counts = seated.as_ref().is_none_or(|s| s.contains(&by));
++                counts.then(|| (by, r.win.says.clone()))
++            })
+             .collect();
+         let landings: Vec<RowId> = c
+             .cs()
+@@ -1966,8 +1961,8 @@
+     (!beside.is_empty()).then_some(beside)
+ }
+ 
+-/// Whether the signer of the row at `x` held `moderate` over `room` at `heads`, read over the
+-/// row's own past. The seats are persons: a device acts for the person its voice proves.
++/// Whether whoever the row at `x` is by ([`seats::whose_row`]) held `moderate` over `room` at
++/// `heads`, read over the row's own past. The seats are persons', whichever of their keys one names.
+ fn held_the_duty(
+     c: &crate::present::k5::layers::Concluded<'_, PRow>,
+     law: &kseat::SeatLaw,
+@@ -1983,7 +1978,9 @@
+     let before: Vec<usize> = before.collect();
+     let past = Past::new(&c.g, x, &before);
+     let holders = kseat::members_at(&past, law, spec, room, heads, DUTY_MODERATE);
+-    is_by(c.g.row(x), &holders)
++    let persons = kseat::persons_over(c, law, spec, room);
++    seats::whose_row(c, law, spec, x)
++        .is_some_and(|by| persons.base(&holders).contains(&persons.member(&by)))
+ }
+ 
+ /// The withholds among `flags` that the members lifted, each with the objections the lift
+@@ -2745,15 +2742,18 @@
+             continue;
+         }
+         let heads = r.seat.head.clone();
+-        let by_moderator = cr.ask(|c, spec, law| {
+-            let x = c.g.idx(&r.id);
+-            x.is_some_and(|x| held_the_duty(c, law, spec, x, &room_obj, &heads))
++        let (by_moderator, by) = cr.ask(|c, spec, law| match c.g.idx(&r.id) {
++            Some(x) => (
++                held_the_duty(c, law, spec, x, &room_obj, &heads),
++                seats::whose_row(c, law, spec, x),
++            ),
++            None => (false, None),
+         });
+         let by_member = by_moderator
+             || counting
+                 .for_row(Some(&r.id), &heads, &both)
+                 .await
+-                .is_some_and(|st| is_by(r, &st.seated));
++                .is_some_and(|st| by.is_some_and(|by| st.seated.contains(&by)));
+         let naming: Vec<&PRow> = answer_ids
+             .iter()
+             .filter_map(&held)
+@@ -3038,13 +3038,25 @@
+             what: "the act names no head: the members seated at it are not read",
+         });
+     }
+-    let author_key = a.signer.clone();
++    let signer = a.signer.clone();
+     let no_lift = !lift_reaches(a);
+     let room_obj: Obj<RowId, Key> = Obj::Row(cr.room());
+-    let (members, in_force) = cr.ask(|c, spec, law| {
++    // Whose the act is and whose each objection is, the Kernel reads at the row itself (CC 2.6.1.7),
++    // whatever became of the key that signed it: a duty holder is apart from the members who may
++    // lift their act also once the device they used is off their list. An objection that an end of
++    // its key does not know of is nobody's (`seat::author_person_at`).
++    let (members, in_force, author, voices) = cr.ask(|c, spec, law| {
+         let Some(x) = c.g.idx(act) else {
+-            return (BTreeSet::new(), false);
++            return (BTreeSet::new(), false, signer, BTreeMap::new());
+         };
++        let persons = kseat::persons_over(c, law, spec, &room_obj);
++        let by = seats::whose_row(c, law, spec, x).unwrap_or(signer);
++        let voice = |id: &RowId| {
++            let o = c.g.idx(id)?;
++            let by = kseat::author_person_at(c, o, law, spec, &c.g.row(o).signer)?;
++            Some((*id, persons.member(&by)))
++        };
++        let voices: BTreeMap<RowId, Key> = objection_ids.iter().filter_map(voice).collect();
+         let anc: Vec<usize> = c
+             .cs()
+             .iter()
+@@ -3054,8 +3066,10 @@
+         let p = Past::new(&c.g, x, &anc);
+         let seats = kseat::members_at(&p, law, spec, &room_obj, &heads, "member");
+         (
+-            kseat::persons_over(c, law, spec, &room_obj).base(&seats),
++            persons.base(&seats),
+             kseat::act_in_force(c, law, spec, act, None),
++            persons.member(&by),
++            voices,
+         )
+     });
+ 
+@@ -3063,15 +3077,6 @@
+     let act_held_ms = first_held_ms(dir, act).await?.ok_or(AskError::Undecided {
+         what: "the instant this node first held the act is not known",
+     })?;
+-    let seat_of = |signer: &Key| -> Key {
+-        cr.keys_of()
+-            .iter()
+-            .find(|(_, ks)| ks.contains(signer))
+-            .map_or_else(|| signer.clone(), |(m, _)| m.clone())
+-    };
+-    // The members are persons: the act's author is the seat its signer speaks
+-    // for, so a duty holder's second device sets its person apart.
+-    let author = seat_of(&author_key);
+     // One signed knowing that a withhold was taken back is no voice of its lift.
+     let too_late: BTreeSet<RowId> = cr.ask(|c, spec, law| {
+         let late = |o: &&RowId| objection_after_release(c, law, spec, act, o, None);
+@@ -3091,7 +3096,7 @@
+         readings.push(ObjectionReading {
+             row: r.id,
+             signer: r.signer.clone(),
+-            member: seat_of(&r.signer),
++            member: voices.get(id).unwrap_or(&r.signer).clone(),
+             signed_ms: r.asserted_at_ms,
+             first_held_ms: held,
+             counts: false,
+@@ -3101,6 +3106,7 @@
+     // the Kernel would read it as held in time.
+     let objections: Vec<Objection<Key, i64>> = readings
+         .iter()
++        .filter(|o| voices.contains_key(&o.row))
+         .filter_map(|o| {
+             Some(Objection {
+                 by: o.member.clone(),
+@@ -3114,7 +3120,7 @@
+     // heard, or is not.
+     let base = members.iter().filter(|m| **m != author).count();
+     for o in &mut readings {
+-        let Some(first_held) = o.first_held_ms else {
++        let Some(first_held) = o.first_held_ms.filter(|_| voices.contains_key(&o.row)) else {
+             continue;
+         };
+         let alone = Objection {
+--- a/src/ask/seats.rs	2027-01-02 00:42:41.269873372 -0600
++++ b/src/ask/seats.rs	2027-01-02 00:42:41.271418105 -0600
+@@ -5844,6 +5844,51 @@
+     }))
+ }
+ 
++/// **Whose the row at `x` is**: the person that its signer signed it as, read in that row's own past
++/// and by no end of the key that the row does not know of (`seat::author_revoker_at`; CC 2.6.1.7: a
++/// vote "is read in the past of the row it is on"). A device taken off a list afterwards leaves
++/// what it signed its person's. `None`: nobody's.
++pub(crate) fn whose_row(
++    c: &Concluded<'_, PRow>,
++    law: &SeatLaw,
++    spec: &PersistCut<'_>,
++    x: usize,
++) -> Option<Key> {
++    seat::author_revoker_at(c, x, law, spec, &c.g.row(x).signer)
++}
++
++/// [`whose_row`] of a held row, over what is held of its past and of the lists of its signer.
++/// `None` also where that past cannot be read.
++///
++/// # Errors
++/// Read failures.
++pub(crate) async fn whose_held_row<D>(
++    dir: &D,
++    at: &RowId,
++    signer: &Key,
++) -> Result<Option<Key>, AskError>
++where
++    D: FederationDirectory + ?Sized,
++{
++    let seed = Seed {
++        rows: vec![*at],
++        keys: vec![signer.clone()],
++        past_of_asked: true,
++        answers_for: vec![signer.clone()],
++        ..Seed::default()
++    };
++    let p = match present_for(dir, &seed).await {
++        Ok(p) => p,
++        Err(e) if crate::ask::key_grants::is_storage_failure(&e) => return Err(e),
++        Err(_) => return Ok(None),
++    };
++    let law = p.law;
++    Ok(p.read(|sc, spec| {
++        let x = sc.g.idx(at)?;
++        whose_row(sc, law, spec, x)
++    }))
++}
++
+ /// v63.3.0 (CC 3.3.6.4; the Kernel, 2026-12-18) — `seat::device_list_owed`:
+ /// **the rows of `person`'s device list a peer is owed**, read over every row
+ /// of the person, each with its instant (the rows about each of `keys`, every
