@@ -1,0 +1,123 @@
+name: python on both stores
+on:
+  push:
+    branches: ['try/py**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+jobs:
+  wheel:
+    name: pytest, ${{ matrix.on }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: "SQLite", with: "" }
+          - { on: "both stores", with: ",ceg" }
+          - { on: "the new store", with: ",ceg-under-test" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy --component rustfmt
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: maturin develop
+        run: |
+          python -m venv .venv; source .venv/bin/activate
+          pip install -q maturin pytest
+          F="$(python3 scripts/wheel_features.py line)${{ matrix.with }}"; echo "$F"
+          maturin develop --release --features "$F"
+      - name: pytest
+        run: |
+          source .venv/bin/activate
+          CIRIS_CEG_NOT_YET=$PWD/notyet.txt timeout 1500 pytest tests/python/ -v -rs --durations=3 || bad=1
+          echo "--- asked and not written yet"; cut -f1 notyet.txt 2>/dev/null | sort | uniq -c
+          exit ${bad:-0}
+  lint:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy --component rustfmt
+      - uses: taiki-e/install-action@nextest
+      - name: Clippy, set all
+        run: cargo clippy --features "$(python3 scripts/ci_feature_matrix.py set all)" --all-targets -- -D warnings -A clippy::type_complexity
+      - name: Clippy, lint
+        if: always()
+        run: cargo clippy --features "$(python3 scripts/ci_feature_matrix.py set lint)" --all-targets -- -D warnings
+      - name: Clippy, set ceg
+        if: always()
+        run: cargo clippy --features "$(python3 scripts/ci_feature_matrix.py set ceg)" --all-targets -- -D warnings -A clippy::type_complexity
+      - name: Clippy, set ceg-shipped
+        if: always()
+        run: cargo clippy --features "$(python3 scripts/ci_feature_matrix.py set ceg-shipped)" --lib --tests -- -D warnings
+  lib:
+    name: the whole lib, SQLite addresses open the new store
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ postgres/} pyo3-sqlite"; echo "$F"
+          cargo nextest run --no-fail-fast --lib --features "$F"
+  lib2:
+    name: the whole lib, both stores
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg-shipped)"; F="${F/ postgres/} pyo3-sqlite"; echo "$F"
+          cargo nextest run --no-fail-fast --lib --features "$F"
+  tests:
+    name: the tests of the new store and of the move
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ postgres/} pyo3-sqlite"; echo "$F"
+          cargo nextest run --no-fail-fast --features "$F" --test 'ceg_*' --test 'move_*' --test beside --test window_bound_wiring_605 --test takedown_rooms
+  kill:
+    name: the kill from outside, often, and with a small limit
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ postgres/} pyo3-sqlite"
+          go() { cargo test --features "$F" --test move_over a_kill_from_outside -- --nocapture 2>&1 | tee /tmp/o.txt | grep -E "killed before|panicked|^test result|^error"; }
+          for i in 1 2 3; do go; grep -q "ok. 1 passed" /tmp/o.txt; done
+          for c in 1 2 3 4 5 6 7 8; do (while :; do sha256sum /dev/zero & p=$!; sleep 5; kill $p; sleep 2; done) & done
+          for i in 1 2 3 4 5; do go; grep -q "ok. 1 passed" /tmp/o.txt; done
+          kill $(jobs -p) || true
+          sed -i 's/const LIMIT: u32 = 150;/const LIMIT: u32 = 3;/' tests/move_over.rs; git diff --stat
+          go || true; grep -q "FAILED. 0 passed; 1 failed" /tmp/o.txt
