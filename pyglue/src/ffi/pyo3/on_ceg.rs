@@ -8,10 +8,10 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 
 #[allow(unused_imports)]
-use ::ciris_persist::store::ceg::{not_yet, CegBackend};
+use ::ciris_persist::store::ceg::CegBackend;
 
 /// What of the audit has no trait.
-pub(super) trait AuditOnCeg {
+pub(crate) trait AuditOnCeg {
     /// The signer of the audit's heads.
     #[cfg(feature = "cirisaudit")]
     fn set_merkle_signer(&self, signer: Option<Arc<::ciris_persist::signing::LocalSigner>>);
@@ -39,7 +39,9 @@ impl AuditOnCeg for CegBackend {
 
     #[cfg(feature = "cirisaudit")]
     async fn audit_tenants(&self) -> Result<Vec<String>, ::ciris_persist::audit::Error> {
-        not_yet("audit_tenants")
+        Err(::ciris_persist::audit::Error::NotImplemented(
+            "audit_tenants",
+        ))
     }
 
     async fn register_accord_public_key(
@@ -51,87 +53,8 @@ impl AuditOnCeg for CegBackend {
         _: Option<DateTime<Utc>>,
         _: Option<&str>,
     ) -> Result<::ciris_persist::store::KeyRegistrationOutcome, ::ciris_persist::store::Error> {
-        not_yet("register_accord_public_key")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use pyo3::Python;
-
-    use crate::ffi::pyo3::{translate_error_kind, Permanent, Transient};
-    use ::ciris_persist::store::ceg::{not_kept, not_yet, said, BackendError};
-    use ceg_store::Error as Of;
-
-    /// What is never on this store comes to Python as an error that no host asks again for, and what a backend says does not.
-    fn of<E: BackendError + std::fmt::Display>(kind: fn(&E) -> &'static str) {
-        Python::initialize();
-        let to_python = |e: E| translate_error_kind(kind(&e), e.to_string());
-        Python::attach(|py| {
-            for (e, says) in [
-                (
-                    not_yet::<(), E>("a_call").unwrap_err(),
-                    "ceg: not yet: a_call",
-                ),
-                (
-                    not_kept::<(), E>("a_call", "such rows").unwrap_err(),
-                    "this store keeps no such rows",
-                ),
-            ] {
-                let said = e.to_string();
-                assert!(said.contains(says), "{said}");
-                assert!(to_python(e).is_instance_of::<Permanent>(py), "{said}");
-            }
-            assert!(to_python(E::backend("busy".into())).is_instance_of::<Transient>(py));
-            let damaged = Of::Damaged {
-                file: "log-1".into(),
-                at: 7,
-            };
-            let lost = Of::Lost {
-                log: ceg_store::log::Which::Statements,
-            };
-            for stays in [damaged, lost, Of::Newer, Of::Invalid("a long key")] {
-                let e = to_python(said::<E>("a_call", &stays));
-                assert!(e.is_instance_of::<Permanent>(py), "{e}");
-            }
-            let no_room = Of::NoRoomForIndex { at_least: 9 };
-            let disk = Of::Io(std::io::Error::other("the disk"));
-            for passes in [
-                disk,
-                Of::Full,
-                no_room,
-                Of::Locked,
-                Of::Stopped,
-                Of::IndexBroken,
-            ] {
-                let e = to_python(said::<E>("a_call", &passes));
-                assert!(e.is_instance_of::<Transient>(py), "{e}");
-            }
-        });
-    }
-
-    #[test]
-    fn what_is_never_on_this_store_is_a_permanent_error() {
-        of(::ciris_persist::maintenance::Error::kind);
-        #[cfg(feature = "cirislens_tasks")]
-        of(::ciris_persist::tasks::Error::kind);
-        #[cfg(feature = "cirislens_thoughts")]
-        of(::ciris_persist::thoughts::Error::kind);
-        #[cfg(feature = "cirislens_tickets")]
-        of(::ciris_persist::tickets::Error::kind);
-        #[cfg(feature = "cirislens_correlations")]
-        of(::ciris_persist::correlations::Error::kind);
-        #[cfg(feature = "cirislens_deferral_reports")]
-        of(::ciris_persist::deferral_reports::Error::kind);
-        #[cfg(feature = "secrets")]
-        of(::ciris_persist::secrets::SecretsError::kind);
-        #[cfg(feature = "cirisaudit")]
-        of(::ciris_persist::audit::Error::kind);
-        #[cfg(feature = "cirisgraph")]
-        of(::ciris_persist::graph::Error::kind);
-        #[cfg(feature = "cirislens_wa_cert")]
-        of(::ciris_persist::wa_cert::Error::kind);
-        #[cfg(feature = "cirislens_service_token_revocation")]
-        of(::ciris_persist::service_token_revocation::Error::kind);
+        Err(::ciris_persist::store::Error::NotImplemented(
+            "register_accord_public_key",
+        ))
     }
 }

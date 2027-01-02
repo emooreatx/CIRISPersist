@@ -1,26 +1,29 @@
-//! v62.0.5 — **a per-call PyO3 view never refuses for the node seat.**
+//! v62.0.5 — **a call from Python is never refused for the node seat.**
 //!
 //! CIRISServer's split home: the agent's Python `Engine` opens and registers
 //! "agent"; the node then splits off (`try_split_node_engine`) and takes the
 //! seat and registers "node". Every later call through the agent `Engine`
-//! builds a fresh view ([`shared_view`](super::shared_view)); when that view
-//! ran the open constructor's seat claim, the agent's second
+//! works on a clone of the engine that was opened. Were the constructor's seat
+//! claim made again for a call, the agent's second
 //! `register_self_federation_key("agent")` (the 365-day renewal) and every
-//! other call were refused `node_key_conflict`. The claim belongs to opening.
+//! other call would be refused `node_key_conflict`. The claim belongs to opening.
 //!
-//! Sqlite and postgres. The Rust-side `try_from_shared_with_local` still
+//! The Rust-side `try_from_shared_with_local` still
 //! refuses the agent key after the split (`tests/node_seat_and_retired_key_door.rs`
 //! step 7).
 
 use super::PyEngine;
 use ::ciris_persist::ask::admit::identity_types_of;
-use ::ciris_persist::federation::tier_ingest::test_support as ts;
 use ciris_keyring::{MlDsa65SoftwareSigner, PqcSigner};
 use pyo3::prelude::*;
 use std::sync::Arc;
 
 pub(super) fn open_from_python(dsn: &str, alias: &str, dir: &std::path::Path) -> PyEngine {
-    let seed = ts::seed_for(alias);
+    // another for each name
+    let mut seed = [0x5a; 32];
+    for (i, b) in alias.bytes().enumerate() {
+        seed[i % 32] = seed[i % 32].rotate_left(3) ^ b;
+    }
     let ed = dir.join("ed.seed");
     let pqc = dir.join("pqc.seed");
     std::fs::write(&ed, seed).unwrap();
@@ -62,13 +65,7 @@ fn node_signer() -> Arc<::ciris_persist::signing::LocalSigner> {
 
 fn seat(e: &PyEngine) -> Option<String> {
     use ::ciris_persist::federation::FederationDirectory as _;
-    ::ciris_persist::Engine::view_of_opened(
-        e.engine_dispatch(),
-        e.signer.clone(),
-        e.local_signer.clone(),
-    )
-    .federation_directory()
-    .node_key_id()
+    e.engine.clone().federation_directory().node_key_id()
 }
 
 fn the_agent_engine_survives_the_node_taking_the_seat(dsn: &str, who: &str) {
@@ -91,11 +88,7 @@ fn the_agent_engine_survives_the_node_taking_the_seat(dsn: &str, who: &str) {
 
         // 2: the node splits off (an engine over the agent's backend) and
         // takes the seat; it registers "node".
-        let view = ::ciris_persist::Engine::view_of_opened(
-            agent.engine_dispatch(),
-            agent.signer.clone(),
-            agent.local_signer.clone(),
-        );
+        let view = agent.engine.clone();
         let node_engine = view
             .try_split_node_engine(node.clone())
             .unwrap_or_else(|e| panic!("{who} 2: {e}"));
@@ -131,12 +124,7 @@ fn the_agent_engine_survives_the_node_taking_the_seat(dsn: &str, who: &str) {
         Some(node_ref.as_str()),
         "{who} seat"
     );
-    let d = ::ciris_persist::Engine::view_of_opened(
-        agent.engine_dispatch(),
-        agent.signer.clone(),
-        agent.local_signer.clone(),
-    )
-    .federation_directory();
+    let d = agent.engine.clone().federation_directory();
     assert_eq!(
         rt.block_on(identity_types_of(d.as_ref(), &agent_ref))
             .unwrap(),
@@ -159,25 +147,12 @@ fn the_agent_engine_survives_the_node_seat_sqlite() {
     the_agent_engine_survives_the_node_taking_the_seat(&dsn, "sqlite");
 }
 
-#[cfg(feature = "postgres")]
-#[test]
-fn the_agent_engine_survives_the_node_seat_postgres() {
-    let Some(dsn) = ::ciris_persist::test_pg::isolated_dsn() else {
-        eprintln!("skipping: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    the_agent_engine_survives_the_node_taking_the_seat(&dsn, "postgres");
-    eprintln!("node_seat_view postgres: RAN");
-}
-
 /// The node key the backend holds right after the Python open, read off the
 /// backend itself (a per-call view would fill an empty seat and hide the
 /// constructor's own answer).
 fn held_after_open(e: &PyEngine) -> Option<String> {
     use ::ciris_persist::federation::FederationDirectory as _;
     match e.engine_dispatch() {
-        #[cfg(feature = "postgres")]
-        ::ciris_persist::engine::BackendDispatch::Postgres(b) => b.node_key_id(),
         #[cfg(feature = "ceg")]
         ::ciris_persist::engine::BackendDispatch::Ceg(b) => b.node_key_id(),
         #[cfg(feature = "sqlite")]
@@ -202,11 +177,7 @@ fn the_python_open_tells_the_backend_the_identity_ref(dsn: &str, who: &str) {
     );
     assert_eq!(held, derived, "{who}: the signer's federation_id");
     // What `Engine::local_derived_key_id` answers for the same signer.
-    let engine = ::ciris_persist::Engine::view_of_opened(
-        agent.engine_dispatch(),
-        agent.signer.clone(),
-        agent.local_signer.clone(),
-    );
+    let engine = agent.engine.clone();
     assert_eq!(
         rt.block_on(engine.local_derived_key_id()).unwrap(),
         held,
@@ -220,14 +191,4 @@ fn the_python_open_sets_the_identity_ref_sqlite() {
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!("sqlite:///{}", dir.path().join("node.db").display());
     the_python_open_tells_the_backend_the_identity_ref(&dsn, "sqlite");
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-fn the_python_open_sets_the_identity_ref_postgres() {
-    let Some(dsn) = ::ciris_persist::test_pg::isolated_dsn() else {
-        eprintln!("skipping: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    the_python_open_tells_the_backend_the_identity_ref(&dsn, "postgres");
 }

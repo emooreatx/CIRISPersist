@@ -8,14 +8,10 @@ use pyo3::prelude::*;
 fn a_reading_that_waits_raises_waiting() {
     Python::initialize();
     let waits = [
-        ::ciris_persist::ask::wait_error::federation_error(
-            ::ciris_persist::ask::seats::AskError::Waiting {
-                lacks: vec![::ciris_persist::federation::edition2::names::RowId([3; 32])],
-                not_presentable: Vec::new(),
-            },
-            "ask:age_signer",
-            "age_self_declared",
-        ),
+        ::ciris_persist::federation::Error::LinkNotHeld {
+            plane: "ask:age_signer",
+            detail: "03".repeat(32),
+        },
         ::ciris_persist::federation::Error::PurgeRefused {
             token: ::ciris_persist::federation::steward_purge::token::CONTENT_UNBOUND,
             body: serde_json::json!({"retryable": true}),
@@ -39,11 +35,7 @@ fn a_reading_that_waits_raises_waiting() {
         });
     }
     // A failed read is no wait.
-    let backend = ::ciris_persist::ask::wait_error::federation_error(
-        ::ciris_persist::ask::seats::AskError::NoRoom,
-        "ask:age_signer",
-        "age_self_declared",
-    );
+    let backend = ::ciris_persist::federation::Error::Backend("age_self_declared: no room".into());
     let err = federation_err_to_py(backend);
     Python::attach(|py| assert!(!err.is_instance_of::<super::Waiting>(py)));
 }

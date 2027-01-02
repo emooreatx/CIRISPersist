@@ -2557,7 +2557,7 @@ async fn a_kill_from_outside() {
     };
     let (mut in_old, mut in_new, mut ended) = (0, 0, 0);
     for from in [&whole, &marked] {
-        let takes = {
+        let mut takes = {
             let home = tempfile::tempdir().expect("tempdir");
             let begun = std::time::Instant::now();
             assert!(begin(from, home.path()).1.wait().expect("ended").success());
@@ -2566,10 +2566,13 @@ async fn a_kill_from_outside() {
         for n in 0..TRIES {
             let home = tempfile::tempdir().expect("tempdir");
             let (path, mut child) = begin(from, home.path());
-            std::thread::sleep(takes * n / TRIES);
+            let waits = takes * n / TRIES;
+            std::thread::sleep(waits);
             child.kill().expect("kill");
             if child.wait().expect("ended").success() {
                 ended += 1;
+                // it takes less than the one that was timed: the next tries come sooner
+                takes = waits;
             } else if says_moved(&path) {
                 in_new += 1;
             } else {

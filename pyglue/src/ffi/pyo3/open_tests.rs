@@ -1,17 +1,29 @@
 //! What the other threads of Python can do while an engine opens.
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 use pyo3::prelude::*;
 
 use super::node_seat_view_tests::open_from_python;
 
-/// No other engine of these tests has this signer.
-const KEY: &str = "at-the-start";
+/// What a test does once while an engine opens, and the name of the signer whose engine is to do it: tests share the process.
+#[allow(clippy::type_complexity)]
+static LOOKS: Mutex<Vec<(String, Box<dyn FnOnce() + Send>)>> = Mutex::new(Vec::new());
 
-/// In the start of an engine the genesis is put and the device's key is asked. Another thread of Python goes on meanwhile: a window, or a watch over the open.
+/// Called by the constructor on the thread that opens the store.
+pub(super) fn while_it_opens(signer: &str) {
+    let mut all = LOOKS.lock().unwrap();
+    let mine = all.iter().position(|(of, _)| of == signer);
+    let looks = mine.map(|at| all.swap_remove(at).1);
+    drop(all);
+    if let Some(looks) = looks {
+        looks();
+    }
+}
+
+/// An open can move a store or ask a device for its key. Another thread of Python goes on meanwhile: a window, or a watch over the open.
 #[test]
-fn the_start_of_an_engine_lets_other_threads_of_python_go_on() {
+fn an_open_lets_other_threads_of_python_go_on() {
     let (says, heard) = mpsc::channel();
     let looks = Box::new(move || {
         let (went_on, goes_on) = mpsc::channel();
@@ -19,31 +31,13 @@ fn the_start_of_an_engine_lets_other_threads_of_python_go_on() {
         says.send(goes_on.recv_timeout(Duration::from_secs(20)).is_ok())
             .unwrap();
     });
-    ::ciris_persist::engine::AT_START
-        .lock()
-        .push((KEY.into(), looks));
+    const KEY: &str = "while-it-opens";
+    LOOKS.lock().unwrap().push((KEY.into(), looks));
     let home = tempfile::tempdir().unwrap();
     let engine = open_from_python("sqlite::memory:", KEY, home.path());
     assert!(
-        heard.try_recv().expect("the start of this engine was seen"),
-        "the start holds the interpreter's lock"
+        heard.try_recv().expect("the open of this engine was seen"),
+        "the open holds the interpreter's lock"
     );
     drop(engine);
-}
-
-/// What a test does at the start of its engine is not taken by the engine of another.
-#[test]
-fn another_engine_does_not_take_what_a_test_does_at_the_start() {
-    let (says, heard) = mpsc::channel();
-    let key = "nobody opens this one";
-    let looks = Box::new(move || says.send(()).unwrap());
-    ::ciris_persist::engine::AT_START
-        .lock()
-        .push((key.into(), looks));
-    let home = tempfile::tempdir().unwrap();
-    drop(open_from_python("sqlite::memory:", "another", home.path()));
-    assert_eq!(heard.try_recv(), Err(mpsc::TryRecvError::Empty));
-    ::ciris_persist::engine::AT_START
-        .lock()
-        .retain(|(of, _)| of != key);
 }

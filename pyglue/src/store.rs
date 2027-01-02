@@ -28,12 +28,13 @@ macro_rules! on_sqlite {
     ($self:ident, store, $s:ident) => {
         $s.clone()
     };
-    ($self:ident, signed_audit, $s:ident) => {
+    ($self:ident, signed_audit, $s:ident) => {{
+        let _ = $s; // its audit with the signer is kept beside it
         $self
             .sqlite_audit
             .clone()
             .expect("an SQLite store has its audit from the start")
-    };
+    }};
     ($self:ident, secrets, $s:ident) => {
         on_sqlite!(@ $s, secrets::sqlite::SqliteSecretsBackend)
     };

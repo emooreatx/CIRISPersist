@@ -38,9 +38,6 @@ use tokio::runtime::Runtime;
 
 use ::ciris_persist::ingest::{IngestError, IngestPipeline};
 use ::ciris_persist::scrub::{NullScrubber, ScrubError, Scrubber};
-use ::ciris_persist::store::Backend;
-#[cfg(feature = "sqlite")]
-use ::ciris_persist::store::SqliteBackend;
 use ::ciris_persist::verify::PythonJsonDumpsCanonicalizer;
 
 // ---------------------------------------------------------------------------
@@ -1696,8 +1693,12 @@ impl PyEngine {
         // stands beside its folder and can take long, and a device's key can be a round trip: both without the GIL, so that another
         // thread can ask `store::moving::under_way()`.
         let open = |opens: OpensEngine<'_>| {
-            py.detach(|| runtime.block_on(opens))
-                .map_err(|e| open_err_to_py(dsn, e))
+            py.detach(|| {
+                #[cfg(test)]
+                open_tests::while_it_opens(signing_key_id);
+                runtime.block_on(opens)
+            })
+            .map_err(|e| open_err_to_py(dsn, e))
         };
         let (engine, device_signer, local_signer) = match (keystore_signer, local_signer) {
             (Some((classical, pqc, pqc_alias)), _) => {
@@ -6301,7 +6302,6 @@ runtime.block_on(async move {
             py.detach(move || {
                 on_store!(self, tasks, |backend| {
                     runtime.block_on(async move {
-                        use ::ciris_persist::tasks::TaskService;
                         let page = ::ciris_persist::tasks::TaskService::list_tasks(
                             &*backend, filter, cursor, limit,
                         )
@@ -11062,7 +11062,7 @@ mod open_tests;
 #[cfg(all(test, feature = "ceg-under-test", feature = "scrub"))]
 mod erasure_tests;
 #[cfg(feature = "ceg")]
-mod on_ceg;
+pub(crate) mod on_ceg;
 #[cfg(test)]
 mod waits_tests;
 
