@@ -672,7 +672,7 @@ impl CegBackend {
                     }
                 }
             }
-            found.socrate::store::ceg::tables::rt();
+            found.sort();
             if crate::store::ceg::tables::rt(53) { found.sort_by(|a, b| (&a.0, &b.1).cmp(&(&b.0, &a.1))); }
             found.truncate(limit);
             let mut batch = Batch::default();

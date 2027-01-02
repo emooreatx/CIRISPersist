@@ -1222,8 +1222,11 @@ fn rev_talk_sequence() {
             step("the parents", |c| {
                 let name = |id: &str| super::super::tables::named(&[id.as_bytes()]).to_vec();
                 let (t, h) = (name("t"), name("h"));
-                let put = |space, key| ceg_store::log::Change { space, key, value: Some(b"{}") };
-                let done = c.open.store.change(&[put(spaces::TASKS, &t), put(spaces::THOUGHTS, &h)]);
+                let value = Some(&b"{}"[..]);
+                let done = c.open.store.change(&[
+                    ceg_store::log::Change { space: spaces::TASKS, key: &t, value },
+                    ceg_store::log::Change { space: spaces::THOUGHTS, key: &h, value },
+                ]);
                 done.map(|()| "put".to_owned()).map_err(|e| e.to_string())
             }),
             step("a correlation", |c| say(c.record_correlation(correlation("c1")))),
