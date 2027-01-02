@@ -1,0 +1,53 @@
+name: the crate
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+defaults:
+  run:
+    working-directory: ceg-store
+jobs:
+  suite:
+    name: suite ${{ matrix.half }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        half: [A1, A2, B]
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy --component rustfmt
+      - if: ${{ matrix.half == 'A1' }}
+        run: |
+          cargo test --release --locked --all-features --test proof_size -- --include-ignored --nocapture
+          cargo test --release --locked --all-features --no-fail-fast --test 'proof_*'
+      - if: ${{ matrix.half == 'A2' }}
+        run: cargo test --release --locked --all-features --no-fail-fast --test 'store_*' --test 'log_*'
+      - if: ${{ matrix.half == 'B' }}
+        run: cargo test --release --locked --all-features --no-fail-fast --lib --bins --test 'index_*' --test 'sim_*' --test 'tool_*' --test 'check_*'
+      - if: ${{ !cancelled() && matrix.half == 'B' }}
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --lib --no-default-features -- -D warnings
+          cargo clippy --locked --lib --features mover -- -D warnings
+      - if: ${{ !cancelled() && matrix.half == 'B' }}
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+  others:
+    name: the copy on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - run: cargo test --release --locked --all-features --no-fail-fast --test store_copied --test log_position
