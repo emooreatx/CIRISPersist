@@ -1,0 +1,59 @@
+# Put this into .github/workflows to run it: README.md.
+name: power cuts under real file systems
+permissions: {contents: read, actions: read}
+concurrency: {group: 'real-cuts-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  cuts:
+    name: ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: {group: [store, store-b, spent]}
+    runs-on: ubuntu-latest
+    timeout-minutes: 118
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - name: what it needs
+      run: ./prepare.sh
+    - name: where the bytes go, and no checkpoints
+      if: ${{ matrix.group == 'spent' }}
+      run: |
+        set +e
+        one() { sudo ./real-cuts spent "$@" 2>&1 | tail -90; }
+        bare() { echo "FOLDER SYNCS LEFT OUT"; sudo env LD_PRELOAD=./nosync.so NOSYNC=folders ./real-cuts spent "$@" 2>&1 | tail -90; }
+        {
+        for v in ext4 f2fs; do
+          one volume=$v
+          [ $v = f2fs ] && bare volume=$v
+          for f in 1 8 512; do one volume=$v flush=$f commits=1100; done
+          one volume=$v cache=64
+          one volume=$v flush=512 cache=64 commits=1100
+          one volume=$v rows=20000
+          one volume=$v work=sqlite-full
+        done
+        } | tee result-spent.txt
+        sudo ./real-cuts run volume=f2fs-no-checkpoint work=store seeds=1..9999 cuts=200 second=1 minutes=10 keep=$PWD/kept 2>&1 | cut -c1-600 | tee result-no-checkpoint.txt | tail -70
+        sudo ./real-cuts run volume=f2fs-no-checkpoint work=sqlite-full seeds=1..9999 cuts=200 second=1 minutes=5 2>&1 | cut -c1-600 | tail -30
+        sudo dmesg | grep -i f2fs | tail -15
+    - name: cut, open, look
+      if: ${{ matrix.group != 'spent' }}
+      run: |
+        set +e
+        w=work=store
+        sudo ./real-cuts run volume=f2fs-nobarrier seeds=${{ matrix.group == 'store' && 40001 || matrix.group == 'store-b' && 50001 || 60001 }}..99999 cuts=400 second=1 minutes=95 $w keep=$PWD/kept 2>&1 | cut -c1-600 > result-${{ matrix.group }}.txt
+        grep -E "astray|did not lead|does not lead|^==|second|together|^   [A-Z][A-Za-z]+: " result-${{ matrix.group }}.txt | tail -60
+        cat result-${{ matrix.group }}.txt | grep -E '^ +(All|Flushed|Some|Blocks|Torn) '
+    - name: make what is kept readable
+      if: always()
+      run: '[ ! -d kept ] || { sudo chown -R "$USER" kept; ls -la kept | head -50; }'
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: ${{ matrix.group }}
+        path: |
+          ceg-store/real-cuts/result-*.txt
+          ceg-store/real-cuts/kept
