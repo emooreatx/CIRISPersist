@@ -1,0 +1,28 @@
+name: python on both stores
+on:
+  push:
+    branches: ['try/py-red**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+jobs:
+  rust:
+    name: the Rust tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ postgres/} pyo3-sqlite"; echo "$F"
+          cargo nextest run --no-fail-fast --features "$F" --test move_over -E 'test(what_the_new_store_has_lost)'
