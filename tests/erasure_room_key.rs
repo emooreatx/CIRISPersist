@@ -234,6 +234,7 @@ async fn pair_with(dsn: &str, dsn_b: &str, general: BindingScope<'_>) -> Pair {
         &prop_row.0,
         None,
         &RoomVoice::Private(&head_b.0),
+        &[],
         1_300,
     )
     .expect("acceptance");
@@ -247,6 +248,7 @@ async fn pair_with(dsn: &str, dsn_b: &str, general: BindingScope<'_>) -> Pair {
             group: &group,
             member: &rb.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: 1_400,
             asserted_at_ms: 1_400,
             voice: RoomVoice::Private(&head_a.0),
@@ -564,8 +566,15 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
             .expect("the room key's seating");
     }
     let holders: Vec<&str> = vec![w.ra.pen.iss.as_str()];
+    // A further room key signs as its voice (CC 2.6.1.7: "A statement's key MUST be a key of
+    // its `iss`"). A notice that names the key itself as its author is nobody's (Kernel 0.19,
+    // `KEY_IN_ROOM.md` 2a).
+    let as_the_voice = Pen {
+        kid: rk.pen.kid,
+        iss: w.ra.pen.iss.clone(),
+    };
     let nd = takedown_notice(
-        &rk.pen,
+        &as_the_voice,
         &TakedownNotice {
             legal_basis: "court_order",
             kind: GroupKind::Community,
@@ -574,7 +583,7 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
             content_row: &p.file.0,
             content_sha256: &p.sha,
             content_holders: &holders,
-            claimant: &rk.pen.iss,
+            claimant: &as_the_voice.iss,
             jurisdiction: "US",
             good_faith_statement: "in good faith",
             claim_text: "breaks the room's standards",
@@ -630,6 +639,7 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
                 group: &w.group,
                 member,
                 head: over,
+                further_heads: &[],
                 effective_at_ms: at,
                 asserted_at_ms: at,
                 // RA's voice at its current head: the add of rk moved it
@@ -671,6 +681,10 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
             if let Some(b) = node.sqlite_backend() {
                 return has(b.as_ref(), &[sha]).await.unwrap()[0];
             }
+            #[cfg(feature = "ceg")]
+            if let ciris_persist::BackendDispatch::Ceg(b) = node.backend() {
+                return has(b.as_ref(), &[sha]).await.unwrap()[0];
+            }
             #[cfg(feature = "postgres")]
             if let Some(b) = node.postgres_backend() {
                 return has(b.as_ref(), &[sha]).await.unwrap()[0];
@@ -688,6 +702,7 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
         &ciris_persist::ask::produce::ResignRefs::PrivateRoom {
             head: &w.widening.0,
             voice: &occ.0,
+            cites: &[],
             trusted_through: &[],
         },
         None,
