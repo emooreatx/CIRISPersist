@@ -1,0 +1,2 @@
+--lib --test tables_deferrals
+test(~tables::deferrals) | binary(tables_deferrals)
