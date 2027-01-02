@@ -1,0 +1,52 @@
+name: the move
+on:
+  push:
+    branches: ['try/smove**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  move:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: "the library's own", what: "--lib", which: "test(/moving|moved|ceg::/)" }
+          - { part: "the move", what: "--test move_over --test move_look --test ceg_store_engine", which: "all()" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: the tests
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; echo "F=$F" >> "$GITHUB_ENV"; echo "$F"
+          W="${{ matrix.what }}"; for t in ceg_store_engine; do [ -f tests/$t.rs ] || W="${W/--test $t/}"; done
+          cargo nextest run --no-fail-fast --features "$F" $W -E '${{ matrix.which }}'
+      - name: Clippy
+        if: always() && matrix.part == 'the move'
+        run: cargo clippy --all-targets --features "$F" -- -D warnings
+  without:
+    name: without the new store
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ ceg ceg-under-test/}"; echo "$F"
+          cargo clippy --features "$F" -- -D warnings
+          cargo clippy --features "${F/ cirisgraph/} ceg" -- -D warnings
