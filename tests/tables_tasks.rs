@@ -923,9 +923,9 @@ mod below {
             .unwrap();
         assert_eq!(
             kind(&svc.try_claim_shared_task(a.clone()).await),
-            "tasks_backend"
+            "tasks_internal"
         );
-        assert_eq!(kind(&svc.get_task("a").await), "tasks_backend");
+        assert_eq!(kind(&svc.get_task("a").await), "tasks_internal");
         // written anew: another status and another correlation
         let mut again = a.clone();
         again.status = TaskStatus::Active;
@@ -1036,7 +1036,7 @@ mod below {
         let ceg = on_ceg().await;
         assert_eq!(
             shut(&ceg, &clock).await,
-            ("tasks_backend".to_owned(), "ok".to_owned())
+            ("tasks_internal".to_owned(), "ok".to_owned())
         );
         assert_eq!(
             ceg.get_task("t").await.unwrap().unwrap().status,
@@ -1118,18 +1118,21 @@ mod below {
         let ceg = on_ceg().await;
         let mut t = task("x", TaskStatus::Pending, "occ");
         t.created_at = late;
+        // what does not read now will not later: here that is no error to try again after, and SQLite's is one
+        let as_sqlite = |kind: String| kind.replace("_internal", "_backend");
         let (one, other) = (
             kind(&sqlite.upsert_task(t.clone()).await),
             kind(&ceg.upsert_task(t.clone()).await),
         );
-        assert_eq!(one, other);
+        assert_eq!(other, "tasks_internal");
+        assert_eq!(one, as_sqlite(other));
         assert_eq!(
             sqlite.get_task("x").await.unwrap().is_some(),
             ceg.get_task("x").await.unwrap().is_some()
         );
         assert_eq!(
             kind(&sqlite.try_claim_shared_task(t.clone()).await),
-            kind(&ceg.try_claim_shared_task(t).await)
+            as_sqlite(kind(&ceg.try_claim_shared_task(t).await))
         );
     }
 

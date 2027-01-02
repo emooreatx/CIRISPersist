@@ -1063,7 +1063,7 @@ mod below {
                 .await
                 .unwrap();
         }
-        assert_eq!(kind(&svc.get_thought("a").await), "thoughts_backend");
+        assert_eq!(kind(&svc.get_thought("a").await), "thoughts_internal");
         // written anew over the unreadable c, which has other lines now
         let mut c = thought("c", "u", ThoughtStatus::Failed, "other");
         c.updated_at = at(9);
@@ -1112,7 +1112,7 @@ mod below {
         // SQLite writes it and then cannot read it: the record is shut. This store refuses it and keeps nothing.
         assert_eq!(kind(&sqlite.upsert_thought(t.clone()).await), "ok");
         assert!(sqlite.get_thought("x").await.is_err());
-        assert_eq!(kind(&ceg.upsert_thought(t).await), "thoughts_backend");
+        assert_eq!(kind(&ceg.upsert_thought(t).await), "thoughts_internal");
         assert!(ceg.get_thought("x").await.unwrap().is_none());
     }
 
@@ -1267,7 +1267,7 @@ mod below {
             .put_fact("THOUGHTS", &key, b"not a record")
             .await
             .unwrap();
-        assert_eq!(kind(&svc.get_descendants("a").await), "thoughts_backend");
+        assert_eq!(kind(&svc.get_descendants("a").await), "thoughts_internal");
     }
 
     /// The children of a thought are more than a page of the list, and the last one is of another task.
@@ -1358,7 +1358,7 @@ mod below {
         let ceg = on_ceg().await;
         assert_eq!(
             shut(&ceg, &ceg, &clock).await,
-            ("thoughts_backend".to_owned(), "ok".to_owned())
+            ("thoughts_internal".to_owned(), "ok".to_owned())
         );
         assert_eq!(
             ceg.get_thought("th").await.unwrap().unwrap().status,

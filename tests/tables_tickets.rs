@@ -921,10 +921,10 @@ mod below {
             .put_fact("TICKETS", &key, b"not a record")
             .await
             .unwrap();
-        assert_eq!(kind(&svc.get_ticket("t").await), "tickets_backend");
+        assert_eq!(kind(&svc.get_ticket("t").await), "tickets_internal");
         assert_eq!(
             kind(&svc.assign_ticket("t", "u", None).await),
-            "tickets_backend"
+            "tickets_internal"
         );
         let mut anew = ticket("t", TicketStatus::Completed);
         anew.email = "other@example.org".into();
@@ -955,7 +955,7 @@ mod below {
         // SQLite writes it and then cannot read it: the record is shut. This store refuses it and keeps nothing.
         assert_eq!(kind(&sqlite.upsert_ticket(t.clone()).await), "ok");
         assert!(sqlite.get_ticket("x").await.is_err());
-        assert_eq!(kind(&ceg.upsert_ticket(t).await), "tickets_backend");
+        assert_eq!(kind(&ceg.upsert_ticket(t).await), "tickets_internal");
         assert!(ceg.get_ticket("x").await.unwrap().is_none());
     }
 
@@ -1178,9 +1178,9 @@ mod below {
         assert_eq!(
             shut(&ceg, &clock).await,
             vec![
-                shut_in("tickets_backend", "ok"),
-                shut_in("tickets_backend", "ok"),
-                shut_in("tickets_backend", "ok")
+                shut_in("tickets_internal", "ok"),
+                shut_in("tickets_internal", "ok"),
+                shut_in("tickets_internal", "ok")
             ]
         );
         for id in ["t-0", "t-1", "t-2"] {
