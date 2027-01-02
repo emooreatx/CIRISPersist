@@ -863,10 +863,6 @@ impl ItsFile {
             Err(e) => return Err(unread(e)),
         }
         its.what = looks_like(&its.file).map_err(unread)?;
-        // SQLite writes a first page into a file that is empty
-        if std::fs::metadata(&its.file).map_err(unread)?.len() == 0 {
-            return Ok(its);
-        }
         match tables_as_they_lie(&its.file) {
             Ok(Tables { others, .. }) if others > 0 => return Err(is_shared()),
             Ok(Tables { ours, mark, .. }) => {
