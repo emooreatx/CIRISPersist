@@ -1,0 +1,2 @@
+--test rev_kernel2 --success-output immediate --failure-output immediate
+not test(/postgres/) and not test(=sqlite_lives) and not test(=sqlite_taken_back)
