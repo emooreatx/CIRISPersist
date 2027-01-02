@@ -1,0 +1,2 @@
+--lib --test ceg_*
+binary(/^ceg_/) | test(/^store::ceg::/)
