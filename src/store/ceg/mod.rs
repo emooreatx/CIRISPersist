@@ -130,6 +130,8 @@ pub use lost::{
 };
 pub use own_keys::{HowMissing, KeyEvidence, KeyMissing, KEY_REMEDY};
 use rule::CegRule;
+#[cfg(feature = "encrypted-kv")]
+pub(crate) use tables::sealed_pairs::SealedPairs;
 
 /// The store as this crate uses it.
 #[cfg(feature = "ceg-under-test")]
