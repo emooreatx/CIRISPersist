@@ -1,0 +1,2 @@
+--test tables_audit --success-output immediate --run-ignored all
+test(/scale_/)
