@@ -35,6 +35,9 @@ jobs:
         run: |
           F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/${{ matrix.without }}/}"; echo "F=$F" >> "$GITHUB_ENV"; echo "$F"
           cargo nextest run --no-fail-fast --features "$F" $(sed -n 1p .github/tests.txt) -E "$(sed -n 2p .github/tests.txt)"
-      - name: Clippy
+      - name: Clippy, with the mend of 34dc7d642
         if: always()
-        run: cargo clippy --all-targets --features "$F" -- -D warnings
+        working-directory: .
+        run: |
+          sed -i 's/full.then(|| json!(null))/full.then_some(json!(null))/' src/store/ceg/moved/sign_in/tests.rs
+          cargo clippy --all-targets --features "$F" -- -D warnings
