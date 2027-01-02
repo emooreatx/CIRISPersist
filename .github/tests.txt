@@ -1,0 +1,2 @@
+--lib --test tables_tasks --test tables_thoughts --test tables_tickets
+test(lost::tests) | test(store::ceg::tables) | binary(/tables_/)
