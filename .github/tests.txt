@@ -1,0 +1,2 @@
+--lib --success-output immediate
+test(tests::rev::disk_damaged_key)
