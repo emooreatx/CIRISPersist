@@ -1,0 +1,2 @@
+--lib --test ceg_shell
+test(a_node_starts_though_a_whole_log_is_lost) | test(no_answer_without_looking_is_forgotten)
