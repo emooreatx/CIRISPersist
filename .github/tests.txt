@@ -1,0 +1,4 @@
+none#--test erasure_stalled --test lost_device_holds_nothing --test grant_row_cut --test erasure_may_withdraw --test erasure_waits --test erasure_first_held|not test(/postgres/)
+e#--test erasure_stalled|not test(/postgres/)
+old#--test acts_of_a_removed_device --test persons_in_rooms --test persons_in_moderation|not test(/postgres/)
+d#--test persons_in_rooms|not test(/postgres/)

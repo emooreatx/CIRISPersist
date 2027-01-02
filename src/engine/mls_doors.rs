@@ -9,7 +9,7 @@ use crate::ask::mls::{self, LeafVouchAt, MlsError, PresentedVouch, Trees, VouchE
 use crate::ask::seats::GroupId32;
 use crate::federation::edition2::names::RowId;
 use crate::federation::FederationDirectory;
-use crate::present::k5::mls::{CommitHead, Delta};
+use crate::present::k5::mls::{CommitHead, Delta, Seated};
 use crate::present::Key;
 
 macro_rules! on_backend {
@@ -17,6 +17,11 @@ macro_rules! on_backend {
         match &$s.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(arc) => {
+                let $b = arc.as_ref();
+                $e
+            }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(arc) => {
                 let $b = arc.as_ref();
                 $e
             }
@@ -127,6 +132,24 @@ impl Engine {
         trees: Trees<'_>,
     ) -> Result<Delta<Key>, MlsError> {
         on_backend!(self, b => mls::commit_delta(b, room, me, commit, trees).await)
+    }
+
+    /// **Who a Commit will read as seated, asked before it is a row** (the Kernel's
+    /// `mls::seated_before`): `heads` are the roster heads it will name, `names` the ids
+    /// of every other row it will name. The persons (or a private room's voices) by
+    /// their first key, and the keys the room has seated as agents. Which device of a
+    /// person has a live vouch is read once the Commit is placed. Ask again for each
+    /// smaller past a plan tries. See [`mls::seated_before`].
+    ///
+    /// # Errors
+    /// [`MlsError::Waiting`] on a row not held; [`MlsError`].
+    pub async fn mls_seated_before(
+        &self,
+        room: &GroupId32,
+        heads: &[RowId],
+        names: &[RowId],
+    ) -> Result<Seated<Key>, MlsError> {
+        on_backend!(self, b => mls::seated_before(b, room, heads, names).await)
     }
 
     /// **The standing Commits that spend a KeyPackage row**

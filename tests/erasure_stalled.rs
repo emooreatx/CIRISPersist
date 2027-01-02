@@ -11,7 +11,7 @@ mod erase_scene;
 use ciris_persist::ask::produce::{
     counted_removal, file_row, found_room, further_voice, key_record, occurrence, takedown_notice,
     BindingScope, Change, ContentFacts, FileAddress, FileBody, Founder, Founding, GroupKind,
-    KeyRecord, Occurrence, OccurrenceKind, RoomKeyFacts, RoomVoice, TakedownNotice,
+    KeyRecord, Occurrence, OccurrenceKind, Pen, RoomKeyFacts, RoomVoice, TakedownNotice,
 };
 use ciris_persist::federation::edition2::names::RowId;
 use ciris_persist::federation::Error;
@@ -62,6 +62,10 @@ async fn holds(e: &Engine, sha: &[u8; 32]) -> bool {
     if let Some(b) = e.sqlite_backend() {
         return has(b.as_ref(), &[*sha]).await.unwrap()[0];
     }
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(b) = e.backend() {
+        return has(b.as_ref(), &[*sha]).await.unwrap()[0];
+    }
     #[cfg(feature = "postgres")]
     if let Some(b) = e.postgres_backend() {
         return has(b.as_ref(), &[*sha]).await.unwrap()[0];
@@ -74,8 +78,15 @@ async fn holds(e: &Engine, sha: &[u8; 32]) -> bool {
 enum Signer {
     /// The holder's own key; the row is about that key.
     FirstDevice,
-    /// A second device of the holder; the row is about the holder.
+    /// A second device of the holder, which signs as the holder (CC 2.6.1.7: "A
+    /// statement's key MUST be a key of its `iss`"); the row is about the holder.
     SecondDevice,
+    /// The same device under its own name: it has no first record of its own, so
+    /// it writes for the holder (Kernel 0.19.1, `KEY_IN_ROOM.md` 2a, rule 1).
+    SecondDeviceAsItself,
+    /// The holder's own key, where the seat names their second device; the row is
+    /// about that device, as every change of the seat is.
+    OfASeatThatNamesADevice,
     /// A further ROOM key of the holder, seated in the room as the holder's
     /// voice; the row is about the holder.
     RoomKey,
@@ -98,16 +109,23 @@ async fn body(node_dsn: &str, which: Signer) {
     for r in [&p.record, &b.record, &c.record] {
         put(&node.engine, r, "the records").await;
     }
-    let founders: Vec<Founder> = [&p, &b, &c]
+    let by_a_device = matches!(which, Signer::OfASeatThatNamesADevice);
+    let list = match by_a_device {
+        true => Some(add_device_at(&node.engine, &p, &dev, 600, true, None).await),
+        false => None,
+    };
+    // Whose name the holder's seat has.
+    let seat = if by_a_device { &dev } else { &p };
+    let founders: Vec<Founder> = [seat, &b, &c]
         .iter()
         .map(|x| Founder {
             key: x.pen.iss.clone(),
             role: None,
         })
         .collect();
-    let td: &[&str] = &[p.pen.iss.as_str()];
+    let td: &[&str] = &[seat.pen.iss.as_str()];
     let founded = found_room(
-        &p.pen,
+        &seat.pen,
         &Founding {
             kind: GroupKind::Community,
             name: "stalled",
@@ -122,7 +140,8 @@ async fn body(node_dsn: &str, which: Signer) {
         },
     )
     .expect("found_room");
-    let fa = p.engine.sign_draft(&founded.draft).await.expect("p signs");
+    let fa = seat.engine.sign_draft(&founded.draft).await;
+    let fa = fa.expect("the holder signs");
     let fb = b
         .engine
         .sign_draft(&further_voice(&fa, &b.pen).unwrap())
@@ -137,7 +156,7 @@ async fn body(node_dsn: &str, which: Signer) {
     for s in [&fa, &fb, &fc] {
         put(&node.engine, s, "the founding").await;
     }
-    if matches!(which, Signer::SecondDevice) {
+    if matches!(which, Signer::SecondDevice | Signer::SecondDeviceAsItself) {
         add_device_at(&node.engine, &p, &dev, 600, true, None).await;
     }
     let mut rk_rows: Vec<Vec<u8>> = Vec::new();
@@ -208,8 +227,8 @@ async fn body(node_dsn: &str, which: Signer) {
     }
     let signer_is = match which {
         Signer::RoomKey => &rk,
-        Signer::FirstDevice => &p,
-        Signer::SecondDevice => &dev,
+        Signer::FirstDevice | Signer::OfASeatThatNamesADevice => &p,
+        Signer::SecondDevice | Signer::SecondDeviceAsItself => &dev,
         Signer::Unknown => &z,
     };
     // The file and its bytes.
@@ -249,8 +268,15 @@ async fn body(node_dsn: &str, which: Signer) {
     let sha: [u8; 32] = sha2::Sha256::digest(&bytes).into();
     // The notice, signed by the holder or by the holder's second device.
     let holders: Vec<&str> = vec![c.pen.iss.as_str()];
+    let pen = Pen {
+        kid: signer_is.pen.kid,
+        iss: match which {
+            Signer::SecondDevice => p.pen.iss.clone(),
+            _ => signer_is.pen.iss.clone(),
+        },
+    };
     let nd = takedown_notice(
-        &signer_is.pen,
+        &pen,
         &TakedownNotice {
             legal_basis: "community_standards",
             kind: GroupKind::Community,
@@ -259,13 +285,14 @@ async fn body(node_dsn: &str, which: Signer) {
             content_row: &file_id.0,
             content_sha256: &sha,
             content_holders: &holders,
-            claimant: &signer_is.pen.iss,
+            claimant: &pen.iss,
             jurisdiction: "US",
             good_faith_statement: "in good faith",
             claim_text: "breaks the room's standards",
             counter_notice_channel: None,
             expires_at_ms: None,
-            voice: RoomVoice::Public,
+            // The list says whose the seat is, which has another name than theirs.
+            voice: (list.as_ref()).map_or(RoomVoice::Public, |l| RoomVoice::Roster(&l.0, &[])),
             asserted_at_ms: 3100,
         },
     )
@@ -347,6 +374,7 @@ async fn body(node_dsn: &str, which: Signer) {
                 group: &founded.group,
                 member,
                 head: over,
+                further_heads: &[],
                 effective_at_ms: at,
                 asserted_at_ms: at,
                 voice: RoomVoice::Public,
@@ -369,7 +397,7 @@ async fn body(node_dsn: &str, which: Signer) {
         .await
         .expect("signs");
     let rm1_id = RowId::of_statement(&rm1).unwrap().0;
-    let about = &p.pen.iss;
+    let about = &seat.pen.iss;
     let rm2 = p
         .engine
         .sign_draft(&removal(about, &rm1_id, 9_000_000))
@@ -461,6 +489,18 @@ async fn a_second_devices_notice_is_the_holders_on_sqlite() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_second_devices_notice_under_its_own_name_is_the_holders_on_sqlite() {
+    let _g = SERIAL.lock().await;
+    body("sqlite::memory:", Signer::SecondDeviceAsItself).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_row_about_a_seat_that_names_a_device_holds_the_delete_on_sqlite() {
+    let _g = SERIAL.lock().await;
+    body("sqlite::memory:", Signer::OfASeatThatNamesADevice).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_notice_by_a_key_with_no_standing_deletes_nothing_on_sqlite() {
     let _g = SERIAL.lock().await;
     body("sqlite::memory:", Signer::Unknown).await;
@@ -501,6 +541,18 @@ async fn a_stalled_row_holds_the_delete_on_postgres() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_devices_notice_is_the_holders_on_postgres() {
     on_postgres(Signer::SecondDevice).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_devices_notice_under_its_own_name_is_the_holders_on_postgres() {
+    on_postgres(Signer::SecondDeviceAsItself).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_row_about_a_seat_that_names_a_device_holds_the_delete_on_postgres() {
+    on_postgres(Signer::OfASeatThatNamesADevice).await;
 }
 
 #[cfg(feature = "postgres")]
