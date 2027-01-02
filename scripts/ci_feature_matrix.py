@@ -24,10 +24,12 @@ inventory. This script reads it and answers two questions:
 Two coverage axes, and they are NOT the same claim:
 
   COMPILE  Every declared feature is compiled + clippy-linted. Guaranteed by
-           construction: the `lint` job runs `cargo clippy --all-features
-           --all-targets -- -D warnings`, which cannot omit a feature. `check`
-           asserts that invocation is still in `ci.yml`; deleting it is the
-           only way to reopen the #585 hole, and it now fails the build.
+           construction: the `lint` job runs clippy over all targets on
+           `set all`, which is every declared feature but the switch that opens
+           the CEG store at an SQLite address, and on `set ceg`, which has that
+           one (CIRISPersist#1389). `check` asserts that both are still in
+           `ci.yml`; deleting one is the only way to reopen the #585 hole, and
+           it now fails the build.
 
   TEST     Every declared feature has its tests EXECUTED by some invocation of
            `linux-x86_64-test` — a matrix leg, or a `RIDER` step on one. Not
@@ -43,7 +45,7 @@ Usage:
     scripts/ci_feature_matrix.py list            # declared features, one per line
     scripts/ci_feature_matrix.py legs            # matrix-leg names, one per line
     scripts/ci_feature_matrix.py set <name>      # space-separated cargo feature string
-                                                 # (a leg, a rider, or `lint`)
+                                                 # (a leg, a rider, `lint` or `all`)
     scripts/ci_feature_matrix.py anchor-tests    # `--test X` for each file that needs
                                                  # `postgres` and `test-anchor` together
     scripts/ci_feature_matrix.py report          # human-readable coverage table
@@ -112,10 +114,29 @@ RIDERS: dict[str, tuple[str, tuple[str, ...]]] = {
         "test-anchor",
         ("postgres", "scrub", "sqlite", "test-anchor"),
     ),
+    # CIRISPersist#1389 — the CEG store has two. `ceg`, a row of its own with a
+    # derived set (`ceg_row`), runs the whole suite with an SQLite address opening
+    # the new store. `ceg-shipped` rides it: the store as a host builds it, without
+    # that switch, for the files that ask how it is opened, and for `beside`, which
+    # compares its answers with SQLite's: with the switch it would compare the new
+    # store with itself.
+    "ceg-shipped": (
+        "ceg",
+        ("ceg", "cirisgraph", "encrypted-kv", "host", "postgres", "scrub", "sqlite", "test-anchor"),
+    ),
 }
 
+#: CIRISPersist#1389 — the CEG store has a matrix row of its own (`ceg_row`), so no
+#: other leg runs the suite with it.
+CEG = ("ceg", "ceg-under-test")
+
+#: The one of them that `set all` leaves out, for it is a switch of the tests and no
+#: part of a release: with it an SQLite address opens the CEG store. So `all` compiles
+#: the store together with the Python surface as a release does, and `ceg` the switch.
+SWITCH = "ceg-under-test"
+
 #: Features deliberately held out of every TEST leg, each with the reason.
-#: They remain COMPILE-covered by the `--all-features` clippy pass. A key that
+#: They remain COMPILE-covered by the total clippy pass. A key that
 #: stops being a real feature fails `check` (no stale entries); an empty reason
 #: fails `check` (no unexplained holdouts). Adding a feature here is a
 #: reviewable act — which is the entire difference from #585, where omission
@@ -184,6 +205,15 @@ def closure(seeds: list[str]) -> set[str]:
     return seen
 
 
+def ceg_row() -> list[str]:
+    """Every feature that a test leg runs but the Python surface, which pytest
+    runs (`tests/python/`, in a build of its own), with the switch that opens the CEG store at an SQLite address. Postgres is in
+    it for the files that need both; the row leaves their postgres halves out by
+    name (`ci.yml`), for they run where they always did."""
+    python = {f for f in declared_features() if "_pyffi" in closure([f])}
+    return [f for f in declared_features() if f not in python and f not in NOT_TESTED]
+
+
 def legs() -> dict[str, list[str]]:
     """The full test matrix, derived. `rest` is the complement — that is what
     makes a NEW feature impossible to forget."""
@@ -194,8 +224,10 @@ def legs() -> dict[str, list[str]]:
         set(BASE)
         | set(AXIS_LEGS)
         | set(NOT_TESTED)
+        | set(CEG)
         # Only a rider with a row of its own takes its features out of `rest`:
-        # one that rides another row runs a few files, not the suite.
+        # one that rides another row runs a few files, not the suite. The `ceg`
+        # row is not in the table: on another store it speaks for no feature.
         | {f for name, (host, fs) in RIDERS.items() if host == name for f in fs}
     )
     # `secrets` rides `rest` too: the `secrets_crypto` bench needs it, and the
@@ -212,6 +244,7 @@ def legs() -> dict[str, list[str]]:
 def test_invocations() -> dict[str, list[str]]:
     """Every feature set CI actually RUNS tests under: matrix legs + riders."""
     plan = legs()
+    plan["ceg"] = ceg_row()
     for name, (_host, fs) in RIDERS.items():
         plan[name] = list(fs)
     return plan
@@ -291,6 +324,8 @@ def anchor_tests() -> list[str]:
 def feature_set(leg: str) -> str:
     if leg == "lint":
         return " ".join(LINT_SHIPPED)
+    if leg == "all":
+        return " ".join(f for f in declared_features() if f not in (SWITCH, "default"))
     plan = test_invocations()
     if leg not in plan:
         raise SystemExit(
@@ -306,10 +341,12 @@ def feature_set(leg: str) -> str:
 #: not just any line — a comment that merely MENTIONS the command must not be
 #: able to satisfy the gate.
 ALL_FEATURES_CLIPPY = re.compile(
-    r"^\s*(?:run:\s*|- run:\s*|\s+)cargo clippy\s+--all-features\s+--all-targets"
+    r"^\s*(?:run:\s*|- run:\s*|\s+)cargo clippy\s+--features\s+"
+    r"\"\$\(python3 scripts/ci_feature_matrix\.py set all\)\"\s+--all-targets"
     r"\s+--\s+-D warnings\s*$",
     re.M,
 )
+CEG_CLIPPY = re.compile(ALL_FEATURES_CLIPPY.pattern.replace("set all", "set ceg"), re.M)
 
 #: ci.yml must ASK for its feature sets, never spell them.
 DERIVED_CALL = re.compile(r"ci_feature_matrix\.py set ")
@@ -396,9 +433,14 @@ def check() -> int:
 
     # 3. COMPILE coverage: the totality anchor is still in the workflow.
     ci = CI_YML.read_text()
+    if not CEG_CLIPPY.search(ci):
+        problems.append(
+            "ci.yml no longer runs `cargo clippy` on `set ceg` with `--all-targets -- "
+            "-D warnings`: no lint pass compiles the CEG store (CIRISPersist#1389)."
+        )
     if not ALL_FEATURES_CLIPPY.search(ci):
         problems.append(
-            "ci.yml no longer runs `cargo clippy --all-features --all-targets -- "
+            "ci.yml no longer runs `cargo clippy` on `set all` with `--all-targets -- "
             "-D warnings`. That invocation is the ONLY thing that makes compile "
             "coverage total by construction; without it a new feature can go "
             "uncompiled exactly as `secrets-server` did for three releases (#585)."
@@ -420,7 +462,8 @@ def check() -> int:
     else:
         in_yaml = {leg for _, leg in found}
         own_rows = {name for name, (host, _fs) in RIDERS.items() if host == name}
-        missing = sorted(set(plan) - in_yaml)
+        own_rows.add("ceg")
+        missing = sorted((set(plan) | {"ceg"}) - in_yaml)
         extra = sorted(in_yaml - set(plan) - own_rows)
         if missing:
             problems.append(
@@ -518,7 +561,8 @@ def check() -> int:
             "the bench row no longer restricts itself to bench targets",
         ),
         (
-            "-E '${{ matrix.substrate.gauntlet && 'not kind(bench)' || "
+            "-E '${{ matrix.substrate.leg == 'ceg' && 'not kind(bench) and not test(/postgres/)' || "
+            "matrix.substrate.gauntlet && 'not kind(bench)' || "
             "'not kind(bench) and not test(/substrate_machine/)' }}'",
             "the test rows no longer exclude the bench targets on BOTH branches "
             "of the gauntlet switch, so benches run under the suite's per-test "
