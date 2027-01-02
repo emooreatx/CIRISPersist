@@ -1,0 +1,2 @@
+--test rev_kernel2 --success-output immediate --failure-output immediate
+all()
