@@ -2,7 +2,7 @@
 //! ANSWERS section 25. The REAL signed wire statements of Kernel's five voices
 //! cases (`voices_minted.json`, minted by Verify) are decoded, grouped into
 //! rows, presented through `derive`, concluded by the crate's own
-//! `seat::conclude` with `SeatCut` and the law of persist's vendored tables
+//! `seat::conclude` with the store's own cut and the law of persist's vendored tables
 //! (`seat_law`), and the crate's `person_at` / `person_keys` must give the
 //! answers Kernel's own set states (`kernel_voices_69bcd6a.json`).
 //!
@@ -22,8 +22,8 @@ use ciris_persist::federation::edition2::door::{second_signer_roles, AdmittedRow
 use ciris_persist::federation::edition2::names::{names_of, RowId};
 use ciris_persist::federation::edition2::receipts::statement_id_of;
 use ciris_persist::present::k5::layers::kept;
-use ciris_persist::present::k5::seat::{conclude, person_at, person_keys, Obj, SeatCut, Seats};
-use ciris_persist::present::seat::{derive, group_id_bytes, KeyRecordRole, SeatCtx};
+use ciris_persist::present::k5::seat::{conclude, person_at, person_keys, Obj, Seats};
+use ciris_persist::present::seat::{derive, group_id_bytes, KeyRecordRole, PersistCut, SeatCtx};
 use ciris_persist::present::tables::seat_law;
 use ciris_persist::present::PRow;
 use ciris_verify_core::cde::{self, Value};
@@ -31,6 +31,18 @@ use serde_json::Value as J;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+
+/// The store's own cut, with nothing beside the rows. (The crate's bare `SeatCut` reads
+/// every room as locked: Kernel 0.13.)
+fn cut() -> PersistCut<'static> {
+    PersistCut {
+        key_view: None,
+        trust_root: None,
+        links: None,
+        rosters: Default::default(),
+        joiners: Default::default(),
+    }
+}
 
 const POLICY: &str = include_str!("../src/federation/namespace/governance_policy.json");
 const ACTS: &str = include_str!("../src/federation/namespace/governance_policy_acts.tsv");
@@ -247,13 +259,6 @@ fn world(case: &J, pools: &BTreeMap<String, String>, held_records: bool) -> Worl
                     }
                     .into(),
                 );
-            } else if r.family.starts_with("membership:") {
-                // A private-room resignation (section 30): a withdrawal of the
-                // member's own acceptance; for a founding voice, of the
-                // founding record: the room's roster the row names under
-                // `refs.head`. The member is the payload's `member`, the
-                // signer the kid.
-                ctx.resignation_target = r.refs.iter().find(|n| n.role == "head").map(|n| n.row);
             } else if r.family == "key:record" {
                 ctx.key_record_role = Some(if has_room(&r) {
                     // A room key's own first record is authored by that key;
@@ -316,7 +321,7 @@ fn five_voices(with_further_records: bool) {
             .iter()
             .find(|c| c["id"] == case["id"])
             .unwrap_or_else(|| panic!("{id}: not in Kernel's set"));
-        let c = conclude(kept(&w.rows, |_| true), &law, &SeatCut, &|_| true, None);
+        let c = conclude(kept(&w.rows, |_| true), &law, &cut(), &|_| true, None);
         let key = |n: &str| w.key_ref[n].clone();
         for q in expect["questions"].as_array().expect("questions") {
             let subject = q["subject"]["key"].as_str().map(key).unwrap_or_default();
@@ -332,12 +337,12 @@ fn five_voices(with_further_records: bool) {
                             .unwrap_or_default();
                         panic!("{id} (further records {with_further_records}): row asked at not held; presented={} names not held: {missing:?}", r.is_some())
                     });
-                    let got = person_at(&c, i, &law, &SeatCut, &subject);
+                    let got = person_at(&c, i, &law, &cut(), &subject);
                     let want = q["expected"].as_str().map(|n| Obj::Key(key(n)));
                     assert_eq!(got, want, "{id}: person_at({})", q["subject"]["key"]);
                 }
                 "seat::person_keys" => {
-                    let got = person_keys(&c, &law, &SeatCut, &subject);
+                    let got = person_keys(&c, &law, &cut(), &subject);
                     let want: BTreeSet<String> = q["expected"]
                         .as_array()
                         .expect("expected keys")
@@ -347,7 +352,8 @@ fn five_voices(with_further_records: bool) {
                     assert_eq!(got, want, "{id}: person_keys({})", q["subject"]["key"]);
                 }
                 "seat::Seats::holders" => {
-                    let seats = Seats::new(&c, &law, &SeatCut, None);
+                    let spec = cut();
+                    let seats = Seats::new(&c, &law, &spec, None);
                     let obj = Obj::Row(w.by_label[q["subject"]["obj"]["label"].as_str().unwrap()]);
                     let got = seats.holders(q["subject"]["scope"].as_str().unwrap(), &obj, None);
                     let want: BTreeSet<String> = q["expected"]
@@ -464,22 +470,15 @@ fn run_seat_case(id: &str) {
                 ctx.subject_is_agent = agents.contains(&r.sub) || agents.contains(&r.signer);
                 // No policy: `derive` sets `cosigned_act` for a counted
                 // widening (section 32).
-                if r.payload
-                    .as_ref()
-                    .and_then(|p| p.get_text("dimension"))
-                    .and_then(Value::as_text)
-                    .is_some_and(|d| d.starts_with("membership:resignation"))
-                {
-                    ctx.resignation_target = Some(g);
-                }
             }
             derive(&mut r, &ctx).expect("presentable");
             r
         })
         .collect();
     let law = seat_law(POLICY, ACTS).expect("law");
-    let c = conclude(kept(&presented, |_| true), &law, &SeatCut, &|_| true, None);
-    let seats = Seats::new(&c, &law, &SeatCut, None);
+    let c = conclude(kept(&presented, |_| true), &law, &cut(), &|_| true, None);
+    let spec = cut();
+    let seats = Seats::new(&c, &law, &spec, None);
     let obj = |q: &J| Obj::Row(by_label[q["obj"]["label"].as_str().expect("obj label")]);
     let names = |v: &J| -> BTreeSet<String> {
         v.as_array()

@@ -1,0 +1,3 @@
+--test rev_kernel2
+not test(/postgres/) and not test(=sqlite_late_lives) and not test(=sqlite_another_rooms_acts)
+0 4 8
