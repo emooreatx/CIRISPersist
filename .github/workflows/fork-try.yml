@@ -1,0 +1,30 @@
+# The docs of the store crate alone, with rustdoc's warnings as errors.
+name: the crate's docs
+
+on:
+  push:
+    branches: ['try/docs**']
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    name: ceg-store docs
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ceg-store
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.97.0
+        with:
+          components: rustfmt
+      - run: cargo fmt --check
+      - run: cargo doc --locked --no-deps
+      - run: cargo doc --locked --no-deps --all-features
