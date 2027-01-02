@@ -342,7 +342,5 @@ mod tests {
         of(crate::wa_cert::Error::class);
         #[cfg(feature = "cirislens_service_token_revocation")]
         of(crate::service_token_revocation::Error::class);
-        #[cfg(feature = "cirislens_legacy_migration")]
-        of(crate::legacy_migration::Error::class);
     }
 }

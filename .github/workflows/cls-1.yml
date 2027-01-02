@@ -22,7 +22,7 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - run: |
           F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ postgres/} pyo3-sqlite"
-          cargo nextest run --no-fail-fast --lib --features "$F" 2>&1 | grep -E "FAIL|Summary|error" | sort -u
+          cargo nextest run --no-fail-fast --lib --features "$F" 2>&1 | grep -E "FAIL|Summary|^error" | sort -u
           cp src/error_class.rs /tmp/e.rs
           for m in 's/Self::Backend(_) => Transient/Self::Backend(_) => Permanent/' 's/Self::NotFound(_) => NotFound/Self::NotFound(_) => Conflict/' 's/| Self::Internal(_) => Permanent/| Self::Internal(_) => Transient/'; do
             cp /tmp/e.rs src/error_class.rs; sed -i "$m" src/error_class.rs; echo "WRONG: $m"
