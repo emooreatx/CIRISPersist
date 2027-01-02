@@ -31,6 +31,18 @@ pub mod accord_root;
 pub mod addressed;
 pub mod admit;
 pub mod age_guard;
+pub mod agent_keys;
+#[cfg(all(test, feature = "sqlite"))]
+// Test futures only: the lib-wide warn guards the futures persist hands out
+// (`future_size_gate` measures those).
+#[allow(clippy::large_futures)]
+mod agent_keys_invariants;
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub(crate) mod agent_profile;
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub(crate) mod agent_record_notes;
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub mod agent_records;
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 pub(crate) mod arriving;
 pub mod audience;
@@ -64,6 +76,8 @@ pub mod disclosures;
 // (`future_size_gate` measures those).
 #[allow(clippy::large_futures)]
 mod disclosures_invariants;
+pub mod elections;
+pub mod halts;
 pub mod hello;
 pub mod in_force;
 pub mod key_grants;
@@ -78,8 +92,10 @@ pub mod party;
 pub mod pending;
 pub mod person;
 pub mod produce;
+pub mod quarantine;
 pub mod reads;
 pub(crate) mod refusal_door;
+pub mod refusal_facts;
 pub mod relay;
 pub mod replies;
 pub mod root;
@@ -90,6 +106,7 @@ pub mod scoring;
 pub mod seats;
 pub mod steward;
 pub mod takedown;
+pub(crate) mod touches;
 pub mod verdict_log;
 pub mod voice_gate;
 pub(crate) mod wait_error;
