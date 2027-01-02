@@ -1,0 +1,2 @@
+--test ceg_ways_out --test agent_records --test agent_records_time --test agent_forgetting --test agent_forgetting_purged --test ceg_agent_probe --test ceg_keys --test ceg_rows_clock --test ceg_shell
+not test(/postgres/)
