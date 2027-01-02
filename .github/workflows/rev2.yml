@@ -1,0 +1,34 @@
+name: rev2
+on:
+  push:
+    branches: ['try/rev-copy**']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+    working-directory: ceg-store
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+jobs:
+  mine:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - run: cargo test --release --no-fail-fast --test store_rev2 -- --nocapture --test-threads=1
+      - if: ${{ !cancelled() }}
+        run: for i in 0 1 2 3; do SHIFT=$i cargo test --release --test store_copied || exit 1; done
+  plants:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - run: SHIFT=1 SLICE=${{ matrix.slice }}/10 python3 tests/rev_breakages.py "$RUNNER_TEMP/w" copy: rev:
