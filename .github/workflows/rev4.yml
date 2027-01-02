@@ -1,0 +1,30 @@
+name: rev4
+on:
+  push:
+    branches: ['try/rev-copy-4']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"
+          for n in 0 1 2 3 4 5 6 7; do
+            git checkout -q -- src
+            python3 .github/back.py $n || { echo "PLANT $n: does not fit"; continue; }
+            cargo nextest run --no-fail-fast --features "$F" --lib --test store_copy -E 'binary(store_copy) or test(/store::ceg::(backup|lost)/)' > out.txt 2>&1 && echo "PLANT $n: all pass" || echo "PLANT $n: red"
+            grep -E "^error|^ +(FAIL|SIGABRT|TIMEOUT)|Summary" out.txt | sort -u | head -12
+          done
