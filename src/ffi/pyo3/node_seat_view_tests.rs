@@ -19,7 +19,7 @@ use ciris_keyring::{MlDsa65SoftwareSigner, PqcSigner};
 use pyo3::prelude::*;
 use std::sync::Arc;
 
-fn open_from_python(dsn: &str, alias: &str, dir: &std::path::Path) -> PyEngine {
+pub(super) fn open_from_python(dsn: &str, alias: &str, dir: &std::path::Path) -> PyEngine {
     let seed = ts::seed_for(alias);
     let ed = dir.join("ed.seed");
     let pqc = dir.join("pqc.seed");
@@ -178,6 +178,8 @@ fn held_after_open(e: &PyEngine) -> Option<String> {
     match e.engine_dispatch() {
         #[cfg(feature = "postgres")]
         crate::engine::BackendDispatch::Postgres(b) => b.node_key_id(),
+        #[cfg(feature = "ceg")]
+        crate::engine::BackendDispatch::Ceg(b) => b.node_key_id(),
         #[cfg(feature = "sqlite")]
         crate::engine::BackendDispatch::Sqlite(b) => b.node_key_id(),
     }
