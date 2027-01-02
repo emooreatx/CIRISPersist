@@ -1,0 +1,2 @@
+none#--test ask_reads --test ask_route_read --test scan_index_review --test scan_index --test persons_in_rooms --test persons_and_devices --test object_to_removal --test ask_scoring|not test(/postgres/)
+lane#--test ask_reads|not test(/postgres/)
