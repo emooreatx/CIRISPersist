@@ -93,6 +93,7 @@ pub mod derived;
 #[cfg(feature = "encrypted-kv")]
 pub mod encrypted_kv;
 pub mod engine;
+pub mod error_class;
 pub mod federation;
 pub mod ffi;
 pub mod fountain;

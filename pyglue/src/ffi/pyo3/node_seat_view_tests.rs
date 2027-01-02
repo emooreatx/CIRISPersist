@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 pub(super) fn open_from_python(dsn: &str, alias: &str, dir: &std::path::Path) -> PyEngine {
     // another for each name
-    let mut seed = [0x5a; 32];
+    let mut seed = [0x5a_u8; 32];
     for (i, b) in alias.bytes().enumerate() {
         seed[i % 32] = seed[i % 32].rotate_left(3) ^ b;
     }

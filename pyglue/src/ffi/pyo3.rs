@@ -57,6 +57,7 @@ use ::ciris_persist::verify::PythonJsonDumpsCanonicalizer;
 
 // The Python engine holds the backend as the Rust one does: one enum, each arm an `Arc`, so a clone shares the open store.
 pub(crate) use ::ciris_persist::engine::BackendDispatch;
+use ::ciris_persist::error_class::ErrorClass;
 
 // ---------------------------------------------------------------------------
 // Typed Python exception hierarchy (CIRISPersist#194).
@@ -145,108 +146,13 @@ pub use persist_errors::{
     NotFound, Permanent, PersistError, PoolExhausted, Transient, Waiting,
 };
 
-/// v1.0.0-scaffold helper — map a stable substrate error `kind()` token
-/// (e.g. `"audit_not_found"`, `"cirisgraph_conflict"`, `"secrets_backend"`)
-/// onto the right typed Python exception class.
-///
-/// The follow-up porting agent threads this through every
-/// `err.kind()`-aware `map_err` site (currently those sites use
-/// `PyRuntimeError::new_err(format!(…))` or `PyValueError::new_err(kind)`
-/// — both work but lose the retry-policy granularity that lens HTTP
-/// handlers want).
-///
-/// AV-15 / AV-43 (THREAT_MODEL.md): `kind` is a closed-set `&'static str`
-/// produced by the substrate's `Error::kind()` impl; no
-/// attacker-controlled string leaks across the FFI boundary. `msg` is the
-/// human-readable payload (already-tracing'd at the substrate layer); the
-/// Python exception carries both.
-#[allow(dead_code)] // wired by the follow-up porting agent; scaffold pass leaves
-                    // existing `PyRuntimeError`/`PyValueError` sites untouched
-pub(crate) fn translate_error_kind(kind: &str, msg: String) -> PyErr {
-    match kind {
-        // NotFound family — substrate told us the row isn't there.
-        "secrets_not_found"
-        | "audit_not_found"
-        | "cirisnode_not_found"
-        | "incident_not_found"
-        | "cirisgraph_not_found"
-        | "telemetry_not_found"
-        | "tasks_not_found"
-        | "thoughts_not_found"
-        | "correlations_not_found"
-        | "scheduled_tasks_not_found"
-        | "tickets_not_found"
-        | "deferral_reports_not_found"
-        | "maintenance_locks_not_found"
-        | "creation_ceremonies_not_found"
-        | "continuity_awareness_not_found"
-        | "feedback_mappings_not_found"
-        | "wa_cert_not_found"
-        | "service_token_revocation_not_found"
-        | "legacy_migration_not_found"
-        | "sequence_not_found"
-        | "occurrence_not_found"
-        | "ledgers_not_found"
-        | "key_escrows_not_found" => NotFound::new_err(msg),
-
-        // Conflict family — uniqueness / version / state-transition
-        // conflict; caller MUST NOT retry, MUST re-read.
-        "secrets_conflict"
-        | "cirisnode_conflict"
-        | "incident_conflict"
-        | "audit_conflict"
-        | "cirisgraph_conflict"
-        | "tasks_conflict"
-        | "thoughts_conflict"
-        | "correlations_conflict"
-        | "scheduled_tasks_conflict"
-        | "tickets_conflict"
-        | "deferral_reports_conflict"
-        | "maintenance_locks_conflict"
-        | "creation_ceremonies_conflict"
-        | "continuity_awareness_conflict"
-        | "feedback_mappings_conflict"
-        | "wa_cert_conflict"
-        | "service_token_revocation_conflict"
-        | "legacy_migration_conflict"
-        | "sequence_conflict"
-        | "occurrence_conflict"
-        | "ledgers_conflict"
-        | "key_escrows_conflict" => Conflict::new_err(msg),
-
-        // Transient family — backend connection / timeout / pool
-        // exhaustion; caller MAY retry with backoff.
-        "secrets_backend"
-        | "audit_backend"
-        | "cirisnode_backend"
-        | "incident_backend"
-        | "cirisgraph_backend"
-        | "telemetry_backend"
-        | "maintenance_backend"
-        | "tasks_backend"
-        | "thoughts_backend"
-        | "correlations_backend"
-        | "scheduled_tasks_backend"
-        | "tickets_backend"
-        | "deferral_reports_backend"
-        | "maintenance_locks_backend"
-        | "creation_ceremonies_backend"
-        | "continuity_awareness_backend"
-        | "feedback_mappings_backend"
-        | "wa_cert_backend"
-        | "service_token_revocation_backend"
-        | "legacy_migration_backend"
-        | "sequence_backend"
-        | "occurrence_backend"
-        | "ledgers_backend"
-        | "key_escrows_backend" => Transient::new_err(msg),
-
-        // Default — Permanent. Covers invalid arguments, signature
-        // failures, crypto errors, rotation conflicts, "not authorized,"
-        // hardware unavailable, not-implemented, maintenance
-        // invalid-argument / internal, and any unknown future kind.
-        // Conservative: when in doubt, don't retry.
-        _ => Permanent::new_err(msg),
+/// The Python error for an error of a service. Persist says which class it is of ([`ErrorClass`]), here it only gets its name.
+pub(crate) fn raise(class: ErrorClass, msg: String) -> PyErr {
+    match class {
+        ErrorClass::NotFound => NotFound::new_err(msg),
+        ErrorClass::Conflict => Conflict::new_err(msg),
+        ErrorClass::Transient => Transient::new_err(msg),
+        ErrorClass::Permanent => Permanent::new_err(msg),
     }
 }
 
@@ -1041,57 +947,6 @@ impl PyEngine {
         Ok(())
     }
 
-    /// The crate-level engine dispatch over the shared backend (the same
-    /// shape `federation_directory()` produces) — for the wrappers that
-    /// reconstruct a hybrid-capable `Engine` (the cohabitation path).
-    fn engine_backend(&self) -> ::ciris_persist::engine::BackendDispatch {
-        self.backend.clone()
-    }
-
-    /// CIRISPersist#851 §20.5 (operator ruling) — **the announcing signer:
-    /// hybrid/PQC only, no legacy fallback.** A holding claim (v55.0.0:
-    /// `custody:ack:v1`) is signed by the LocalSigner whose derived id IS the claimed
-    /// attester (a normal Python call attests as the derived id; a
-    /// keystore-alias caller matches by alias). No LocalSigner, or one that
-    /// is not this attester, and the door REFUSES — never a classical claim
-    /// no peer will admit (CC 5.3.2.4.3.1).
-    /// §20.5 — the announcing signer with no attester to match: the doors
-    /// whose parameter names the AUTHOR (the commons form) announce as this
-    /// node. No PQC LocalSigner ⇒ no announcement.
-    ///
-    /// Review round eight — takes the node identity because EXISTENCE and a
-    /// PQC half are not the whole question. The parameter of the doors that
-    /// reach this helper names the AUTHOR, so the holder claim is signed as
-    /// this LocalSigner's OWN derived id; a hardware-signer engine carrying a
-    /// distinct legacy local key would therefore attribute and sign the claim
-    /// as that unrelated key. Normally only the composed node key is
-    /// registered, so the attestation FK rejects the write; where the local
-    /// key was separately registered, peers record the WRONG node as holder.
-    /// `Engine::announcing_signer` refuses that mismatch and so does this.
-    fn announcing_signer_any(
-        &self,
-        node_key_id: &str,
-    ) -> PyResult<Arc<::ciris_persist::signing::LocalSigner>> {
-        let local = self.local_signer.clone().ok_or_else(|| {
-            blob_err_to_py(
-                ::ciris_persist::federation::BlobError::AttestationEmissionFailed(
-                    "hybrid-only: this engine has no PQC LocalSigner and cannot announce a \
-                 holding claim (CIRISPersist#851 §20.5 / CC 5.3.2.4.3.1)"
-                        .into(),
-                ),
-            )
-        })?;
-        // PR #852 review round seven — the Python preflight asks the same
-        // question as `Engine::announcing_signer`: an Ed25519-only LocalSigner
-        // EXISTS, so the check above passes, the cascade persists ciphertext and
-        // grants, and `sign_hybrid` fails afterwards, orphaning a blob whose key
-        // was never federated. Refuse before any cascade writes.
-        // §20.5 — the SAME predicate `Engine::announcing_signer` asks.
-        ::ciris_persist::federation::blobs::check_announcing_signer(&local, node_key_id)
-            .map_err(blob_err_to_py)?;
-        Ok(local)
-    }
-
     /// Async on purpose: the blocking wait belongs to the CALLER, inside its
     /// `py.detach` span, where the #580 gate can see the GIL is released. A
     /// helper that blocked here would be correct at every call site today and
@@ -1185,21 +1040,6 @@ macro_rules! accord_dispatch {
             $body
         }))
     };
-}
-
-/// #302 — serialize an optional read result to `Option<String>` JSON.
-fn accord_opt_json<T: serde::Serialize>(v: Option<T>) -> PyResult<Option<String>> {
-    match v {
-        Some(x) => Ok(Some(serde_json::to_string(&x).map_err(|e| {
-            PyValueError::new_err(format!("accord serialize: {e}"))
-        })?)),
-        None => Ok(None),
-    }
-}
-
-/// #302 — serialize a list read result to a JSON array string.
-fn accord_vec_json<T: serde::Serialize>(v: Vec<T>) -> PyResult<String> {
-    serde_json::to_string(&v).map_err(|e| PyValueError::new_err(format!("accord serialize: {e}")))
 }
 
 /// v30.4.0 (CIRISPersist#616) — a node identity resolved from its own keystore.
@@ -4871,7 +4711,7 @@ runtime.block_on(async move {
                         let opt = backend
                             .recall_secret(&uuid, purpose, accessor, decrypt)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         match opt {
                             None => Ok(None),
                             Some(r) => Ok(Some(serde_json::to_string(&r).map_err(|e| {
@@ -4907,7 +4747,7 @@ runtime.block_on(async move {
                         let refs = backend
                             .list_stored_secrets(limit, filter)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&refs).map_err(|e| {
                             PyRuntimeError::new_err(format!("Vec<SecretReference> encode: {e}"))
                         })
@@ -4932,7 +4772,7 @@ runtime.block_on(async move {
                         backend
                             .forget_secret(&uuid, accessor)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -4997,7 +4837,7 @@ runtime.block_on(async move {
                         let (filtered, refs) = backend
                             .process_incoming_text(&text, &smi, accessor)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         let body = serde_json::json!({
                             "filtered_text": filtered,
                             "refs": refs,
@@ -5069,7 +4909,7 @@ runtime.block_on(async move {
                         let outcome = backend
                             .store_detected_secret(payload, accessor)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         encode_secret_claim_result(outcome).map_err(|e| {
                             PyRuntimeError::new_err(format!("store_detected_secret encode: {e}"))
                         })
@@ -5094,7 +4934,7 @@ runtime.block_on(async move {
                         backend
                             .encrypt(&pt)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -5115,7 +4955,7 @@ runtime.block_on(async move {
                         backend
                             .decrypt(&ct)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -5136,7 +4976,7 @@ runtime.block_on(async move {
                         let cfg = backend
                             .get_filter_config()
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&cfg).map_err(|e| {
                             PyRuntimeError::new_err(format!("FilterConfig encode: {e}"))
                         })
@@ -5170,7 +5010,7 @@ runtime.block_on(async move {
                         let res = backend
                             .update_filter_config(req, accessor)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&res).map_err(|e| {
                             PyRuntimeError::new_err(format!("FilterUpdateResult encode: {e}"))
                         })
@@ -5194,7 +5034,7 @@ runtime.block_on(async move {
                         let s = backend
                             .get_service_stats()
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&s).map_err(|e| {
                             PyRuntimeError::new_err(format!("SecretsServiceStats encode: {e}"))
                         })
@@ -5227,7 +5067,7 @@ runtime.block_on(async move {
                         let res = backend
                             .reencrypt_all(key_ref, accessor)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&res).map_err(|e| {
                             PyRuntimeError::new_err(format!("RotationResult encode: {e}"))
                         })
@@ -5268,7 +5108,7 @@ runtime.block_on(async move {
                         let r = backend
                             .rotate_master_key(new_master, accessor)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&r).map_err(|e| {
                             PyRuntimeError::new_err(format!("MasterKeyRef encode: {e}"))
                         })
@@ -5291,7 +5131,7 @@ runtime.block_on(async move {
                         backend
                             .test_encryption()
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -5314,7 +5154,7 @@ runtime.block_on(async move {
                         let r = backend
                             .migrate_to_hardware_key(accessor)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&r).map_err(|e| {
                             PyRuntimeError::new_err(format!("MasterKeyRef encode: {e}"))
                         })
@@ -5373,7 +5213,7 @@ runtime.block_on(async move {
                         backend
                             .upsert_node(node, expected_version, bulk_import)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -5405,7 +5245,7 @@ runtime.block_on(async move {
                         backend
                             .upsert_edge(edge, bulk_import)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -5435,7 +5275,7 @@ runtime.block_on(async move {
                         backend
                             .delete_node(&node_id, scope, hard)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -5464,7 +5304,7 @@ runtime.block_on(async move {
                         let opt = backend
                             .get_node(&node_id, scope)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         match opt {
                             None => Ok(None),
                             Some(n) => Ok(Some(serde_json::to_string(&n).map_err(|e| {
@@ -5512,7 +5352,7 @@ runtime.block_on(async move {
                         let edges = backend
                             .get_edges_for_node(&node_id, scope, direction, rel_filter.as_deref())
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&edges).map_err(|e| {
                             PyRuntimeError::new_err(format!("Vec<GraphEdge> encode: {e}"))
                         })
@@ -5551,7 +5391,7 @@ runtime.block_on(async move {
                         let page = backend
                             .query_nodes(filter, cursor, limit)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&page).map_err(|e| {
                             PyRuntimeError::new_err(format!("NodeListPage encode: {e}"))
                         })
@@ -5578,7 +5418,7 @@ runtime.block_on(async move {
                         backend
                             .count_nodes(filter)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -5601,7 +5441,7 @@ runtime.block_on(async move {
                         backend
                             .count_edges(scope_parsed)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -5625,7 +5465,7 @@ runtime.block_on(async move {
                         let map = backend
                             .count_nodes_by_type(scope_parsed)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&map).map_err(|e| {
                             PyRuntimeError::new_err(format!("count_nodes_by_type encode: {e}"))
                         })
@@ -5937,7 +5777,7 @@ runtime.block_on(async move {
                         backend
                             .record_entry(entry)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -5973,7 +5813,7 @@ runtime.block_on(async move {
                         let page = backend
                             .list_entries(filter, cursor, limit)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&page).map_err(|e| {
                             PyRuntimeError::new_err(format!("AuditListPage encode: {e}"))
                         })
@@ -6005,7 +5845,7 @@ runtime.block_on(async move {
                         let verif = backend
                             .verify_chain(&tenant_id, from_sequence, to_sequence)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&verif).map_err(|e| {
                             PyRuntimeError::new_err(format!("ChainVerification encode: {e}"))
                         })
@@ -6239,7 +6079,7 @@ runtime.block_on(async move {
                         let outcome =
                             ::ciris_persist::tasks::TaskService::upsert_task(&*backend, task)
                                 .await
-                                .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                                .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&outcome).map_err(|e| {
                             PyRuntimeError::new_err(format!("TaskUpsertOutcome encode: {e}"))
                         })
@@ -6264,7 +6104,7 @@ runtime.block_on(async move {
                         let row = backend
                             .get_task(&task_id)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         match row {
                             None => Ok(None),
                             Some(t) => Ok(Some(serde_json::to_string(&t).map_err(|e| {
@@ -6306,7 +6146,7 @@ runtime.block_on(async move {
                             &*backend, filter, cursor, limit,
                         )
                         .await
-                        .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&page).map_err(|e| {
                             PyRuntimeError::new_err(format!("TaskListPage encode: {e}"))
                         })
@@ -6351,7 +6191,7 @@ runtime.block_on(async move {
                         backend
                             .update_task_status(&task_id, status, outcome)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -6379,7 +6219,7 @@ runtime.block_on(async move {
                             &*backend, task,
                         )
                         .await
-                        .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                        .map_err(|e| raise(e.class(), e.to_string()))?;
                         encode_claim_result(outcome).map_err(|e| {
                             PyRuntimeError::new_err(format!("ClaimResult encode: {e}"))
                         })
@@ -6406,7 +6246,7 @@ runtime.block_on(async move {
                         backend
                             .delete_task(&task_id)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -6439,7 +6279,7 @@ runtime.block_on(async move {
                         backend
                             .upsert_thought(thought)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -6461,7 +6301,7 @@ runtime.block_on(async move {
                         let row = backend
                             .get_thought(&thought_id)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         match row {
                             None => Ok(None),
                             Some(t) => Ok(Some(serde_json::to_string(&t).map_err(|e| {
@@ -6504,7 +6344,7 @@ runtime.block_on(async move {
                         let page = backend
                             .list_thoughts(filter, cursor, limit)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&page).map_err(|e| {
                             PyRuntimeError::new_err(format!("ThoughtListPage encode: {e}"))
                         })
@@ -6548,7 +6388,7 @@ runtime.block_on(async move {
                         backend
                             .update_thought_status(&thought_id, status, final_action)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -6575,7 +6415,7 @@ runtime.block_on(async move {
                         backend
                             .delete_thought(&thought_id)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -6599,7 +6439,7 @@ runtime.block_on(async move {
                         let rows = backend
                             .get_descendants(&thought_id)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&rows).map_err(|e| {
                             PyRuntimeError::new_err(format!("Vec<Thought> encode: {e}"))
                         })
@@ -6643,7 +6483,7 @@ runtime.block_on(async move {
                             correlation,
                         )
                         .await
-                        .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                        .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -6665,7 +6505,7 @@ runtime.block_on(async move {
                         let row = backend
                             .get_correlation(&correlation_id)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         match row {
                             None => Ok(None),
                             Some(c) => Ok(Some(serde_json::to_string(&c).map_err(|e| {
@@ -6714,7 +6554,7 @@ runtime.block_on(async move {
                         backend
                             .update_correlation_status(&correlation_id, status, response_data)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -6736,7 +6576,7 @@ runtime.block_on(async move {
                         backend
                             .delete_correlation(&correlation_id)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -6762,7 +6602,7 @@ runtime.block_on(async move {
                         backend
                             .delete_correlations(&correlation_ids)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -6804,7 +6644,7 @@ runtime.block_on(async move {
                         let page = backend
                             .query_correlations(filter, cursor, limit)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&page).map_err(|e| {
                             PyRuntimeError::new_err(format!("CorrelationListPage encode: {e}"))
                         })
@@ -6849,7 +6689,7 @@ runtime.block_on(async move {
                     runtime.block_on(async move {
                         ::ciris_persist::tickets::TicketService::upsert_ticket(&*backend, ticket)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -6871,7 +6711,7 @@ runtime.block_on(async move {
                         let got = backend
                             .get_ticket(&ticket_id)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         match got {
                             None => Ok(None),
                             Some(t) => serde_json::to_string(&t).map(Some).map_err(|e| {
@@ -6917,7 +6757,7 @@ runtime.block_on(async move {
                         let page = backend
                             .list_tickets(filter, cursor, limit)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&page).map_err(|e| {
                             PyRuntimeError::new_err(format!("TicketListPage encode: {e}"))
                         })
@@ -6974,7 +6814,7 @@ runtime.block_on(async move {
                                 notes_owned,
                             )
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -7023,7 +6863,7 @@ runtime.block_on(async move {
                         let outcome = backend
                             .record_deferral(report)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         encode_deferral_claim_result(outcome).map_err(|e| {
                             PyRuntimeError::new_err(format!("ClaimResult encode: {e}"))
                         })
@@ -7049,7 +6889,7 @@ runtime.block_on(async move {
                         let got = backend
                             .get_deferral(&message_id)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         match got {
                             None => Ok(None),
                             Some(r) => serde_json::to_string(&r).map(Some).map_err(|e| {
@@ -7155,7 +6995,7 @@ runtime.block_on(async move {
                         backend
                             .upsert_wa_cert(cert)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -7177,7 +7017,7 @@ runtime.block_on(async move {
                         let row = backend
                             .get_wa_cert(&wa_id)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         match row {
                             None => Ok(None),
                             Some(r) => serde_json::to_string(&r).map(Some).map_err(|e| {
@@ -7206,7 +7046,7 @@ runtime.block_on(async move {
                         let row = backend
                             .get_by_kid(&kid)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         match row {
                             None => Ok(None),
                             Some(r) => serde_json::to_string(&r).map(Some).map_err(|e| {
@@ -7242,7 +7082,7 @@ runtime.block_on(async move {
                         let row = backend
                             .get_by_oauth(&provider, &ext)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         match row {
                             None => Ok(None),
                             Some(r) => serde_json::to_string(&r).map(Some).map_err(|e| {
@@ -7277,7 +7117,7 @@ runtime.block_on(async move {
                         let items = backend
                             .list_by_role(role_enum, limit)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&items).map_err(|e| {
                             PyRuntimeError::new_err(format!("WaCert list encode: {e}"))
                         })
@@ -7303,7 +7143,7 @@ runtime.block_on(async move {
                         backend
                             .set_active(&wa_id, active)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -7338,7 +7178,7 @@ runtime.block_on(async move {
                         backend
                             .update_last_login(&wa_id, login_time)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 })
             })
@@ -7384,7 +7224,7 @@ runtime.block_on(async move {
                         backend
                             .record_revocation(revocation)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))
+                            .map_err(|e| raise(e.class(), e.to_string()))
                     })
                 }))
         })
@@ -7405,7 +7245,7 @@ runtime.block_on(async move {
                         use ::ciris_persist::service_token_revocation::ServiceTokenRevocationService;
                         let items = ServiceTokenRevocationService::list_revocations(&*backend)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&items).map_err(|e| {
                             PyRuntimeError::new_err(format!(
                                 "RevokedServiceToken list encode: {e}"
@@ -7436,7 +7276,7 @@ runtime.block_on(async move {
                         let row = backend
                             .check_revocation(&token_hash)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         match row {
                             None => Ok(None),
                             Some(r) => serde_json::to_string(&r).map(Some).map_err(|e| {
@@ -7478,7 +7318,7 @@ runtime.block_on(async move {
     // 2.9.0 — with this method wired, the agent drops both deps
     // from production `requirements.txt`. Options + stats cross
     // the FFI as JSON strings (matching the rest of the v1.x
-    // dispatch shape); errors thread through `translate_error_kind`
+    // dispatch shape); errors thread through `raise`
     // (legacy_migration_backend → Transient,
     // legacy_migration_invalid_argument → Permanent).
 
@@ -7521,7 +7361,7 @@ runtime.block_on(async move {
                         let stats = backend
                             .run_legacy_graph_migration(options)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&stats).map_err(|e| {
                             PyRuntimeError::new_err(format!("LegacyMigrationStats encode: {e}"))
                         })
@@ -7537,7 +7377,7 @@ runtime.block_on(async move {
     // DatabaseMaintenanceService. Reports cross the FFI as JSON
     // strings so the agent-side shim can decode them
     // field-for-field via `pydantic.model_validate_json`. Errors
-    // thread through `translate_error_kind` (maintenance_backend
+    // thread through `raise` (maintenance_backend
     // → Transient, maintenance_invalid_argument → Permanent,
     // maintenance_internal → Permanent).
 
@@ -7571,7 +7411,7 @@ runtime.block_on(async move {
                         let report = backend
                             .prune_audit_chain(&tenant, before_dt)
                             .await
-                            .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                            .map_err(|e| raise(e.class(), e.to_string()))?;
                         serde_json::to_string(&report).map_err(|e| {
                             PyRuntimeError::new_err(format!("PruneReport encode: {e}"))
                         })
@@ -7598,7 +7438,7 @@ runtime.block_on(async move {
             py.detach(move || {
                 let report = runtime
                     .block_on(crate::store::maintain(&self.backend, force_vacuum))
-                    .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?;
+                    .map_err(|e| raise(e.class(), e.to_string()))?;
                 serde_json::to_string(&report)
                     .map_err(|e| PyRuntimeError::new_err(format!("MaintenanceReport encode: {e}")))
             })
@@ -7616,7 +7456,7 @@ runtime.block_on(async move {
         catch_panic(|| {
             let engine = self.hold_engine_view()?;
             py.detach(|| self.runtime.block_on(engine.store_space()))
-                .map_err(|e| translate_error_kind(e.kind(), e.to_string()))?
+                .map_err(|e| raise(e.class(), e.to_string()))?
                 .map(|fp| {
                     serde_json::to_string(&fp)
                         .map_err(|e| PyRuntimeError::new_err(format!("StoreFootprint encode: {e}")))
@@ -7673,31 +7513,6 @@ runtime.block_on(async move {
     // ── hybrid_kex (X25519 + ML-KEM-768, CIRISVerify v4.6.0) ──
 }
 
-/// v60.0.0 (CIRISPersist#1048) — a `delegates_to` term from two optional
-/// RFC 3339 strings; a present string that does not parse is a ValueError,
-/// never "no bound".
-fn delegation_term_from_py(
-    valid_from: Option<&str>,
-    valid_until: Option<&str>,
-) -> PyResult<::ciris_persist::federation::admission::DelegationTermBounds> {
-    let parse = |field: &str, v: Option<&str>| -> PyResult<Option<chrono::DateTime<chrono::Utc>>> {
-        v.map(|s| {
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map(|d| d.with_timezone(&chrono::Utc))
-                .map_err(|e| {
-                    PyValueError::new_err(format!("{field}: not an RFC 3339 instant: {e}"))
-                })
-        })
-        .transpose()
-    };
-    Ok(
-        ::ciris_persist::federation::admission::DelegationTermBounds {
-            valid_from: parse("delegation_valid_from", valid_from)?,
-            valid_until: parse("delegation_valid_until", valid_until)?,
-        },
-    )
-}
-
 /// v1.5.9 (CIRISPersist#59 #1) — encode a [`ClaimResult<Task>`] onto the
 /// `{"outcome": "stored" | "already_claimed", "task": <Task>}` JSON wire
 /// shape. Mirrors `ClaimResultWire` from `src/secrets/wire.rs` but lives
@@ -7741,33 +7556,12 @@ fn encode_deferral_claim_result(
     serde_json::to_string(&wire)
 }
 
-/// v1.5.16 (CIRISPersist#59 #8) — encode a
-/// [`ClaimResult<CreationCeremony>`] onto the
-/// `{"outcome": "stored" | "already_claimed", "ceremony":
-/// <CreationCeremony>}` JSON wire shape. Same template as the
-/// tasks / deferral helpers — keyed `"ceremony"` because the
-/// substrate's row shape is named [`CreationCeremony`].
-#[cfg(feature = "cirislens_creation_ceremonies")]
-fn encode_ceremony_claim_result(
-    outcome: ::ciris_persist::ClaimResult<::ciris_persist::creation_ceremonies::CreationCeremony>,
-) -> Result<String, serde_json::Error> {
-    let (label, ceremony) = match outcome {
-        ::ciris_persist::ClaimResult::Stored(c) => ("stored", c),
-        ::ciris_persist::ClaimResult::AlreadyClaimed(c) => ("already_claimed", c),
-    };
-    let wire = serde_json::json!({
-        "outcome": label,
-        "ceremony": ceremony,
-    });
-    serde_json::to_string(&wire)
-}
-
 /// v0.8.1 — Bridge `audit::Error` → `PyErr` at the FFI boundary.
 /// InvalidArgument / ChainIntegrity / Signature / Conflict / NotFound
 /// → ValueError (caller-fault 4xx-shape). Backend / NotImplemented /
 /// Internal → RuntimeError (server-fault 5xx-shape).
 /// v1.0.0 — superseded for substrate-pyo3 dispatch by
-/// [`translate_error_kind`].
+/// [`raise`].
 /// v1.5.0 Phase H — re-wired as the audit-error mapper for the new
 /// trust-grant / Merkle PyO3 methods (`current_sth`,
 /// `trust_grant_inclusion_proof`, …).
@@ -7856,7 +7650,7 @@ fn fountain_store_err_to_py(e: ::ciris_persist::store::Error) -> PyErr {
 /// RuntimeError (server-fault 5xx-shape). The stable kind() token
 /// crosses the boundary; verbose detail goes to tracing only.
 /// v1.0.0 — superseded for substrate-pyo3 dispatch by
-/// [`translate_error_kind`].
+/// [`raise`].
 #[cfg(feature = "cirisgraph")]
 #[allow(dead_code)]
 fn cirisgraph_err_to_py(e: ::ciris_persist::graph::Error) -> PyErr {
@@ -7880,7 +7674,7 @@ fn cirisgraph_err_to_py(e: ::ciris_persist::graph::Error) -> PyErr {
 /// HardwareKeyUnavailable / RotationConflict → RuntimeError
 /// (server-fault 5xx-shape).
 /// v1.0.0 — superseded for substrate-pyo3 dispatch by
-/// [`translate_error_kind`].
+/// [`raise`].
 #[cfg(feature = "secrets")]
 #[allow(dead_code)]
 fn secrets_err_to_py(e: ::ciris_persist::secrets::SecretsError) -> PyErr {
@@ -7919,170 +7713,6 @@ fn local_signer_err_to_py(e: ::ciris_persist::signing::LocalSignerError) -> PyEr
         // v19.2.0 (#493) — deployment-shape property, not caller-fixable.
         LocalSignerError::SelfEncRequiresSoftwareSeed => PyRuntimeError::new_err(format!("{e}")),
         LocalSignerError::CompositeUnavailable => PyRuntimeError::new_err(format!("{e}")),
-    }
-}
-
-/// #356 — convert a §Q storage-contention wrapper error to a typed PyErr
-/// (carrying the stable `kind()` token for consumer-side sanitization).
-fn storage_contention_err_to_py(
-    e: ::ciris_persist::fountain::storage_contention::StorageContentionError,
-) -> PyErr {
-    PyErr::new::<LensQueryError, _>(format!("{e} (kind={})", e.kind()))
-}
-
-/// v62.0.0 — the TypeError a pre-62 `put_wholeness_witness_json` call shape
-/// gets (two signature halves as positional arguments).
-const PUT_WHOLENESS_WITNESS_LEGACY_SHAPE: &str = concat!(
-    "put_wholeness_witness_json(witness_json, signature, *, ed25519_pubkey_b64, ",
-    "mldsa65_pubkey_b64, leaves_b64_json=None): since ciris-persist 62.0.0 the ",
-    "signature is ONE argument, the base64 CC 2.6.1.7 composite (an earlier-form ",
-    "bound-hybrid pair is refused: sig19_earlier_form), and the pubkeys are ",
-    "keywords; the pre-62 positional shape (sig_ed25519_b64, sig_mldsa65_b64, ",
-    "ed25519_pubkey_b64, mldsa65_pubkey_b64) is gone"
-);
-
-/// #356 — the engine's local signer for a §Q build, or the configuration
-/// refusal. v62.0.0: the signature itself is `storage_contention::sign_*_wire`
-/// (form by ceremony state).
-fn require_qshape_signer(
-    local_signer: Option<&std::sync::Arc<::ciris_persist::signing::LocalSigner>>,
-) -> PyResult<std::sync::Arc<::ciris_persist::signing::LocalSigner>> {
-    local_signer.cloned().ok_or_else(|| {
-        PyValueError::new_err(
-            "no local signing key configured (pass local_key_id + local_key_path \
-             to the Engine constructor)",
-        )
-    })
-}
-
-/// v0.4.0 — outbound::Error → PyErr at the FFI boundary. Same
-/// discipline as federation_err_to_py: stable kind tokens cross
-/// boundary, structured detail goes to tracing.
-fn outbound_err_to_py(e: ::ciris_persist::outbound::Error) -> PyErr {
-    let kind = e.kind();
-    tracing::warn!(error = %e, kind = kind, "outbound error");
-    match e {
-        ::ciris_persist::outbound::Error::InvalidArgument(_) => PyValueError::new_err(kind),
-        ::ciris_persist::outbound::Error::NotFound(_) => PyValueError::new_err(kind),
-        ::ciris_persist::outbound::Error::InvalidTransition(_) => PyValueError::new_err(kind),
-        ::ciris_persist::outbound::Error::Backend(_) => PyRuntimeError::new_err(kind),
-    }
-}
-
-/// v0.4.0 — OutboundRow → Python dict. Mirrors the column set on
-/// `cirislens.edge_outbound_queue` 1:1; bytes columns return as
-/// Python bytes.
-fn outbound_row_to_pydict<'py>(
-    py: Python<'py>,
-    row: &::ciris_persist::outbound::OutboundRow,
-) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("queue_id", &row.queue_id)?;
-    d.set_item("sender_key_id", &row.sender_key_id)?;
-    d.set_item("destination_key_id", &row.destination_key_id)?;
-    d.set_item("message_type", &row.message_type)?;
-    d.set_item("edge_schema_version", &row.edge_schema_version)?;
-    d.set_item(
-        "envelope_bytes",
-        pyo3::types::PyBytes::new(py, &row.envelope_bytes),
-    )?;
-    d.set_item(
-        "body_sha256",
-        pyo3::types::PyBytes::new(py, &row.body_sha256),
-    )?;
-    d.set_item("body_size_bytes", row.body_size_bytes)?;
-    d.set_item("status", row.status.as_str())?;
-    d.set_item("enqueued_at", row.enqueued_at.to_rfc3339())?;
-    d.set_item("next_attempt_after", row.next_attempt_after.to_rfc3339())?;
-    d.set_item(
-        "last_attempt_at",
-        row.last_attempt_at.map(|t| t.to_rfc3339()),
-    )?;
-    d.set_item(
-        "transport_delivered_at",
-        row.transport_delivered_at.map(|t| t.to_rfc3339()),
-    )?;
-    d.set_item("delivered_at", row.delivered_at.map(|t| t.to_rfc3339()))?;
-    d.set_item("abandoned_at", row.abandoned_at.map(|t| t.to_rfc3339()))?;
-    d.set_item("abandoned_reason", row.abandoned_reason.map(|r| r.as_str()))?;
-    d.set_item("attempt_count", row.attempt_count)?;
-    d.set_item("max_attempts", row.max_attempts)?;
-    d.set_item("ttl_seconds", row.ttl_seconds)?;
-    d.set_item("last_error_class", row.last_error_class.as_deref())?;
-    d.set_item("last_error_detail", row.last_error_detail.as_deref())?;
-    d.set_item("last_transport", row.last_transport.as_deref())?;
-    d.set_item("requires_ack", row.requires_ack)?;
-    d.set_item("ack_timeout_seconds", row.ack_timeout_seconds)?;
-    d.set_item(
-        "ack_envelope_bytes",
-        row.ack_envelope_bytes
-            .as_deref()
-            .map(|b| pyo3::types::PyBytes::new(py, b)),
-    )?;
-    d.set_item(
-        "ack_received_at",
-        row.ack_received_at.map(|t| t.to_rfc3339()),
-    )?;
-    d.set_item("claimed_until", row.claimed_until.map(|t| t.to_rfc3339()))?;
-    d.set_item("claimed_by", row.claimed_by.as_deref())?;
-    Ok(d)
-}
-
-fn outbound_rows_to_pylist<'py>(
-    py: Python<'py>,
-    rows: Vec<::ciris_persist::outbound::OutboundRow>,
-) -> PyResult<pyo3::Bound<'py, pyo3::types::PyList>> {
-    let list = pyo3::types::PyList::empty(py);
-    for r in rows {
-        list.append(outbound_row_to_pydict(py, &r)?)?;
-    }
-    Ok(list)
-}
-
-/// v1.3.0 (CIRISPersist#46 + #47) — Wire shape for the `TrustFilter`
-/// JSON dict that `federation_list_trusted_keys` accepts from Python.
-/// All fields optional; `include_expired` defaults to false via
-/// `#[serde(default)]`.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-struct TrustFilterWire {
-    #[serde(default)]
-    trust_type: Option<String>,
-    #[serde(default)]
-    trust_relationship: Option<String>,
-    #[serde(default)]
-    domain: Option<String>,
-    #[serde(default)]
-    include_expired: bool,
-}
-
-/// v60.0.0 (CIRISPersist#988 item 4) — the `GoalsFilter` JSON
-/// `cirisnode_list_goals_json` accepts. All fields optional; unknown keys
-/// (the v59 `scope_kind`) are refused rather than ignored.
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct GoalsFilterWire {
-    #[serde(default)]
-    declared_by_key_id: Option<String>,
-    #[serde(default)]
-    m1_dimension: Option<String>,
-    #[serde(default)]
-    scale: Option<String>,
-    #[serde(default)]
-    cohort_id: Option<String>,
-    #[serde(default)]
-    include_retired: bool,
-}
-
-/// v60.0.0 — a goal door's row id, from the JSON string the engine call
-/// returns.
-/// v0.3.5 — TraceLevel → wire-format string. Same shape as the
-/// trace_level_str helper in `src/store/postgres.rs` but free-standing
-/// for use from this FFI module without re-exposing storage internals.
-fn trace_level_str(t: ::ciris_persist::schema::TraceLevel) -> &'static str {
-    match t {
-        ::ciris_persist::schema::TraceLevel::Generic => "generic",
-        ::ciris_persist::schema::TraceLevel::Detailed => "detailed",
-        ::ciris_persist::schema::TraceLevel::FullTraces => "full_traces",
     }
 }
 
@@ -8139,50 +7769,6 @@ fn ingest_err_to_py(e: IngestError, what: &'static str) -> PyErr {
             Some(d) => PyRuntimeError::new_err((kind, d)),
             None => PyRuntimeError::new_err(kind),
         },
-    }
-}
-
-/// Bridge `federation::Error` → `PyErr` at the FFI boundary.
-/// Mission constraint (THREAT_MODEL.md AV-15): structured detail
-/// goes to tracing; the Python exception carries the stable kind
-/// token. Lens HTTP layer maps token → status code.
-/// v0.5.0 (CIRISPersist#23) — Bridge `read::Error` → `PyErr` at the
-/// FFI boundary. Federation read primitives. Same discipline as
-/// `derived_err_to_py` / `outbound_err_to_py`: stable kind tokens
-/// cross the boundary, structured detail goes to tracing.
-///
-/// AV-15 / AV-43: kind tokens are closed-set `&'static str`; no
-/// attacker-controlled strings leak across the boundary.
-fn read_err_to_py(e: ::ciris_persist::read::Error) -> PyErr {
-    let kind = e.kind();
-    tracing::warn!(error = %e, kind = kind, "read error");
-    match e {
-        ::ciris_persist::read::Error::InvalidArgument(_) => PyValueError::new_err(kind),
-        ::ciris_persist::read::Error::InvalidCursor(_) => PyValueError::new_err(kind),
-        ::ciris_persist::read::Error::Backend(_) => PyRuntimeError::new_err(kind),
-        // v4.0 — scope refusal is a caller-fault (the caller's admission
-        // doesn't reach the requested cohort). Surface as ValueError with
-        // the stable `read_scope_refused` token (AV-15); the per-reason
-        // detail goes to tracing only.
-        ::ciris_persist::read::Error::ScopeRefused(_) => PyValueError::new_err(kind),
-    }
-}
-
-/// v0.4.3 (CIRISPersist#18) — Bridge `derived::Error` → `PyErr` at
-/// the FFI boundary. Same discipline as the other err_to_py
-/// helpers: stable kind tokens cross the boundary, structured
-/// detail goes to tracing.
-fn derived_err_to_py(e: ::ciris_persist::derived::Error) -> PyErr {
-    let kind = e.kind();
-    tracing::warn!(error = %e, kind = kind, "derived error");
-    match e {
-        ::ciris_persist::derived::Error::InvalidArgument(_) => PyValueError::new_err(kind),
-        ::ciris_persist::derived::Error::Conflict(_) => PyValueError::new_err(kind),
-        ::ciris_persist::derived::Error::CalibrationVersionNotFound(_) => {
-            PyValueError::new_err(kind)
-        }
-        ::ciris_persist::derived::Error::Backend(_) => PyRuntimeError::new_err(kind),
-        ::ciris_persist::derived::Error::NotImplemented(_) => PyRuntimeError::new_err(kind),
     }
 }
 
@@ -8281,107 +7867,7 @@ fn rate_limited_message(
 // below. A superseded helper left in place is the next reader's trap — it
 // reads as a supported cursor shape that nothing accepts.
 
-/// v36.0.0 (CIRISPersist#668) — the PAIR cursor every `list_*_since` binding
-/// takes: `(since_rfc3339, since_id)`, both or neither. A half-cursor is
-/// refused rather than guessed — it would page from the start of that
-/// instant and re-serve every row tied at it. `since_id` is the value the
-/// last returned element's resume id field carries (a plane-specific id, or
-/// an opaque compound token for multi-column planes) and is handed back
-/// verbatim.
-fn parse_pair_cursor(
-    method: &str,
-    since_rfc3339: Option<&str>,
-    since_id: Option<&str>,
-) -> PyResult<Option<(chrono::DateTime<chrono::Utc>, String)>> {
-    let since_at = since_rfc3339.filter(|s| !s.is_empty());
-    let since_id = since_id.filter(|s| !s.is_empty());
-    match (since_at, since_id) {
-        (Some(s), Some(k)) => Ok(Some((
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map_err(|e| PyValueError::new_err(format!("since_rfc3339 parse: {e}")))?
-                .with_timezone(&chrono::Utc),
-            k.to_owned(),
-        ))),
-        (None, None) => Ok(None),
-        _ => Err(PyValueError::new_err(format!(
-            "{method}: the cursor is the PAIR (#668) — supply both since_rfc3339 and since_id, \
-             or neither. Half a cursor would page from the start of that instant and re-serve \
-             every row tied at it."
-        ))),
-    }
-}
-
-/// v61.1.0 (CIRISPersist#1190, #1163) — a serve-stream read's cursor, a
-/// [`ServePosition`](::ciris_persist::federation::types::ServePosition) given as its
-/// two parts: both or neither, as [`parse_pair_cursor`], except that the id
-/// may be EMPTY (a `high_water` clamped below the rows still in flight, and
-/// the origin, carry no id: "before every row at this instant").
-fn parse_serve_position(
-    method: &str,
-    since_rfc3339: Option<&str>,
-    since_id: Option<&str>,
-) -> PyResult<Option<::ciris_persist::federation::types::ServePosition>> {
-    match (since_rfc3339.filter(|s| !s.is_empty()), since_id) {
-        (Some(s), Some(id)) => Ok(Some(
-            ::ciris_persist::federation::types::ServePosition::new(
-                chrono::DateTime::parse_from_rfc3339(s)
-                    .map_err(|e| PyValueError::new_err(format!("since_rfc3339 parse: {e}")))?
-                    .with_timezone(&chrono::Utc),
-                id,
-            ),
-        )),
-        (None, None) => Ok(None),
-        (None, Some("")) => Ok(None),
-        _ => Err(PyValueError::new_err(format!(
-            "{method}: the cursor is a serve position — supply since_rfc3339 and since_id \
-             together (since_id may be empty, as a high_water gives it), or neither"
-        ))),
-    }
-}
-
-/// A `MeshCrossingOutcome` as a Python dict, via `json.loads` of its serde
-/// form — one shape on both sides of the FFI.
-fn outcome_to_py<'py>(
-    py: Python<'py>,
-    outcome: &::ciris_persist::federation::MeshCrossingOutcome,
-) -> PyResult<Bound<'py, PyDict>> {
-    let text =
-        serde_json::to_string(outcome).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-    let json = PyModule::import(py, "json")?;
-    json.call_method1("loads", (text,))?
-        .cast_into::<PyDict>()
-        .map_err(|e| PyRuntimeError::new_err(format!("outcome is not an object: {e}")))
-}
-
-/// v54.1.0 (CIRISPersist#1046) — parse the purge bundle serve cursor's
-/// instant. A CURSOR, never a judging instant: no purge door takes a caller's
-/// `now` (Codex round 2 on PR #1057).
-fn purge_cursor_instant(since_iso: &str) -> PyResult<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(since_iso)
-        .map(|t| t.with_timezone(&chrono::Utc))
-        .map_err(|e| PyValueError::new_err(format!("purge since_iso parse: {e}")))
-}
-
-impl PyEngine {
-    fn purge_engine_call<T, F, Fut>(&self, py: Python<'_>, call: F) -> PyResult<String>
-    where
-        T: serde::Serialize,
-        F: FnOnce(::ciris_persist::Engine) -> Fut + Send,
-        Fut: std::future::Future<Output = Result<T, ::ciris_persist::federation::Error>> + Send,
-    {
-        catch_panic(|| {
-            let runtime = self.runtime.clone();
-            let engine = self.engine.clone();
-            py.detach(move || {
-                runtime.block_on(async move {
-                    let out = call(engine).await.map_err(federation_err_to_py)?;
-                    serde_json::to_string(&out)
-                        .map_err(|e| PyRuntimeError::new_err(format!("purge JSON encode: {e}")))
-                })
-            })
-        })
-    }
-}
+impl PyEngine {}
 
 /// v56.0.0 (CIRISPersist#1001) — one page of a typed attestation query as
 /// `AttestationListPage` JSON. A read that was not served raises; it is never
@@ -8633,7 +8119,7 @@ fn agent_records_err_to_py(e: ::ciris_persist::AgentRecordsError) -> PyErr {
     match e {
         e if e.is_conflict() => Conflict::new_err(msg),
         E::Records(e) => federation_err_to_py(*e),
-        E::Graph(e) => translate_error_kind(e.kind(), msg),
+        E::Graph(e) => raise(e.class(), msg),
         E::Changed(_) | E::NotReady(_) | E::TooLarge | E::GraphsOwnName => {
             PyValueError::new_err(msg)
         }
@@ -9268,7 +8754,7 @@ fn federation_err_typed_to_py(e: ::ciris_persist::federation::Error) -> PyErr {
 /// into the right typed Python exception. Mirrors the
 /// [`federation_err_to_py`] discipline: caller-fault → ValueError;
 /// server-fault → RuntimeError. The `kind()` string travels in the
-/// message for `translate_error_kind`-style retry-policy routing if
+/// message for `raise`-style retry-policy routing if
 /// the consumer wants it.
 /// #832 / #831 — decode the optional `aad_b64` kwarg every AAD-carrying
 /// binding takes. `None` stays `None`; a malformed string is a `ValueError`
@@ -9484,252 +8970,6 @@ fn blob_err_to_py(e: ::ciris_persist::federation::BlobError) -> PyErr {
     }
 }
 
-/// v3.1.0 (CIRISPersist#117) — Wire-shape for `add_peer_record_json`.
-/// All four fields are required at the wire (with
-/// `transport_identity` allowed to be `null`); the PyO3 wrapper
-/// deserializes once and hands the typed shape to the backend.
-#[derive(serde::Deserialize)]
-struct AddPeerRecordPayload {
-    key_id: String,
-    pubkey_ed25519_base64: String,
-    identity_type: String,
-    #[serde(default)]
-    transport_identity: Option<String>,
-}
-
-/// v2.3 (CIRISPersist#103) — Wire-shape representation for `put_blob_json`.
-/// Inline bytes ride as base64 standard-alphabet strings.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum PutBlobWireBody {
-    /// `{"inline": "<base64>"}` — base64-decoded into the inline byte
-    /// payload.
-    Inline(String),
-    /// `{"external": {"uri": ..., "size_bytes": N, "media_type": ...}}`
-    External(::ciris_persist::federation::ExternalRef),
-}
-
-/// #846 — the provenance half of the adopt / would-hold wire.
-#[derive(serde::Deserialize)]
-struct ProvenanceWire {
-    author_key_id: String,
-    cohort_scope: String,
-    #[serde(default)]
-    community_key_id: Option<String>,
-    #[serde(default)]
-    epoch: Option<u64>,
-    tier: String,
-    /// v46.0.0 (#876) — the key whose cascade MINTED the epoch (the key
-    /// that signed the `key_grant` set). Optional: absent means "derive
-    /// it". The JSON surface stays compatible with pre-46 callers.
-    #[serde(default)]
-    minter_key_id: Option<String>,
-}
-
-impl ProvenanceWire {
-    fn into_provenance(self, door: &str) -> PyResult<::ciris_persist::federation::BlobProvenance> {
-        let tier =
-            ::ciris_persist::federation::types::cohort_scope::CryptoTier::parse_str(&self.tier)
-                .ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                    "{door} tier {:?}: expected plaintext | invisible_encrypted | community_dek",
-                    self.tier
-                ))
-                })?;
-        Ok(::ciris_persist::federation::BlobProvenance {
-            author_key_id: self.author_key_id,
-            cohort_scope: self.cohort_scope,
-            community_key_id: self.community_key_id,
-            epoch: self.epoch,
-            tier,
-            minter_key_id: self.minter_key_id,
-        })
-    }
-}
-
-/// #846 — `adopt_sealed_blob_json`'s wire shape.
-#[derive(serde::Deserialize)]
-struct AdoptSealedBlobWire {
-    envelope_b64: String,
-    #[serde(flatten)]
-    provenance: ProvenanceWire,
-    #[serde(default)]
-    aad_b64: Option<String>,
-    disposition: String,
-}
-
-/// v52.0.0 (CIRISPersist#954) — the wire for `adopt_sealed_manifest_child_json`:
-/// the blob wire's provenance plus the child's root and index. No
-/// `disposition` — a child announces nothing; the root is what a holder claims.
-#[derive(serde::Deserialize)]
-struct AdoptManifestChildWire {
-    envelope_b64: String,
-    root_sha256: String,
-    child_index: u64,
-    #[serde(flatten)]
-    provenance: ProvenanceWire,
-}
-
-/// v46.4.0 (CIRISPersist#821) — the wire for `adopt_sealed_chunk_json`: the
-/// blob wire plus the chunk's position in its stream. No `disposition` — a
-/// chunk adopt announces nothing; the DAG's manifest is what a holder claims.
-#[derive(serde::Deserialize)]
-struct AdoptSealedChunkWire {
-    envelope_b64: String,
-    stream_id: String,
-    seq: u64,
-    epoch: u64,
-    plaintext_size: u64,
-    #[serde(flatten)]
-    provenance: ProvenanceWire,
-}
-
-/// v52.0.0 (CIRISPersist#957) — `adopt_sealed_chunks_json`'s payload: the
-/// chunk wire's provenance and stream, with a run of chunks.
-#[derive(serde::Deserialize)]
-struct AdoptSealedChunksWire {
-    stream_id: String,
-    epoch: u64,
-    chunks: Vec<AdoptSealedChunksItemWire>,
-    #[serde(flatten)]
-    provenance: ProvenanceWire,
-}
-
-/// One chunk of [`AdoptSealedChunksWire`].
-#[derive(serde::Deserialize)]
-struct AdoptSealedChunksItemWire {
-    seq: u64,
-    envelope_b64: String,
-    plaintext_size: u64,
-}
-
-/// v3.9.2 (CIRISPersist#153 Ask 5) — wire shape for
-/// `store_blob_local_json`: `put_blob_json` minus the `attestation`
-/// field (local-only storage emits no holding claim).
-#[derive(serde::Deserialize)]
-struct StoreBlobLocalJsonWire {
-    sha256: String,
-    body: PutBlobWireBody,
-    #[serde(default)]
-    media_type: Option<String>,
-}
-
-/// v3.9.2 (CIRISPersist#153 Ask 5) — decode the `store_blob_local_json`
-/// payload into the trait-call argument shape.
-fn parse_store_blob_local_payload(
-    json: &str,
-) -> PyResult<(
-    [u8; 32],
-    ::ciris_persist::federation::BlobBody,
-    Option<String>,
-)> {
-    let wire: StoreBlobLocalJsonWire = serde_json::from_str(json)
-        .map_err(|e| PyValueError::new_err(format!("store_blob_local_json decode: {e}")))?;
-    let sha = parse_sha256_hex(&wire.sha256)?;
-    let body = match wire.body {
-        PutBlobWireBody::Inline(b64) => {
-            use base64::engine::general_purpose::STANDARD as B64;
-            use base64::Engine as _;
-            let bytes = B64.decode(&b64).map_err(|e| {
-                PyValueError::new_err(format!("store_blob_local_json inline base64 decode: {e}"))
-            })?;
-            ::ciris_persist::federation::BlobBody::Inline(bytes)
-        }
-        PutBlobWireBody::External(e) => ::ciris_persist::federation::BlobBody::External(e),
-    };
-    Ok((sha, body, wire.media_type))
-}
-
-/// v4.1 (CIRISPersist#142, Cut B) — wire shape for `put_blob_chunks_json`.
-///
-/// ```json
-/// {
-///   "manifest": {"v":1, "total_size":N, "chunks":[{"sha":"<hex>","size":M}, …]},
-///   "chunks":   [{"sha":"<hex>", "body":{"inline":"<b64>"}|{"external":{…}}}, …]
-/// }
-/// ```
-#[derive(serde::Deserialize)]
-struct ChunkRefWire {
-    sha: String,
-    size: u32,
-}
-
-#[derive(serde::Deserialize)]
-struct ChunkManifestWire {
-    v: u32,
-    total_size: u64,
-    chunks: Vec<ChunkRefWire>,
-}
-
-#[derive(serde::Deserialize)]
-struct ChunkBodyWire {
-    sha: String,
-    body: PutBlobWireBody,
-}
-
-#[derive(serde::Deserialize)]
-struct PutBlobChunksJsonWire {
-    manifest: ChunkManifestWire,
-    chunks: Vec<ChunkBodyWire>,
-}
-
-/// v4.1 (CIRISPersist#142, Cut B) — decode the `put_blob_chunks_json`
-/// payload into the trait-call argument shape.
-#[allow(clippy::type_complexity)]
-fn parse_put_blob_chunks_payload(
-    json: &str,
-) -> PyResult<(
-    ::ciris_persist::federation::ChunkManifest,
-    Vec<([u8; 32], ::ciris_persist::federation::BlobBody)>,
-)> {
-    let wire: PutBlobChunksJsonWire = serde_json::from_str(json)
-        .map_err(|e| PyValueError::new_err(format!("put_blob_chunks_json decode: {e}")))?;
-    let manifest = plaintext_manifest_from_wire(wire.manifest)?;
-    let mut chunks = Vec::with_capacity(wire.chunks.len());
-    for c in wire.chunks {
-        let sha = parse_sha256_hex(&c.sha)?;
-        let body = match c.body {
-            PutBlobWireBody::Inline(b64) => {
-                use base64::engine::general_purpose::STANDARD as B64;
-                use base64::Engine as _;
-                let bytes = B64.decode(&b64).map_err(|e| {
-                    PyValueError::new_err(format!("put_blob_chunks_json inline base64 decode: {e}"))
-                })?;
-                ::ciris_persist::federation::BlobBody::Inline(bytes)
-            }
-            PutBlobWireBody::External(e) => ::ciris_persist::federation::BlobBody::External(e),
-        };
-        chunks.push((sha, body));
-    }
-    Ok((manifest, chunks))
-}
-
-/// The commons manifest wire into a v1 (plaintext) [`ChunkManifest`]: no
-/// chunk position, no sealed-DAG members. Shared by the one-shot upload and
-/// the incremental finalize (CIRISPersist#952).
-fn plaintext_manifest_from_wire(
-    wire: ChunkManifestWire,
-) -> PyResult<::ciris_persist::federation::ChunkManifest> {
-    let mut mrefs = Vec::with_capacity(wire.chunks.len());
-    for c in wire.chunks {
-        let sha = parse_sha256_hex(&c.sha)?;
-        // The commons atomic upload builds a v1 (plaintext) manifest: no position.
-        mrefs.push(::ciris_persist::federation::ChunkRef {
-            sha,
-            size: c.size,
-            seq: None,
-            epoch: None,
-        });
-    }
-    Ok(::ciris_persist::federation::ChunkManifest {
-        chunk_tier: None,
-        stream_id: None,
-        v: wire.v,
-        total_size: wire.total_size,
-        chunks: mrefs,
-    })
-}
-
 /// v2.3 (CIRISPersist#103) — parse a 64-char hex string into a
 /// `[u8; 32]` SHA-256.
 fn parse_sha256_hex(hex_str: &str) -> PyResult<[u8; 32]> {
@@ -9745,44 +8985,6 @@ fn parse_sha256_hex(hex_str: &str) -> PyResult<[u8; 32]> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&v);
     Ok(out)
-}
-
-/// v2.3 (CIRISPersist#103) — encode a [`::ciris_persist::federation::BlobBody`]
-/// back onto the JSON wire shape (with inline bytes as base64).
-fn encode_blob_body_json(body: &::ciris_persist::federation::BlobBody) -> PyResult<String> {
-    use base64::engine::general_purpose::STANDARD as B64;
-    use base64::Engine as _;
-    let value = match body {
-        ::ciris_persist::federation::BlobBody::Inline(bytes) => {
-            serde_json::json!({ "inline": B64.encode(bytes) })
-        }
-        ::ciris_persist::federation::BlobBody::External(ext) => serde_json::json!({
-            "external": ext,
-        }),
-        // v4.1 (CIRISPersist#142, Cut B) — surface the parsed manifest
-        // (`{"chunk_dag": {"v":.., "total_size":.., "chunks":[{"sha":
-        // "<hex>", "size":..}, ..]}}`) so the Python caller can walk it.
-        ::ciris_persist::federation::BlobBody::ChunkDag(manifest) => {
-            let chunks: Vec<serde_json::Value> = manifest
-                .chunks
-                .iter()
-                .map(|c| serde_json::json!({ "sha": hex::encode(c.sha), "size": c.size }))
-                .collect();
-            // #832 — a v2 (sealed) manifest also carries `chunk_tier`; the
-            // storage layer only ever parses a PLAINTEXT manifest here, so
-            // this is `null` in practice and present for wire honesty.
-            serde_json::json!({
-                "chunk_dag": {
-                    "v": manifest.v,
-                    "total_size": manifest.total_size,
-                    "chunks": chunks,
-                    "chunk_tier": manifest.chunk_tier.map(|t| t.as_str()),
-                }
-            })
-        }
-    };
-    serde_json::to_string(&value)
-        .map_err(|e| PyRuntimeError::new_err(format!("BlobBody JSON encode: {e}")))
 }
 
 /// Scrubber bridge: wraps a Python callable in the [`Scrubber`]
@@ -10160,28 +9362,6 @@ fn check_storage_descriptor(descriptor: &StorageDescriptor, signing_key_id: &str
     }
 }
 
-/// v0.1.9 — stable string-token for the signer's storage class.
-///
-/// See `PyEngine::keyring_storage_kind` for the token values and
-/// their meanings. Used by `/health` and readiness probes that want
-/// programmatic differentiation without parsing the verbose
-/// descriptor.
-fn storage_kind_token(descriptor: &StorageDescriptor) -> &'static str {
-    match descriptor {
-        StorageDescriptor::Hardware { blob_path, .. } => match blob_path {
-            Some(_) => "hardware_wrapped_blob",
-            None => "hardware_hsm_only",
-        },
-        StorageDescriptor::SoftwareFile { .. } => "software_file",
-        StorageDescriptor::SoftwareOsKeyring { scope, .. } => match scope {
-            KeyringScope::User => "software_os_keyring_user",
-            KeyringScope::System => "software_os_keyring_system",
-            KeyringScope::Unknown => "software_os_keyring_unknown",
-        },
-        StorageDescriptor::InMemory => "in_memory",
-    }
-}
-
 /// v2.0.5 — boot-time audit self-verification summary.
 #[cfg(feature = "cirisaudit")]
 struct BootAuditSummary {
@@ -10196,255 +9376,6 @@ struct BootAuditBreak {
     tenant_id: String,
     at_sequence: i64,
     reason: String,
-}
-
-/// Every entry of a tenant, or every one about `subject`, the newest first.
-#[cfg(all(feature = "cirisaudit", feature = "ceg"))]
-async fn audit_entries(
-    ceg: &::ciris_persist::store::ceg::CegBackend,
-    tenant: &str,
-    subject: Option<&str>,
-) -> Result<Vec<::ciris_persist::audit::AuditEntry>, ::ciris_persist::audit::Error> {
-    use ::ciris_persist::audit::AuditService;
-    let filter = ::ciris_persist::audit::AuditFilter {
-        tenant_id: tenant.to_owned(),
-        action_type: None,
-        actor_id: None,
-        subject_kind: None,
-        subject_id: subject.map(str::to_owned),
-        recorded_after: None,
-        recorded_before: None,
-    };
-    let (mut all, mut cursor) = (Vec::new(), None);
-    loop {
-        let page = AuditService::list_entries(ceg, filter.clone(), cursor, 1_000).await?;
-        all.extend(page.items);
-        cursor = page.next_cursor;
-        if cursor.is_none() {
-            return Ok(all);
-        }
-    }
-}
-
-/// v2.7.0 (CIRISPersist#104) — build an
-/// [`::ciris_persist::federation::AuditChainProof`] for a given `trace_id`.
-///
-/// Locates the row in `cirislens_audit_log` whose `subject_id` matches
-/// `trace_id` (the closest analog persist's audit schema has to a
-/// trace reference — the audit-log row's `subject_id` is the foreign
-/// key persist uses to bind audit entries to the artifacts they
-/// describe). Then walks the tenant's chain from sequence 1 up to the
-/// matching row's `sequence_number`, returning each entry in order.
-///
-/// If multiple audit rows reference the same `trace_id` (cross-tenant
-/// — AV-51 keeps them isolated), the proof chain for the FIRST
-/// tenant encountered is returned. Empty proof (`entries: []`) when
-/// no row matches.
-///
-/// `head_signature` is populated from
-/// [`::ciris_persist::audit::AuditService::current_sth`] when the tenant's
-/// Merkle hook is installed; encoded as a JSON string of the
-/// [`ciris_verify_core::transparency::SignedTreeHead`]. `None` when
-/// no STH has been signed yet (Merkle hook disabled, or chain empty).
-#[cfg(feature = "cirisaudit")]
-async fn build_audit_chain_proof(
-    backend: &BackendDispatch,
-    trace_id: &str,
-) -> Result<::ciris_persist::federation::AuditChainProof, String> {
-    use ::ciris_persist::audit::AuditService;
-    use ::ciris_persist::federation::{AuditChainEntry, AuditChainProof};
-
-    // Step 1 — locate (tenant_id, sequence_number) of the row whose
-    // subject_id == trace_id. We pull the lowest sequence_number
-    // because if the same trace_id is referenced multiple times
-    // (re-tries / supersessions) we want the EARLIEST one — that's
-    // the "first time persist saw this trace" anchor the UI cares
-    // about.
-    let located: Option<(String, i64)> = match backend {
-        #[cfg(feature = "ceg")]
-        BackendDispatch::Ceg(ceg) => {
-            // the earliest entry about it of each tenant, and of those the one with the lowest number
-            let mut first: Option<(String, i64)> = None;
-            #[allow(unused_imports)] // until the store has its own
-            use on_ceg::AuditOnCeg as _;
-            let tenants = ceg
-                .audit_tenants()
-                .await
-                .map_err(|e| format!("list tenants: {e}"))?;
-            for tenant in tenants {
-                let about = audit_entries(ceg, &tenant, Some(trace_id))
-                    .await
-                    .map_err(|e| format!("locate trace: {e}"))?;
-                let Some(seq) = about.iter().map(|e| e.sequence_number).min() else {
-                    continue;
-                };
-                if first.as_ref().is_none_or(|(_, s)| seq < *s) {
-                    first = Some((tenant, seq));
-                }
-            }
-            first
-        }
-        #[cfg(feature = "sqlite")]
-        BackendDispatch::Sqlite(sq) => {
-            let conn = sq.conn_handle();
-            let trace_id_owned = trace_id.to_owned();
-            (move || -> Result<Option<(String, i64)>, String> {
-                let guard = conn.lock();
-                let mut stmt = guard
-                    .prepare(
-                        "SELECT tenant_id, sequence_number \
-                             FROM cirislens_audit_log \
-                             WHERE subject_id = ?1 \
-                             ORDER BY sequence_number ASC \
-                             LIMIT 1",
-                    )
-                    .map_err(|e| format!("prepare locate: {e}"))?;
-                let row = stmt
-                    .query_row([&trace_id_owned], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                    })
-                    .map(Some)
-                    .or_else(|e| match e {
-                        rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                        other => Err(format!("locate trace: {other}")),
-                    })?;
-                Ok(row)
-            })()?
-        }
-    };
-
-    let Some((tenant_id, anchor_seq)) = located else {
-        // No audit row references this trace_id — empty proof.
-        return Ok(AuditChainProof {
-            trace_id: trace_id.to_owned(),
-            entries: Vec::new(),
-            head_signature: None,
-        });
-    };
-
-    // Step 2 — walk audit_log from sequence 1 up to anchor_seq for
-    // the matched tenant. Mirrors `audit_verify_all_chains`'s
-    // per-backend dispatch.
-    let entries: Vec<AuditChainEntry> = match backend {
-        #[cfg(feature = "ceg")]
-        BackendDispatch::Ceg(ceg) => {
-            let mut chain = audit_entries(ceg, &tenant_id, None)
-                .await
-                .map_err(|e| format!("walk chain: {e}"))?;
-            chain.retain(|e| (1..=anchor_seq).contains(&e.sequence_number));
-            chain.sort_by_key(|e| e.sequence_number);
-            chain
-                .into_iter()
-                .map(|e| AuditChainEntry {
-                    sequence_number: e.sequence_number,
-                    tenant_id: e.tenant_id,
-                    action_type: e.action_type,
-                    timestamp: e.recorded_at,
-                    row_hash: hex::encode(&e.entry_hash),
-                    prev_hash: (e.sequence_number != 1).then(|| hex::encode(&e.prev_hash)),
-                })
-                .collect()
-        }
-        #[cfg(feature = "sqlite")]
-        BackendDispatch::Sqlite(sq) => {
-            let conn = sq.conn_handle();
-            let tenant_owned = tenant_id.clone();
-            (move || -> Result<Vec<AuditChainEntry>, String> {
-                let guard = conn.lock();
-                let mut stmt = guard
-                    .prepare(
-                        "SELECT sequence_number, tenant_id, action_type, recorded_at, \
-                                    entry_hash, prev_hash \
-                             FROM cirislens_audit_log \
-                             WHERE tenant_id = ?1 \
-                               AND sequence_number BETWEEN 1 AND ?2 \
-                             ORDER BY sequence_number ASC",
-                    )
-                    .map_err(|e| format!("prepare walk: {e}"))?;
-                let row_iter = stmt
-                    .query_map(rusqlite::params![tenant_owned, anchor_seq], |r| {
-                        let seq: i64 = r.get(0)?;
-                        let tid: String = r.get(1)?;
-                        let at: String = r.get(2)?;
-                        let recorded_at: String = r.get(3)?;
-                        let entry_hash: Vec<u8> = r.get(4)?;
-                        let prev_hash: Vec<u8> = r.get(5)?;
-                        Ok((seq, tid, at, recorded_at, entry_hash, prev_hash))
-                    })
-                    .map_err(|e| format!("walk query: {e}"))?;
-                let mut out: Vec<AuditChainEntry> = Vec::new();
-                for r in row_iter {
-                    let (seq, tid, at, recorded_at_str, entry_hash, prev_hash) =
-                        r.map_err(|e| format!("walk row: {e}"))?;
-                    // SQLite stores recorded_at as TEXT (RFC3339).
-                    let normalized = if recorded_at_str.contains('T') {
-                        recorded_at_str.clone()
-                    } else {
-                        format!("{}+00:00", recorded_at_str.replacen(' ', "T", 1))
-                    };
-                    let ts = chrono::DateTime::parse_from_rfc3339(&normalized)
-                        .map_err(|e| format!("recorded_at parse: {e}"))?
-                        .with_timezone(&chrono::Utc);
-                    let prev_hex = if seq == 1 {
-                        None
-                    } else {
-                        Some(hex::encode(&prev_hash))
-                    };
-                    out.push(AuditChainEntry {
-                        sequence_number: seq,
-                        tenant_id: tid,
-                        action_type: at,
-                        timestamp: ts,
-                        row_hash: hex::encode(&entry_hash),
-                        prev_hash: prev_hex,
-                    });
-                }
-                Ok(out)
-            })()?
-        }
-    };
-
-    // Step 3 — surface the current STH if one exists. `None` when no head
-    // has been signed yet (Merkle hook disabled, or chain empty).
-    //
-    // v61.1.0 (CIRISPersist#1233) — refuse only a real error. A stored head
-    // is served AS ITSELF (CC 2.6.1.8; `latest_sth` asks no shape gate, and
-    // `verify_audit_sth` is the hybrid-Strict check a verifier asks of it),
-    // so what reaches here as an `Err` is a head the store could not read: a
-    // blob that does not decode, or a storage failure. That is an error, not
-    // `None` — until v61.0.5 every `Err` folded to `None`, and malformed is a
-    // refusal, not absence. The one `Err` that IS absence is
-    // `Error::NotImplemented`: an audit backend with no Merkle head surface
-    // has no head to serve, the case the old fold was written for.
-    fn head_json(
-        got: Result<
-            Option<ciris_verify_core::transparency::SignedTreeHead>,
-            ::ciris_persist::audit::Error,
-        >,
-    ) -> Result<Option<String>, String> {
-        match got {
-            Ok(Some(sth)) => serde_json::to_string(&sth)
-                .map(Some)
-                .map_err(|e| format!("SignedTreeHead encode: {e}")),
-            Ok(None) | Err(::ciris_persist::audit::Error::NotImplemented(_)) => Ok(None),
-            Err(e) => Err(format!("current_sth: {e}")),
-        }
-    }
-    let head_signature: Option<String> = match backend {
-        #[cfg(feature = "ceg")]
-        BackendDispatch::Ceg(pg) => head_json(pg.current_sth(&tenant_id).await)?,
-        #[cfg(feature = "sqlite")]
-        BackendDispatch::Sqlite(sq) => {
-            let audit = ::ciris_persist::audit::sqlite::SqliteAuditBackend::new(sq.conn_handle());
-            head_json(audit.current_sth(&tenant_id).await)?
-        }
-    };
-
-    Ok(AuditChainProof {
-        trace_id: trace_id.to_owned(),
-        entries,
-        head_signature,
-    })
 }
 
 /// v0.5.3 (CIRISPersist#27) — typed Python exception that PyO3's
@@ -10749,19 +9680,6 @@ fn engine_teardowns_in_flight() -> usize {
 }
 
 impl EngineCell {
-    /// v1.13.0 (CIRISPersist#92) — re-wrap this cell's
-    /// `pyo3::BackendDispatch` into the public
-    /// [`engine::BackendDispatch`](::ciris_persist::engine::BackendDispatch) by
-    /// cloning the inner `Arc<…Backend>`.
-    ///
-    /// The two same-named enums (`pyo3.rs`'s `pub(crate)` one and
-    /// `engine.rs`'s `pub` one) wrap byte-identical inner types; this
-    /// is a cheap `match` + `Arc::clone` — the same connection pool,
-    /// **no second pool**.
-    fn engine_backend_dispatch(&self) -> ::ciris_persist::engine::BackendDispatch {
-        self.backend.clone()
-    }
-
     /// v6.8.0 (CIRISPersist#149) — build the canonical cohabitation
     /// [`Engine`](::ciris_persist::Engine) view onto this cell, with the
     /// replication config, disk-pressure config, AND live disk-pressure
@@ -11064,6 +9982,8 @@ mod erasure_tests;
 #[cfg(feature = "ceg")]
 pub(crate) mod on_ceg;
 #[cfg(test)]
+mod raise_tests;
+#[cfg(test)]
 mod waits_tests;
 
 /// v2.0.5 — walk every tenant's audit chain. Independent of any
@@ -11165,7 +10085,7 @@ pub fn register(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("LensQueryError", py.get_type::<LensQueryError>())?;
     // v1.0.0-scaffold (CIRISPersist#194) — typed retry-policy
     // exception hierarchy. The follow-up porting agent threads
-    // `translate_error_kind` through each `Error::kind()`-aware
+    // `raise` through each `Error::kind()`-aware
     // map_err site; for now the classes are registered + importable
     // (`from ciris_persist import PersistError, NotFound, Conflict,
     // Transient, Permanent`) so the lens HTTP layer can pre-wire
