@@ -67,7 +67,7 @@ use crate::federation::{BlobStorage, FederationDirectory};
 use crate::present::k5::graph::Graph;
 use crate::present::k5::layers::Concluded;
 use crate::present::k5::mls::{self, CommitHead, Delta};
-use crate::present::k5::seat::Obj;
+use crate::present::k5::seat::{self as kseat, Obj};
 use crate::present::k5::withdraws::Parties;
 use crate::present::mls::{derive, P_COMMIT, P_KEY_PACKAGE, P_LEAF_VOUCH, P_WELCOME};
 use crate::present::{Key, PRow};
@@ -233,7 +233,7 @@ where
     let Some(payload) = row.payload.as_ref() else {
         return Ok(false);
     };
-    let set = held_disclosures(dir, payload).await?;
+    let set = held_disclosures(dir, &row.id, payload).await?;
     Ok(set.disclosures.iter().any(|d| {
         matches!(
             ciris_verify_core::cde::decode(d),
@@ -291,7 +291,11 @@ where
         family_id(P_KEY_PACKAGE),
         family_id(P_LEAF_VOUCH),
     );
+    // Anybody can place a row at a room. What is found here is read as found, never as asked
+    // for: a row of somebody without a seat that names a row nobody has holds nobody up. Asked
+    // for are the vouches the caller presents, and `extra`.
     let mut want: Vec<RowId> = Vec::new();
+    let mut asked: Vec<RowId> = extra.to_vec();
     for (id, r) in &scan.rows {
         if r.family == fv {
             // v62.8.0: found by the family scan, so a row no statement of
@@ -307,11 +311,14 @@ where
                     } else {
                         vouch_names_room(dir, &p, &group).await?
                     };
-                    if presented.contains(id) || here {
+                    if presented.contains(id) {
+                        asked.push(*id);
+                    } else if here {
                         want.push(*id);
                     }
                 }
-                _ => want.push(*id),
+                _ if presented.contains(id) => asked.push(*id),
+                _ => {}
             }
         } else if r.family == fc || r.family == fk {
             if let Loaded::Row(p) = rows::load_row(dir, id).await? {
@@ -326,7 +333,7 @@ where
     // so the Welcome rows are in the set the reading is given. The Kernel
     // decides which of them counts.
     let fw = family_id(P_WELCOME);
-    let commit_ids: BTreeSet<RowId> = want.iter().copied().collect();
+    let commit_ids: BTreeSet<RowId> = want.iter().chain(&asked).copied().collect();
     for (id, r) in &scan.rows {
         if r.family == fw {
             if let Loaded::Row(mut p) = rows::load_row(dir, id).await? {
@@ -341,16 +348,17 @@ where
             }
         }
     }
-    want.extend(extra.iter().copied());
-    gather_rows(dir, room, want).await
+    gather_rows(dir, room, asked, want).await
 }
 
-/// The room concluded over exactly `want` (and their pasts), as [`gather`]
-/// presents it.
+/// The room concluded over exactly `want` and `found` (and their pasts), as [`gather`]
+/// presents it. It waits for every row of `want`; of `found`, for a member's alone
+/// ([`seats::concluded_room_over`]).
 async fn gather_rows<D>(
     dir: &D,
     room: &GroupId32,
     mut want: Vec<RowId>,
+    mut found: Vec<RowId>,
 ) -> Result<Gathered, MlsError>
 where
     D: FederationDirectory + ?Sized,
@@ -358,20 +366,26 @@ where
     let group = group_text(room);
     want.sort_unstable();
     want.dedup();
+    found.retain(|i| want.binary_search(i).is_err());
+    found.sort_unstable();
+    found.dedup();
     // v63.6.1 (CIRISServer#1143) — one admission asks a dozen questions over the
     // same rows: the room is concluded for the first and kept until the store
     // changes. The rows asked for are the whole of what this rests on beside it.
     let mut key = Sha256::new();
     key.update(b"ask::mls::gather_rows");
     key.update(group.as_bytes());
-    for id in &want {
-        key.update(id.0);
+    for ids in [&want, &found] {
+        key.update((ids.len() as u64).to_be_bytes());
+        for id in ids {
+            key.update(id.0);
+        }
     }
     let key: [u8; 32] = key.finalize().into();
     let made = match rows::made_here::<Made>(&key) {
         Some(m) => m,
         None => {
-            let cr = seats::concluded_room_with(dir, room, want).await?;
+            let cr = seats::concluded_room_over(dir, room, want, found).await?;
             let mut rows: Vec<PRow> = cr.presented().rows().to_vec();
             for r in &mut rows {
                 derive(r);
@@ -686,34 +700,16 @@ impl Gathered {
         ) -> T,
     ) -> T {
         let obj = Obj::Row(self.cr.room());
-        let keys_of = self.cr.keys_of().clone();
-        let same = |a: &Key, b: &Key| {
-            a == b
-                || keys_of
-                    .iter()
-                    .any(|(m, ks)| (m == a || ks.contains(a)) && (m == b || ks.contains(b)))
-        };
         // CC: ONLY the key that signed a leaf vouch withdraws it. The one question
         // an MLS read asks of "the same author" is whether a withdrawal ends a
         // leaf vouch, so here it is the same KEY, never two keys of one room
-        // voice (`same` stays as it is for the person comparison).
+        // voice (whether two keys are one person the Kernel says).
         let same_key = |a: &Key, b: &Key| a == b;
         let not_aff = |_: &Key| true;
         let no_row = |_: &Key, _: &Key| -> Option<RowId> { None };
         let no_owner = |_: &RowId, _: &Key| -> Option<(Key, BTreeSet<RowId>)> { None };
         let no = |_: &Key| false;
         let nokept = |_: &RowId| false;
-        let parties = Parties {
-            not_affiliation: &not_aff,
-            same_person: &same,
-            same_author: &same_key,
-            proxy_live: &no_row,
-            delegate_live: &no_row,
-            owner_recovery: &no_row,
-            owner_at_head: &no_owner,
-            competing: &no,
-            kept: &nokept,
-        };
         let law = self.cr.presented().law();
         for r in &mut self.rows {
             if r.mls.is_commit {
@@ -731,6 +727,22 @@ impl Gathered {
             .map(|(id, _)| *id)
             .collect();
         self.cr.presented().read_over(&self.rows, |c, spec| {
+            let persons = std::cell::OnceCell::new();
+            let same = |a: &Key, b: &Key| {
+                let over = || kseat::persons_over(c, law, spec, &obj);
+                a == b || kseat::same_person(persons.get_or_init(over), a, b)
+            };
+            let parties = Parties {
+                not_affiliation: &not_aff,
+                same_person: &same,
+                same_author: &same_key,
+                proxy_live: &no_row,
+                delegate_live: &no_row,
+                owner_recovery: &no_row,
+                owner_at_head: &no_owner,
+                competing: &no,
+                kept: &nokept,
+            };
             f(c, spec, law, &parties, &obj, &commits)
         })
     }
@@ -787,6 +799,45 @@ where
         mls::branch_standing_from(c, law, spec, who, obj, me, commit).map_err(|w| w.0)
     })
     .map_err(MlsError::Waiting)
+}
+
+/// **Who a Commit will read as seated, before it is a row** (the Kernel's
+/// `mls::seated_before`; CC 5.1). `heads`: the roster heads the Commit will name.
+/// `names`: the ids of every other row it will name. Its past is those rows and what
+/// lies under them, and nothing else that is held. The answer is by name: the persons
+/// by their first key (or the voices of a private room), and the keys the room has
+/// seated as agents. It reads no instant and no suite, so which device of a person has
+/// a live vouch is said once the Commit is placed. A plan asks again for each smaller
+/// past it tries.
+///
+/// # Errors
+/// [`MlsError::Waiting`]: a head or a named row that is not held, or whose own past is
+/// not; [`MlsError`].
+pub async fn seated_before<D>(
+    dir: &D,
+    room: &GroupId32,
+    heads: &[RowId],
+    names: &[RowId],
+) -> Result<mls::Seated<Key>, MlsError>
+where
+    D: FederationDirectory + ?Sized,
+{
+    let want: Vec<RowId> = heads.iter().chain(names).copied().collect();
+    let read = rows::held(dir, Box::pin(gather_rows(dir, room, want, Vec::new()))).await;
+    let g = match read {
+        // the least of what is not held, as the Kernel says it
+        Err(MlsError::Ask(AskError::Waiting { lacks, .. })) if !lacks.is_empty() => {
+            let least = lacks.iter().min().copied();
+            return Err(MlsError::Waiting(least.unwrap_or(RowId([0; 32]))));
+        }
+        read => read?,
+    };
+    let (law, obj) = (g.cr.presented().law(), Obj::Row(g.cr.room()));
+    g.cr.presented()
+        .read_over(&g.rows, |c, spec| {
+            mls::seated_before(c, law, spec, &obj, heads, names)
+        })
+        .map_err(|w| MlsError::Waiting(w.0))
 }
 
 /// **The leaves a Commit adds and removes** (`mls::commit_delta`): the device
@@ -1163,7 +1214,7 @@ where
     want.extend(creds.iter().map(|c| c.vouch));
     want.sort();
     want.dedup();
-    let mut g = gather_rows(dir, room, want)
+    let mut g = gather_rows(dir, room, want, Vec::new())
         .await
         .map_err(uniform_waiting)?;
     for a in &anchors {
