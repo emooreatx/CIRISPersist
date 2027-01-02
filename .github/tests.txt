@@ -1,0 +1,2 @@
+--lib --test tables_secrets --test move_over
+test(tables::secrets) | test(moving) | binary(tables_secrets) | binary(move_over)
