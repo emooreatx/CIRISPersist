@@ -1,0 +1,2 @@
+--lib --test tables_correlations --test tables_deferrals --test tables_graph --test ceg_agent_cuts --test talk_damage --test talk_doors
+binary(tables_correlations) | binary(tables_deferrals) | binary(tables_graph) | binary(ceg_agent_cuts) | binary(talk_damage) | binary(talk_doors) | test(~ceg::graph::tests) | test(~store::ceg::tables::) | test(~ceg::lost::tests) | test(~ceg::cuts) | test(~moving::) | test(~moved::) | test(~ceg::spaces) | test(~agent_tests)
