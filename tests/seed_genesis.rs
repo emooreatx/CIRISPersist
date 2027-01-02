@@ -713,7 +713,7 @@ fn kernel_reads_the_seed() {
     let held = HolderRevocations::NoneHeld;
     let root = root_of(&bundles, &grants, &held);
     let id = RowId(oid());
-    println!("T5 root.counted: {:?}", root.counted(&id));
+    println!("T5 root.counted: {:?}", root.counted_why(&id));
     let rd = k5::root::Reader {
         anchor: Some(id),
         thumbs: None,
@@ -736,7 +736,7 @@ fn kernel_reads_the_seed() {
         "wire array order"
     );
     assert_eq!(bundles[0].seats(), wire_seats.as_slice());
-    assert_eq!(root.counted(&id), Ok(()));
+    assert_eq!(root.counted_why(&id), Ok(()));
     assert_eq!(heads, Some(vec![id]));
     let (holders, seats) = inforce.expect("anchored at the bundle");
     assert_eq!(

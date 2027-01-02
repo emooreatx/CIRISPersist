@@ -1,0 +1,6 @@
+none#--test deputies --test acts_of_a_removed_device --test persons_in_rooms --test persons_in_moderation --test present_seat --test present_voices --test present_root --test server_writes_62_10_duty --test mls_rows --test mls_step --test mls_reads --test mls_many_calls --test mls_decided_against --test ask_send --test ask_seats --test ask_moderation --test ceg_read_cuts --test who_holds_up_a_reading --test seed_genesis --test steward_purge_v62 --test erasure_stalled --test geographic_hold|not test(/postgres/)
+objection#--test acts_of_a_removed_device|not test(/postgres/)
+consent#--test deputies|not test(/postgres/)
+joiners#--test deputies|not test(/postgres/)
+apart#--test deputies|not test(/postgres/)
+edge#--test deputies|not test(/postgres/)

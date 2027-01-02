@@ -26,6 +26,7 @@
 //!   owner binding (a row of the ownership family that is not the withdrawal
 //!   of one, [`crate::present::row::is_owner_binding`]) is `OwnerBinding`;
 //!   anything else is `Other`.
+//! - `identity`: `identity_key_id`, on a binding.
 //! - `names`: every row id the payload names ([`PRow::names`]).
 //! - `expired`: payload `valid_until` at or before the instant the CALLER
 //!   states ([`PRoute::new`]'s `now_ms`); never the host clock. On a binding
@@ -65,6 +66,7 @@ pub struct PRoute {
     expired: bool,
     concludes: bool,
     self_scoped: bool,
+    identity: Option<Key>,
 }
 
 impl PRoute {
@@ -109,6 +111,10 @@ impl PRoute {
                 .and_then(|p| p.get_text("cohort_scope"))
                 .and_then(ciris_verify_core::cde::Value::as_text)
                 == Some(crate::federation::types::cohort_scope::SELF);
+        let payload = row.payload.as_ref().filter(|_| route.is_some());
+        let identity = payload
+            .and_then(|p| p.get_text("identity_key_id")?.as_text())
+            .map(str::to_owned);
         let voices = row.voices.iter().map(|v| v.key.clone()).collect();
         Ok(PRoute {
             row,
@@ -119,6 +125,7 @@ impl PRoute {
             expired,
             concludes,
             self_scoped,
+            identity,
         })
     }
 
@@ -168,6 +175,16 @@ impl RouteRow for PRoute {
     }
     fn concludes(&self) -> bool {
         self.concludes
+    }
+    /// No eviction is presented here (module doc), so none waits and none is of the genesis pair.
+    fn waits(&self) -> Option<&Id> {
+        None
+    }
+    fn genesis_pair(&self) -> bool {
+        false
+    }
+    fn identity(&self) -> Option<&Key> {
+        self.identity.as_ref()
     }
     fn self_scoped(&self) -> bool {
         self.self_scoped
