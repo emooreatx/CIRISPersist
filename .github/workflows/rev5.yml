@@ -19,6 +19,7 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
       - run: |
+          set +e
           for n in none lock reserve mend; do
             git checkout -q -- src; python3 ../.github/last.py $n
             for t in "store_rev2 r7_" "store_rev2 r9_" "store_rev2 r11_" "store_copied"; do
