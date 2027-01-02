@@ -850,8 +850,7 @@ pub(crate) fn delete_its_file(path: &Path) -> Result<bool, KVError> {
     if is_link {
         std::fs::remove_file(path).map_err(|e| says("sealed_file_not_deleted", &e))?;
     }
-    // so that a power cut does not bring the names back
-    #[cfg(unix)]
+    // so that a power cut does not bring the names back. Windows gives no folder to sync
     if let Some(Ok(folder)) = file.parent().map(std::fs::File::open) {
         _ = folder.sync_all();
     }

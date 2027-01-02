@@ -1941,6 +1941,9 @@ mod in_the_store {
             }
         }
         let (mut marked, mut wrote) = (0, 0);
+        // a write-ahead file has many pages: no more than 1,000 of the places then
+        let all_of_them = disks.len();
+        let disks: Vec<_> = disks.into_iter().step_by(all_of_them / 1_000 + 1).collect();
         for (n, disk) in disks.iter().enumerate() {
             wrote += usize::from(disk.contains_key("/rooms.db-wal"));
             // nothing of what was not safe, all of it, some of it and torn, or the newest alone
@@ -1977,7 +1980,10 @@ mod in_the_store {
             assert!(all(&kv).await == before, "{what}");
             is_emptied(&path, &sealed);
         }
-        println!("{} cuts, {marked} of them behind the mark", disks.len());
+        println!(
+            "{} cuts at {all_of_them} operations, {marked} of them behind the mark",
+            disks.len()
+        );
         assert!(
             marked > 20 && disks.len() - marked > 20 && wrote > 20,
             "{marked} of {}, {wrote}",
@@ -2101,7 +2107,11 @@ const MUTANTS: &[(&str, &str)] = &[
 #[test]
 #[ignore = "mutants"]
 fn mutants() {
-    for (bad, test) in MUTANTS {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some((bad, test)) = MUTANTS.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
         let done = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test, "--nocapture", "--include-ignored"]).env("CIRIS_BAD", bad).output().unwrap();
         let out = [done.stdout, done.stderr].concat();
@@ -2109,5 +2119,8 @@ fn mutants() {
         assert!(out.contains("running 1 test"), "{test}");
         let why = out.split("panicked at").nth(1).unwrap_or("").lines().take(3).collect::<Vec<_>>().join(" ");
         println!("MUTANT {} {bad} {test}: {}", if done.status.success() { "LIVES" } else { "red" }, why.chars().take(200).collect::<String>());
-    }
+                }
+            });
+        }
+    });
 }
