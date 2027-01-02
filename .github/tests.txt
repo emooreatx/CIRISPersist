@@ -1,0 +1,4 @@
+none#--test deputies --test removal_closes_the_room --test server_writes_62_10_duty --test acts_of_a_removed_device --test persons_in_moderation --test ask_moderation --test ask_seats|not test(/postgres/)
+joiners#--test deputies|not test(/postgres/)
+listed#--test deputies|not test(/postgres/)
+item#--test deputies|not test(/postgres/)
