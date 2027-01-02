@@ -58,6 +58,9 @@ struct Held {
 }
 
 /// The files of the log, with a mistake between it and them.
+///
+/// The lock on `held` is never held over a write or a sync of the real file: one thread may have to wait in there
+/// until another has written, and that one asks for this lock first.
 pub struct MistakenFiles<F: Files> {
     files: Arc<F>,
     mistake: Option<Mistake>,
@@ -108,6 +111,9 @@ impl<F: Files> Files for MistakenFiles<F> {
     fn delete(&self, name: &str) -> Result<()> {
         self.files.delete(name)
     }
+    fn names(&self, folder: &str) -> Result<Option<Vec<String>>> {
+        self.files.names(folder)
+    }
     fn free_space(&self) -> Result<Option<u64>> {
         self.files.free_space()
     }
@@ -141,6 +147,7 @@ impl<T: File> File for MistakenFile<T> {
             held.late.push(Box::new(move || file.write_at(&buf, at)));
             return Ok(());
         }
+        drop(held);
         self.file.write_at(buf, at)
     }
 
@@ -154,6 +161,7 @@ impl<T: File> File for MistakenFile<T> {
             held.late.push(Box::new(move || file.sync()));
             return Ok(());
         }
+        drop(held);
         self.file.sync()
     }
 
@@ -228,7 +236,7 @@ impl<F: Files, I: Index, R: Rule> Store<F, I, R> {
         &self,
         w: &mut Writer<F>,
         hold: Hold,
-        change: impl FnOnce(&mut crate::log::Log<MistakenFiles<F>>, &R) -> Result<Commit>,
+        change: impl FnOnce(&mut crate::log::Log<super::LogFiles<F>>, &R) -> Result<Commit>,
     ) -> Result<()> {
         self.mistaken.hold(hold);
         let told = change(&mut w.log, &self.rule).and_then(|commit| {
@@ -255,5 +263,26 @@ impl<F: Files, I: Index, R: Rule> Store<F, I, R> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::SimFiles;
+
+    /// The store tells of files that no record names by asking through this.
+    #[test]
+    fn it_lists_what_the_files_in_it_list() {
+        let inner = Arc::new(SimFiles::new());
+        for name in ["index", "bytes/ab/one", "bytes/ab/two"] {
+            inner.open(name, true).unwrap().unwrap();
+        }
+        let files = MistakenFiles::new(inner.clone(), None);
+        for (folder, many) in [("", 2), ("bytes", 1), ("bytes/ab", 2), ("none", 0)] {
+            let names = files.names(folder).unwrap();
+            assert_eq!(names, inner.names(folder).unwrap());
+            assert_eq!(names.unwrap().len(), many, "{folder}");
+        }
     }
 }
