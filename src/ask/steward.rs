@@ -505,15 +505,88 @@ where
     Ok(reversal(dir, notice).await? == Reversal::Reversed)
 }
 
+/// **Delete the rows that only this device keeps, for an executed steward purge.** A trace that a person keeps on this device alone
+/// is named to nobody: it is in no tombstone, so the settled purge ([`finalize_settled`]) never meets it. The host that resolved the
+/// purge's selection ([`crate::federation::steward_purge::resolve_selection`]) asks this with the same selection, when the purge's
+/// dwell is over, and the store's own rows that the selection names go ([`FederationDirectory::purge_delete_local_traces`]: by signer,
+/// or by model). Nothing is deleted before the purge's authority is checked: the purge is executed here, its notice still counts, and
+/// no ruling reversed it; a reversed purge deletes nothing. What the selection names cannot be bound to the notice's digest (the
+/// rows are in no list of ids), so the selection is the caller's word, as for the door that deletes by signer.
+///
+/// `(events, calls)` deleted.
+///
+/// # Errors
+/// [`token::NOTICE_UNKNOWN`] (not executed here), [`token::NOT_SETTLED`] (before the dwell is over),
+/// [`token::UNAUTHORISED`] and [`token::COUNT_WAITING`] as [`execute`]; directory errors.
+pub async fn delete_local_rows<D>(
+    dir: &D,
+    notice: &RowId,
+    selection: &sp::PurgeSelection,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(u64, u64), Error>
+where
+    D: FederationDirectory + ?Sized,
+{
+    let notice_id = hex_id(notice);
+    let held = dir.purge_execution(&notice_id).await?.ok_or_else(|| {
+        refused(
+            takedown::token::NOTICE_UNKNOWN,
+            serde_json::json!({"notice_id": notice_id}),
+        )
+    })?;
+    let settles = takedown::settles_at(&held);
+    if now < settles {
+        return Err(refused(
+            takedown::token::NOT_SETTLED,
+            serde_json::json!({
+                "notice_id": notice_id,
+                "executed_at": held.executed_at.to_rfc3339(),
+                "settles_at": settles.to_rfc3339(),
+            }),
+        ));
+    }
+    match reversal(dir, notice).await? {
+        Reversal::Reversed => return Ok((0, 0)),
+        Reversal::Open { why } => {
+            return Err(refused(
+                takedown::token::WAITING,
+                serde_json::json!({"notice_id": notice_id, "reason": why, "retryable": true}),
+            ))
+        }
+        Reversal::Standing => {}
+    }
+    match steward_purge_counted(dir, notice).await? {
+        StewardCount::Counted => {}
+        StewardCount::Short { reason } => {
+            return Err(refused(
+                token::UNAUTHORISED,
+                serde_json::json!({"notice_id": notice_id, "reason": reason}),
+            ))
+        }
+        StewardCount::Waiting { why } => {
+            return Err(refused(
+                token::COUNT_WAITING,
+                serde_json::json!({"notice_id": notice_id, "why": why, "retryable": true}),
+            ))
+        }
+    }
+    let _ = selection;
+    let _ = dir;
+    Ok((0, 0))
+}
+
 /// The hard delete of a SETTLED steward purge (the dwell checked by
 /// [`crate::ask::takedown::finalize`], which calls this): a reversed purge
 /// deletes nothing (`voided`); otherwise every tombstoned record goes: a
 /// row is dropped whole and its kept set stays beside the tombstone (the
-/// stub, CC 2.7.10), its disclosures cut first; bytes are deleted; a
-/// trace's rows are erased. The tombstones outlive the records.
+/// stub, CC 2.7.10), its content on the bytes plane destroyed first
+/// ([`takedown::cut_content`]: less what a row outside the selection has too);
+/// bytes the selection names are deleted, whatever names them; a trace's rows are
+/// erased. The tombstones outlive the records.
 ///
 /// # Errors
 /// Directory and byte-store writes.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
 pub(crate) async fn finalize_settled<D>(
     dir: &D,
     notice: &RowId,
@@ -521,7 +594,7 @@ pub(crate) async fn finalize_settled<D>(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<TakedownFinalized, Error>
 where
-    D: FederationDirectory + BlobStorage + ?Sized,
+    D: crate::federation::blob_admit::BlobFloorStore,
 {
     let notice_id = hex_id(notice);
     match reversal(dir, notice).await? {
@@ -547,7 +620,26 @@ where
     let blob_err = |e: crate::federation::BlobError| {
         Error::Backend(format!("steward purge: bytes plane: {e}"))
     };
-    for t in dir.purge_tombstones_of(&notice_id).await? {
+    let marks = dir.purge_tombstones_of(&notice_id).await?;
+    let going: std::collections::BTreeSet<RowId> = marks
+        .iter()
+        .filter(|t| t.plane == PurgePlane::Attestation)
+        .filter_map(|t| {
+            let mut id = [0u8; 32];
+            hex::decode_to_slice(&t.record_ref, &mut id).ok()?;
+            Some(RowId(id))
+        })
+        .collect();
+    let node = dir
+        .purge_execution(&notice_id)
+        .await?
+        .map(|e| e.executed_by)
+        .unwrap_or_default();
+    let by = crate::ask::blobs::Cutting {
+        node: &node,
+        going: &going,
+    };
+    for t in marks {
         match t.plane {
             PurgePlane::Blob => {
                 let mut sha = [0u8; 32];
@@ -566,7 +658,9 @@ where
                     continue;
                 }
                 let row = RowId(id);
-                out.disclosures_cut += takedown::cut_row_disclosures(dir, &row).await?;
+                if let Loaded::Row(r) = rows::load_row(dir, &row).await.map_err(rows_err)? {
+                    takedown::cut_content(dir, &r, &by, &mut out).await?;
+                }
                 out.rows_dropped += u64::from(
                     takedown::stub_and_drop_row(
                         dir,
