@@ -1,0 +1,51 @@
+name: the handles of the engine
+on:
+  push:
+    branches: ['try/hnd**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+jobs:
+  handles:
+    name: each handle beside the store, then three faults
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - run: |
+          U="$(python3 scripts/ci_feature_matrix.py set ceg)"; U="${U/ postgres/}"; F="${U/ ceg-under-test/}"
+          go() { cargo test --features "$1" --test agent_handles 2>&1 | tee /tmp/o.txt | grep -E "^test |panicked|^error|the handle|^ +--> " | head -40; }
+          go "$F"; grep -q "ok. 12 passed" /tmp/o.txt; go "$U"; grep -q "ok. 12 passed" /tmp/o.txt
+          H=src/engine/agent_handles.rs; cp $H /tmp/h.rs
+          echo "FAULT: what the trait gives by itself is not handed on"
+          python3 - <<'P'
+          import re
+          p="src/engine/agent_handles.rs"; s=open(p).read(); n=len(s)
+          for f in ("try_claim_secret","store_detected_secret"): s=re.sub(r"\n        fn "+f+r"\(.*?;(?=\n)","",s,flags=re.S)
+          assert len(s)<n; open(p,"w").write(s)
+          P
+          git diff --stat; go "$F"; grep -q "FAILED. 10 passed; 2 failed" /tmp/o.txt; cp /tmp/h.rs $H; touch $H
+          echo "FAULT: the handle has a store of its own"
+          python3 - <<'P'
+          p="src/engine/agent_handles.rs"; s=open(p).read(); a="BackendDispatch::Ceg(b) => Inside::Ceg(b.clone()),"; assert a in s
+          open(p,"w").write(s.replace(a,"BackendDispatch::Ceg(_) => Inside::Ceg(Arc::new(std::thread::spawn(|| tokio::runtime::Runtime::new().unwrap().block_on(crate::store::ceg::CegBackend::open_in_memory()).unwrap()).join().unwrap())),"))
+          P
+          git diff --stat; go "$F"; grep -q "FAILED. 6 passed; 6 failed" /tmp/o.txt; cp /tmp/h.rs $H
+  clippy:
+    name: Clippy, with Postgres and all
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - run: |
+          cargo clippy --features "$(python3 scripts/ci_feature_matrix.py set all)" --lib --test agent_handles -- -D warnings -A clippy::type_complexity
+          cargo clippy --features "$(python3 scripts/ci_feature_matrix.py set lint)" --lib --test agent_handles -- -D warnings
+          cargo clippy --no-default-features --features postgres,cirislens_tasks,cirislens_tickets --lib -- -D warnings
