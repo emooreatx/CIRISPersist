@@ -1,0 +1,8 @@
+test(/store::ceg::probe::p5/) | test(/a_listing_beside_a_writer/)
+none
+H:stays
+L:still
+L:still
+L:still
+L:nolock
+L:nolock
