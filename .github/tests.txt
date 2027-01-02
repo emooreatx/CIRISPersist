@@ -1,0 +1,2 @@
+--lib --test tables_graph --test tables_deferrals --test tables_correlations --test rev_talk --success-output final
+(kind(lib) & test(/store::ceg::|store::moving/)) | kind(test)
