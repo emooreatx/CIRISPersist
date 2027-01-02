@@ -97,6 +97,11 @@ use crate::store::Error as StoreError;
 // v62.0.3 (CIRISPersist#1283) — a large file's bytes: the chunked-file verbs.
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 mod chunk_doors;
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub mod piece_doors;
+// CIRISPersist#1389 — the doors a host takes in place of asking for a backend by name.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+pub mod host_doors;
 
 // v62.0.3 — the two reads about one person.
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
@@ -105,6 +110,12 @@ mod claim_doors;
 mod list_doors;
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
 mod person_doors;
+
+// v63.8.0 — an agent's durable records, and its graph over them.
+#[cfg(all(any(feature = "postgres", feature = "sqlite"), feature = "cirisgraph"))]
+mod agent_doors;
+#[cfg(all(any(feature = "postgres", feature = "sqlite"), feature = "cirisgraph"))]
+pub use agent_doors::{agent_rows_written, AgentPut, AgentRecordsError, AgentSync, GraphNodeAt};
 
 // The author's own copy: the keys this device holds and what stays.
 #[cfg(any(feature = "postgres", feature = "sqlite"))]
@@ -141,6 +152,10 @@ pub enum BackendDispatch {
     /// feature is enabled.
     #[cfg(feature = "sqlite")]
     Sqlite(Arc<SqliteBackend>),
+    /// CIRISPersist#1389 — the CEG store (`ceg://<folder>`, `ceg::memory:`),
+    /// when the `ceg` feature is enabled.
+    #[cfg(feature = "ceg")]
+    Ceg(Arc<crate::store::ceg::CegBackend>),
 }
 
 impl BackendDispatch {
@@ -157,6 +172,11 @@ impl BackendDispatch {
             },
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => EngineCacheStats {
+                repository_statistics: b.repo_stats_cache().stats(),
+                scoring_factors: b.scoring_factors_cache().stats(),
+            },
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => EngineCacheStats {
                 repository_statistics: b.repo_stats_cache().stats(),
                 scoring_factors: b.scoring_factors_cache().stats(),
             },
@@ -937,6 +957,13 @@ impl Engine {
         // witness found this constructor without the hook: a pre-genesis
         // node with V145 sentinels would have served a minter of nobody.
         engine.resolve_minter_sentinels_at_boot().await?;
+        // CIRISPersist#1389 — nothing is put here, whatever was lost. The host is told all the same.
+        #[cfg(feature = "ceg")]
+        if let BackendDispatch::Ceg(ceg) = &engine.backend {
+            if let Some((lost, known)) = engine.lost_root(ceg).await {
+                Self::opened_without_root(ceg, lost, known).await;
+            }
+        }
         // v61 — the open legs every open runs, the Python `Engine(...)`
         // included ([`Self::settle_at_open`]). Never boot-fatal.
         // v62.0.0 (JSON-cut slice C) — the genesis posture, read from the
@@ -993,10 +1020,125 @@ impl Engine {
     pub(crate) async fn import_baked_genesis_at_boot(
         &self,
     ) -> crate::federation::edition2::genesis::BootImport {
+        #[cfg(feature = "ceg")]
+        if let BackendDispatch::Ceg(ceg) = &self.backend {
+            if let Some((lost, known)) = self.lost_root(ceg).await {
+                if !self.had_the_built_in_root(&lost).await {
+                    Self::opened_without_root(ceg, lost, known).await;
+                    return crate::federation::edition2::genesis::BootImport::Refused(
+                        "genesis_damaged_here".to_owned(),
+                    );
+                }
+            }
+        }
         crate::federation::edition2::genesis::import_baked_genesis_at_boot(
             self.federation_directory().as_ref(),
         )
         .await
+    }
+
+    /// CIRISPersist#1389 — **has this node lost its root?** Only where statements are damaged or a whole log of them was lost, now or
+    /// before an earlier start, and no bundle can be read that is in force. A root in force ends it, and nothing else does. What
+    /// cannot be read counts as lost; the second value is `false` then, for an error of the disk may pass.
+    #[cfg(feature = "ceg")]
+    async fn lost_root(
+        &self,
+        ceg: &crate::store::ceg::CegBackend,
+    ) -> Option<(crate::store::ceg::WithoutRoot, bool)> {
+        use crate::store::ceg::WithoutRoot;
+        let held = crate::federation::edition2::genesis::genesis_in_force(ceg).await;
+        if matches!(held, Ok(g) if g.is_held()) {
+            if let Err(e) = ceg.root_is_in_force().await {
+                tracing::warn!(error = %e, "that this node has its root again could not be written down");
+            }
+            return None;
+        }
+        let (lost, known) = match ceg.unreadable_bundles().await {
+            Ok(lost) => (lost, true),
+            Err(e) => {
+                tracing::error!(error = %e, "the held genesis bundles could not be looked at");
+                let damaged_without_name = true;
+                let lost = WithoutRoot {
+                    damaged_without_name,
+                    ..Default::default()
+                };
+                (lost, false)
+            }
+        };
+        (lost != WithoutRoot::default()).then_some((lost, known))
+    }
+
+    /// CIRISPersist#1389 — **may the genesis that is built in be put where a root was lost?** A node without a root trusts nobody by one
+    /// and goes on; a node with a wrong root trusts the wrong people. So it is put only if
+    /// - every damaged voice that the index still names is of that very bundle, and there is one: it is mended by this; or
+    /// - an acceptance that names it is held, live, and signed by this node or its owner.
+    ///
+    /// Else nothing is put, and the host is told ([`News::opened_without_root`](crate::store::ceg::News)). What cannot be read
+    /// counts as "keep it out".
+    #[cfg(feature = "ceg")]
+    async fn had_the_built_in_root(&self, lost: &crate::store::ceg::WithoutRoot) -> bool {
+        use crate::federation::edition2::genesis;
+        let genesis::Anchor::ObjectId(built_in) = genesis::baked_genesis_anchor() else {
+            return true;
+        };
+        let named = &lost.damaged_bundles;
+        !named.is_empty() && named.iter().all(|b| *b == built_in)
+            || matches!(self.accepts_bundle(&built_in).await, Ok(true))
+    }
+
+    /// CIRISPersist#1389 — the host is told, at this start and at each later one until a root is in force.
+    #[cfg(feature = "ceg")]
+    async fn opened_without_root(
+        ceg: &crate::store::ceg::CegBackend,
+        lost: crate::store::ceg::WithoutRoot,
+        known: bool,
+    ) {
+        tracing::error!(
+            posture = "opened_without_root",
+            damaged_bundles = ?lost.damaged_bundles.iter().map(hex::encode).collect::<Vec<_>>(),
+            damaged_without_name = lost.damaged_without_name,
+            log_lost = lost.log_lost,
+            since = ?lost.since,
+            "THIS NODE OPENED WITHOUT A ROOT: its statements are damaged or lost and no genesis can be read. It may have had another \
+             root than the one this build has, so none was put. Give it its own bundle again (`put_genesis_bundle`)"
+        );
+        if let Err(e) = ceg.opened_without_root(lost, known).await {
+            tracing::error!(error = %e, "that this node lost its root could not be written down: a later start may not know it");
+        }
+    }
+
+    /// Is a live acceptance held that names this bundle, signed by this node or by its owner?
+    #[cfg(feature = "ceg")]
+    async fn accepts_bundle(&self, bundle: &[u8; 32]) -> Result<bool, crate::ask::root::RootError> {
+        use crate::ask::accord_root::{live_acceptances, owner_of};
+        use crate::federation::edition2::{index_reads::ATTACHED_ROLE, names::RowId};
+        let dir = self.federation_directory();
+        let dir = dir.as_ref();
+        let failed = |e| crate::ask::root::RootError::Directory(Box::new(e));
+        let naming = dir
+            .edition2_rows_naming(&RowId(*bundle), ATTACHED_ROLE)
+            .await
+            .map_err(failed)?;
+        if naming.is_empty() {
+            return Ok(false);
+        }
+        let Some(pen) = self
+            .own_pen_if_composite("the start")
+            .await
+            .map_err(failed)?
+        else {
+            return Ok(false);
+        };
+        let node = ciris_verify_core::edition2::identity_ref(&pen.kid);
+        let owner = owner_of(dir, &node, crate::ask::seats::Reader::Everyone).await?;
+        for author in std::iter::once(pen.iss).chain(owner.owner) {
+            for edge in live_acceptances(dir, &author).await? {
+                if naming.contains(&edge.row_id) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// No backend: nothing to import into.
@@ -1331,6 +1473,300 @@ impl Engine {
         Ok(engine)
     }
 
+    /// **What a host should know of its store**, as data to judge by: lost records and which answers may be wrong for
+    /// them, damage, files that nothing names. `None` for SQLite and Postgres, where a store is one file or one server,
+    /// and what is lost or damaged there is told as an error.
+    ///
+    /// A node goes on serving after a disk error. So a host takes [`Self::store_signals`] when it starts, reads this
+    /// once, and again at each signal.
+    #[cfg(feature = "ceg")]
+    pub fn store_news(&self) -> Option<crate::store::ceg::News> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => Some(b.news()),
+            _ => None,
+        }
+    }
+
+    /// **The purges a host should look at after records were lost**: which notice, what is wrong with it, and what can be
+    /// done. It reads every header, so ask once at each start, and when [`Self::store_news`] says that records were lost or damaged, or that purges
+    /// were made again. Empty for SQLite and Postgres.
+    ///
+    /// # Errors
+    /// The store's.
+    #[cfg(feature = "ceg")]
+    pub async fn purges_to_look_at(
+        &self,
+    ) -> Result<Vec<crate::store::ceg::PurgeToLookAt>, crate::federation::Error> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.purges_to_look_at().await,
+            _ => Ok(vec![]),
+        }
+    }
+
+    /// **The host has looked at a purge whose record was made again** (`CarriedOutAgain` or `OpenAgain` in [`Self::purges_to_look_at`]): neither that
+    /// list nor [`Self::store_news`] names it any more, and which rows went then is forgotten. Of one that is `OpenAgain` nothing else
+    /// changes: it stays open, what the rule withholds stays withheld, no sweep ends it, and [`Self::purge_finalize`] still can. `false`: it is not in the list, or a sweep
+    /// is still to end it; then it stays. Always `false` on SQLite and Postgres.
+    ///
+    /// # Errors
+    /// The store's.
+    #[cfg(feature = "ceg")]
+    pub async fn purge_was_looked_at(
+        &self,
+        notice: &[u8; 32],
+    ) -> Result<bool, crate::federation::Error> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.purge_was_looked_at(notice).await,
+            _ => Ok(false),
+        }
+    }
+
+    /// **The host has seen that statements were lost**, so many times (`losses.statements` of [`Self::store_news`]), **and that these are damaged**
+    /// ([`Self::damaged_statements`]), and does not wait for more of them to come back from its peers. Until then no purge ends here where statements are
+    /// lost, or where one is damaged of which nobody knows any more what it was about (`family: None`): it may have been the ruling that lifted
+    /// the act, and what is deleted is gone for good. What is found later waits for a word of its own. One that is damaged and of which that is still known
+    /// holds back what it bears on, whatever was said here. `false`: nothing new was said by this, as always on SQLite and Postgres.
+    ///
+    /// # Errors
+    /// The store's.
+    #[cfg(feature = "ceg")]
+    pub async fn lost_statements_were_looked_at(
+        &self,
+        losses: usize,
+        damaged: &[[u8; 32]],
+    ) -> Result<bool, crate::federation::Error> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.lost_statements_were_looked_at(losses, damaged).await,
+            _ => Ok(false),
+        }
+    }
+
+    /// **The host has judged the loss of a whole log**: it is named no longer in `logs_lost` of [`Self::store_news`], and the files that were set
+    /// aside go, for good, if any was left. They may hold text that no erasure reaches. `false`: no such loss is named, as always on SQLite
+    /// and Postgres.
+    ///
+    /// # Errors
+    /// The store's; then some may be left, and the next open names them.
+    #[cfg(feature = "ceg")]
+    pub async fn remove_files_set_aside(
+        &self,
+        log: crate::store::ceg::Which,
+    ) -> Result<bool, crate::store::Error> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.remove_files_set_aside(log).await,
+            _ => Ok(false),
+        }
+    }
+
+    /// **There is room again, or another disk**: an index of the store that broke and could not be made again is tried again by the next
+    /// call that needs it. Nothing on SQLite and Postgres.
+    #[cfg(feature = "ceg")]
+    pub fn index_try_again(&self) {
+        if let BackendDispatch::Ceg(b) = &self.backend {
+            b.index_try_again();
+        }
+    }
+
+    /// **The host puts the content master back**, from a copy it kept, after [`Self::store_news`] named it in `keys_missing`. All that
+    /// was sealed under it opens again. `false`: new keys were ordered meanwhile, and those still count.
+    ///
+    /// # Errors
+    /// [`BlobError::InvalidArgument`](crate::federation::BlobError::InvalidArgument): no master was lost, the row gives no key, or it
+    /// is not this store's; and always for SQLite and Postgres. Else the store's.
+    #[cfg(feature = "ceg")]
+    pub async fn bring_back_content_master(
+        &self,
+        row: &crate::federation::at_rest_cascade::ContentMasterRow,
+    ) -> Result<bool, crate::federation::BlobError> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.bring_back_content_master(row).await,
+            _ => Err(crate::federation::BlobError::InvalidArgument(
+                "bring_back_content_master: this store does not lose a key by itself".into(),
+            )),
+        }
+    }
+
+    /// **The host orders new keys in the place of the missing ones**: the content master, and the pair that others wrap for. What was
+    /// sealed under the old ones stays shut until the old master is brought back, the kept state of rooms ([`Self::open_mls_state`]) with it, and the host has to sign a new
+    /// `identity:occurrence` row with the new public halves ([`Self::local_identity_aggregate`]). Nothing is written over. The answer
+    /// names the keys that were made.
+    ///
+    /// # Errors
+    /// [`BlobError::InvalidArgument`](crate::federation::BlobError::InvalidArgument): no key is missing; and always for SQLite and
+    /// Postgres. Else the store's.
+    #[cfg(feature = "ceg")]
+    pub async fn make_new_content_keys(
+        &self,
+    ) -> Result<Vec<&'static str>, crate::federation::BlobError> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.make_new_content_keys().await,
+            _ => Err(crate::federation::BlobError::InvalidArgument(
+                "make_new_content_keys: this store does not lose a key by itself".into(),
+            )),
+        }
+    }
+
+    /// **What an older content master sealed opens again**, where its record reads whole beside the one in use
+    /// ([`NewKey::old_is_there`](crate::store::ceg::NewKey)). [`Self::bring_back_content_master`] does it by itself. How many keys of
+    /// words and files were wrapped anew; 0 for SQLite and Postgres.
+    ///
+    /// # Errors
+    /// The store's, or no master is in use.
+    #[cfg(feature = "ceg")]
+    pub async fn wrap_anew_from_old_masters(&self) -> Result<u64, crate::federation::BlobError> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.wrap_anew_from_old_masters().await,
+            _ => Ok(0),
+        }
+    }
+
+    /// **What there is to judge by when a key is missing**: whether other records were hit too, and where. `None`: none is missing. It
+    /// reads every fact of the store, so ask it once.
+    ///
+    /// # Errors
+    /// The store's.
+    #[cfg(feature = "ceg")]
+    pub async fn evidence_of_missing_keys(
+        &self,
+    ) -> Result<Option<crate::store::ceg::KeyEvidence>, crate::federation::BlobError> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.evidence_of_missing_keys().await,
+            _ => Ok(None),
+        }
+    }
+
+    /// **The held statements whose text is damaged**, first those whose loss lets something through: a halt, a revocation, a
+    /// takedown. Ask when [`Self::store_news`] says that statements are damaged. Empty for SQLite and Postgres.
+    ///
+    /// # Errors
+    /// The store's.
+    #[cfg(feature = "ceg")]
+    pub async fn damaged_statements(
+        &self,
+    ) -> Result<Vec<crate::store::ceg::DamagedStatement>, crate::store::Error> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.damaged_statements().await,
+            _ => Ok(vec![]),
+        }
+    }
+
+    /// **Everything that is lost or damaged in the store, as it is now**: the places, and the statements and records by name where a name is
+    /// left. Ask when [`Self::store_news`] tells of damage; it reads all of the log, and changes wait meanwhile. `None` for SQLite and
+    /// Postgres. A name can be secret, as a record's key is one of its owner's words.
+    ///
+    /// # Errors
+    /// The disk's.
+    #[cfg(feature = "ceg")]
+    pub async fn everything_lost(
+        &self,
+    ) -> Result<Option<crate::store::ceg::EverythingLost>, crate::store::Error> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.everything_lost().await.map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// **The signed halts that this node holds and does not apply.** Ask when records were lost. Empty for SQLite and Postgres.
+    ///
+    /// # Errors
+    /// The store's.
+    #[cfg(feature = "ceg")]
+    pub async fn halts_not_applied(
+        &self,
+    ) -> Result<Vec<crate::store::ceg::HaltNotApplied>, crate::store::Error> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.halts_not_applied().await,
+            _ => Ok(vec![]),
+        }
+    }
+
+    /// **The withdrawn rows that wait for the person's word**, because records were lost and the word to keep an own copy may be
+    /// among them. Before this device's keys are told ([`Self::set_local_device_keys`]) other persons' rows are in it too. Such a row is
+    /// given to nobody meanwhile. [`Self::own_copy_answer`] ends it.
+    /// Empty for SQLite and Postgres.
+    ///
+    /// # Errors
+    /// The store's.
+    #[cfg(feature = "ceg")]
+    pub async fn words_to_ask(
+        &self,
+    ) -> Result<Vec<crate::store::ceg::WordToAsk>, crate::federation::Error> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.words_to_ask().await,
+            _ => Ok(vec![]),
+        }
+    }
+
+    /// **Bytes that were to go and are still in a file**, each with why it waits and what ends the wait: something that this node
+    /// still holds, or may have held, may need them. It looks at every blob, so ask when [`Self::store_news`] has something in
+    /// `waiting` or says that records were lost. Empty for SQLite and Postgres.
+    ///
+    /// # Errors
+    /// The store's.
+    #[cfg(feature = "ceg")]
+    pub async fn bytes_left(
+        &self,
+    ) -> Result<Vec<crate::store::ceg::BytesLeft>, crate::federation::BlobError> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.bytes_left().await,
+            _ => Ok(vec![]),
+        }
+    }
+
+    /// **Somebody has judged that nothing needs these bytes any more**: they go now, for good. Only what is in
+    /// [`Self::bytes_left`] goes. For all else, and for SQLite and Postgres, the answer is `false` and nothing was done.
+    ///
+    /// # Errors
+    /// The store's.
+    #[cfg(feature = "ceg")]
+    pub async fn delete_bytes_left(
+        &self,
+        sha256: &[u8; 32],
+    ) -> Result<bool, crate::federation::BlobError> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => b.delete_bytes_left(sha256).await,
+            _ => Ok(false),
+        }
+    }
+
+    /// **The signals of the store**: a message when something is found lost or damaged, and before the first answer that
+    /// may be wrong. Take it at any time and as often as you like: what was sent since the open is there at once. The
+    /// store only puts messages into the queue, so a receiver that is slow, or gone, holds nothing up. `None` for SQLite
+    /// and Postgres.
+    #[cfg(feature = "ceg")]
+    pub fn store_signals(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<crate::store::ceg::Signal>> {
+        match &self.backend {
+            BackendDispatch::Ceg(b) => Some(b.signals()),
+            _ => None,
+        }
+    }
+
+    /// **Whether this store keeps the rows that are not statements of the CEG:** trace rows and the audit's entries. A
+    /// host that reads or writes them asks this once at its start. Where the answer is "no", [`Self::receive_and_persist`]
+    /// takes a trace's statement and its bytes and says that it inserted 0 rows. [`Self::keep_trace_local`],
+    /// [`Self::delete_traces_older_than`] and the audit's doors are errors, "this store keeps no ...".
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    pub fn keeps_tables(&self) -> KeptTables {
+        match &self.backend {
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(_) => KeptTables {
+                trace_rows: false,
+                audit: false,
+                detection_events: false,
+                fountain_content: false,
+            },
+            #[allow(unreachable_patterns)] // which entries there are depends on the features
+            _ => KeptTables {
+                trace_rows: true,
+                audit: cfg!(feature = "cirisaudit"),
+                detection_events: true,
+                fountain_content: true,
+            },
+        }
+    }
+
     /// Borrow the public [`BackendDispatch`] enum the Engine
     /// composes. Consumers `match` on the variant and call the
     /// concrete backend's trait methods (`FederationDirectory`,
@@ -1642,6 +2078,10 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::federation::FederationDirectory::node_key_id(b.as_ref())
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                crate::federation::FederationDirectory::node_key_id(b.as_ref())
+            }
         }
     }
 
@@ -1728,6 +2168,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.set_self_key_id(key_id),
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.set_self_key_id(key_id),
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.set_self_key_id(key_id),
         }
     }
 
@@ -1741,6 +2183,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.self_key_id(),
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.self_key_id(),
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.self_key_id(),
         }
     }
 
@@ -1754,6 +2198,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.set_admission_gate(gate),
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.set_admission_gate(gate),
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.set_admission_gate(gate),
         }
     }
 
@@ -1774,6 +2220,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.admission_gate(),
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.admission_gate(),
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.admission_gate(),
         };
         gate.map(|g| g.scoring_arc())
     }
@@ -1816,6 +2264,16 @@ impl Engine {
                 )));
             }
         }
+        #[cfg(feature = "ceg")]
+        if let BackendDispatch::Ceg(b) = &self.backend {
+            if b.has_in_its_folder(&path) {
+                return Err(KVError::InvalidArgument(format!(
+                    "encrypted_kv_shares_the_engine_database: {} is inside this Engine's own \
+                     store; an encrypted key/value store is its own file",
+                    path.display()
+                )));
+            }
+        }
         crate::host::rt::dispatch_blocking(move || XChaChaKvStore::open(&path, &passphrase)).await
     }
 
@@ -1837,6 +2295,8 @@ impl Engine {
                 .await
                 .filter(|f| !f.is_empty())
                 .map(std::path::PathBuf::from),
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(_) => None,
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(_) => None,
         }
@@ -1866,6 +2326,34 @@ impl Engine {
     /// nothing is written and nothing is minted. A failure to load the row
     /// is `KVError::Backend`.
     ///
+    /// **On the CEG store** (CIRISPersist#1389) the pairs are kept in the
+    /// engine's own store, apart for each `path`, and no file is made there. A
+    /// SQLite file at `path` is taken over by this call: every pair is copied
+    /// as it is, all are compared, the file gets a mark that no earlier
+    /// release opens, and it is emptied. The call can be cut off at any point,
+    /// and the next one goes on. The store keeps the engine's open as long as
+    /// it lives. What cannot be opened is a `KVError::Backend` whose text
+    /// begins with a name, and nothing was changed then: `sealed_file_in_use`,
+    /// `sealed_file_damaged`, `sealed_file_put_back`, `sealed_file_gone`,
+    /// `sealed_file_unread`, `sealed_store_gone`, `sealed_store_damaged`,
+    /// `sealed_store_unsure` (nobody can tell whether this path had a store:
+    /// records were lost, or both folders have moved),
+    /// `sealed_store_deleted_elsewhere` (the host has deleted it by another
+    /// path, after its folder had moved), `sealed_store_not_begun`
+    /// (the store could not be written), `sealed_move_full`, and
+    /// `sealed_move_differs` (what was copied is not what the file has). Never
+    /// an empty store in the place of one that was there, or may have been. A
+    /// host that wants to begin anew says so:
+    /// [`delete_mls_state`](Self::delete_mls_state). Deleting the file does
+    /// not do it, for the pairs are not in it any more.
+    ///
+    /// **A file can keep its pairs behind the move**: where the store's volume
+    /// does not keep syncs, and where pairs were lost in the store, so that the
+    /// file may be the last copy. What the host deletes or writes over later is
+    /// then still in that file, sealed, for whoever has the master. The log
+    /// says so at the open and at the first such change of each handle;
+    /// `delete_mls_state` is what takes the file away.
+    ///
     /// **Clean break:** replaces v49's `XChaChaKvStore::open_mls_state(path)`,
     /// which asked the hardware seed only and so could only refuse on a
     /// software host.
@@ -1882,6 +2370,83 @@ impl Engine {
     > {
         self.open_mls_state_with(path, crate::encrypted_kv::hardware_mls_state_key)
             .await
+    }
+
+    /// **Delete the store that an [`open_mls_state`](Self::open_mls_state) of
+    /// `path` would open. Its keys are gone for good**: the device is out of
+    /// the rooms that they were for until it is added again, and nothing brings
+    /// them back. The next open begins an empty store there.
+    ///
+    /// It deletes the pairs, in one commit, and the SQLite file at `path` with
+    /// what SQLite has beside it, and a link at `path` last. It needs no key, so
+    /// it is the way on where the content master is lost, the store is damaged,
+    /// or nobody can tell whether there was one (`sealed_store_unsure`). Nothing
+    /// in Persist calls it by itself.
+    ///
+    /// **The store can be one that was opened by another path**: where the
+    /// folder has moved, it is found by the way from the engine's store to it.
+    /// Then an open of each path that it had before is refused
+    /// (`sealed_store_deleted_elsewhere`) and never empty, until this is called
+    /// for that path too.
+    ///
+    /// **Stores whose records are lost**: nobody can say whose they are. If
+    /// there is one, and none is known for `path`, it is deleted with this call.
+    /// If there are several they stay, and the answer says how many
+    /// ([`MlsStateDeleted::without_record`](crate::encrypted_kv::MlsStateDeleted::without_record)),
+    /// as `News::unfinished` does.
+    ///
+    /// Nothing is changed where the file is open elsewhere
+    /// (`sealed_file_in_use`), where it has tables that are not this store's
+    /// (`sealed_file_shared`), where it cannot be looked at, or nothing says
+    /// that it is a store (`sealed_file_unread`), and where it is the engine's
+    /// own (`KVError::InvalidArgument`). A call that was cut off or could not
+    /// delete the file (`sealed_file_not_deleted`) is made again. A store that
+    /// is open at the time answers `sealed_store_deleted` from then on, on the
+    /// CEG store; on the others its calls are errors of SQLite, for the file is
+    /// zeros under it.
+    #[cfg(feature = "encrypted-kv")]
+    pub async fn delete_mls_state(
+        &self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<crate::encrypted_kv::MlsStateDeleted, crate::encrypted_kv::KVError> {
+        use crate::encrypted_kv::{delete_its_file, same_database_file, KVError, MlsStateDeleted};
+        let path = path.as_ref().to_path_buf();
+        let own = || {
+            KVError::InvalidArgument("delete_mls_state: this path is the Engine's own store".into())
+        };
+        if let Some(file) = self.sqlite_main_database_file().await {
+            if same_database_file(&file, &path) {
+                return Err(own());
+            }
+        }
+        if path.as_os_str().is_empty() || path.as_os_str() == ":memory:" {
+            return Ok(MlsStateDeleted::default());
+        }
+        #[cfg(feature = "ceg")]
+        {
+            let file = crate::store::moving::sealed::file_at(&path);
+            if crate::store::moving::sealed::is_in_memory(&path) {
+                return Ok(MlsStateDeleted::default());
+            }
+            if let Some(engines) = self.sqlite_main_database_file().await {
+                if same_database_file(&engines, &file) {
+                    return Err(own());
+                }
+            }
+            if let BackendDispatch::Ceg(b) = &self.backend {
+                if b.has_in_its_folder(&file) {
+                    return Err(own());
+                }
+                return b.delete_sealed_pairs(path).await;
+            }
+        }
+        #[cfg(not(feature = "ceg"))]
+        if path.to_string_lossy().starts_with("file:") {
+            return Err(KVError::InvalidArgument(
+                "delete_mls_state takes the path of a file, and no address".into(),
+            ));
+        }
+        crate::host::rt::dispatch_blocking(move || delete_its_file(&path)).await
     }
 
     /// [`open_mls_state`](Self::open_mls_state) over a supplied hardware
@@ -1907,9 +2472,27 @@ impl Engine {
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => b.load_or_init_content_master_row().await,
             BackendDispatch::Sqlite(b) => b.load_or_init_content_master_row().await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.load_or_init_content_master_row().await,
         }
-        .map_err(|e| KVError::Backend(format!("content master row: {e}")))?;
+        .map_err(|e| match e {
+            #[cfg(feature = "ceg")]
+            crate::federation::BlobError::ContentKeyMissing(missing) => {
+                KVError::ContentKeyMissing(missing)
+            }
+            e => KVError::Backend(format!("content master row: {e}")),
+        })?;
         let path = path.as_ref().to_path_buf();
+        // CIRISPersist#1389 — this store keeps the pairs itself. A name that
+        // is no file's gives a store for this open alone, as SQLite does.
+        #[cfg(feature = "ceg")]
+        if let BackendDispatch::Ceg(b) = &self.backend {
+            if !crate::store::moving::sealed::is_in_memory(&path) {
+                let older = b.older_masters().await;
+                let opened = b.open_sealed_pairs(path, row, Box::new(hardware), older);
+                return opened.await.map_err(|why| b.why_not_opened(why));
+            }
+        }
         // TPM + filesystem I/O off the async workers — through sqlite's
         // dispatcher (`encrypted-kv` implies `sqlite`), so it runs inline
         // rather than panicking when no tokio runtime is current (#158).
@@ -1934,6 +2517,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.delete_blob(sha256).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.delete_blob(sha256).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.delete_blob(sha256).await,
         }
     }
 
@@ -1974,6 +2559,8 @@ impl Engine {
         if let Ok(_signer) = self.composite_signer("dsar_erasure") {}
         // v63.5.0 — the bodies first: a call cut short after them is made again
         // and finds the tables still to clear.
+        #[cfg(feature = "ceg")]
+        let mut unread: Vec<String> = Vec::new();
         let bodies = match &self.backend {
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
@@ -1983,6 +2570,16 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::ask::blobs::drop_trace_bodies_of(b.as_ref(), agent_id_hash).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                // A trace whose statement is damaged counts as missing, and its body stays. That is said below, when all
+                // others are gone.
+                let drop = crate::ask::blobs::drop_trace_bodies_of(b.as_ref(), agent_id_hash);
+                let (dropped, rows) = Box::pin(b.deleting(drop)).await;
+                let rows = rows.map_err(|e| crate::store::Error::Backend(e.to_string()))?;
+                unread = rows.iter().map(|r| r.hex()).collect();
+                dropped
+            }
         }
         .map_err(|e| crate::store::Error::Backend(format!("erasing trace bodies: {e}")))?;
         tracing::info!(bodies, "an agent's trace bodies erased");
@@ -1991,6 +2588,19 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.delete_traces_for_agent_id_hash(agent_id_hash).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.delete_traces_for_agent_id_hash(agent_id_hash).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                let erased = b.delete_traces_for_agent_id_hash(agent_id_hash).await?;
+                match unread.first() {
+                    None => Ok(erased),
+                    Some(first) => Err(crate::store::Error::Backend(format!(
+                        "{}: {} held rows are damaged and cannot be read, the first is {first}. The bodies of all others are \
+                         erased. Offer the rows again and ask once more",
+                        crate::store::ceg::ERASED_BUT_FOR_DAMAGED,
+                        unread.len()
+                    ))),
+                }
+            }
         }
     }
 
@@ -2015,6 +2625,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.put_fountain_content(manifest, symbols).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.put_fountain_content(manifest, symbols).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.put_fountain_content(manifest, symbols).await,
         }
     }
 
@@ -2033,6 +2645,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.get_fountain_content(content_id, corpus_kind).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.get_fountain_content(content_id, corpus_kind).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.get_fountain_content(content_id, corpus_kind).await,
         }
     }
 
@@ -2053,6 +2667,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.list_held_fountain_content(publisher_key_id).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.list_held_fountain_content(publisher_key_id).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.list_held_fountain_content(publisher_key_id).await,
         }
     }
 
@@ -2078,6 +2694,11 @@ impl Engine {
             }
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => {
+                b.evict_fountain_content_to_tier(content_id, corpus_kind, tier)
+                    .await
+            }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
                 b.evict_fountain_content_to_tier(content_id, corpus_kind, tier)
                     .await
             }
@@ -2111,6 +2732,11 @@ impl Engine {
                 b.evict_fountain_content_hard_delete(content_id, corpus_kind)
                     .await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                b.evict_fountain_content_hard_delete(content_id, corpus_kind)
+                    .await
+            }
         }
     }
 
@@ -2133,6 +2759,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.get_installed_storage_budget(node_id).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.get_installed_storage_budget(node_id).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.get_installed_storage_budget(node_id).await,
         }
     }
 
@@ -2150,6 +2778,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.list_installed_storage_budgets().await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.list_installed_storage_budgets().await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.list_installed_storage_budgets().await,
         }
     }
 
@@ -2168,6 +2798,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.pinned_blob_bytes(media_types).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.pinned_blob_bytes(media_types).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.pinned_blob_bytes(media_types).await,
         }
     }
 
@@ -2202,6 +2834,11 @@ impl Engine {
                 b.put_aggregated_tier(manifest, symbols, agg, aggregated_at_unix_ms)
                     .await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                b.put_aggregated_tier(manifest, symbols, agg, aggregated_at_unix_ms)
+                    .await
+            }
         }
     }
 
@@ -2220,6 +2857,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.get_aggregation(aggregate_content_id).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.get_aggregation(aggregate_content_id).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.get_aggregation(aggregate_content_id).await,
         }
     }
 
@@ -2240,6 +2879,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.list_aggregations_at_level(level, limit).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.list_aggregations_at_level(level, limit).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.list_aggregations_at_level(level, limit).await,
         }
     }
 
@@ -2349,63 +2990,23 @@ impl Engine {
         Ok(crate::ask::produce::Pen { kid, iss })
     }
 
-    /// v63.1.0 -- **the rows that seat this node's key under the identity it
-    /// signs as** (`pen.iss`): the heads of that identity's self roster that
-    /// seat the key. A row signed as an identity by one of its keys reads for
-    /// that identity only where the seating is in the row's own causal past, so
-    /// a producer cites these (`refs.also.cites`). Empty where the pen is the
-    /// key's own reference (the key signs as itself, nothing to cite), or no
-    /// roster seats the key.
+    /// [`crate::ask::party::seating_cites`] of `pen`, over this engine's
+    /// directory.
     ///
     /// # Errors
-    /// The directory's read failures; never an empty answer in their place.
+    /// As there.
     #[cfg(any(feature = "postgres", feature = "sqlite"))]
     async fn seating_cites(
         &self,
         pen: &crate::ask::produce::Pen,
     ) -> Result<Vec<[u8; 32]>, crate::federation::Error> {
-        let own_key = ciris_verify_core::edition2::identity_ref(&pen.kid);
-        if own_key == pen.iss {
-            return Ok(Vec::new());
-        }
         let dir = self.federation_directory();
-        let read = crate::ask::seats::devices_of_read(dir.as_ref(), &pen.iss, false)
+        let on = crate::ask::party::seating_cites(dir.as_ref(), pen)
             .await
             .map_err(|e| {
                 crate::ask::wait_error::federation_error(e, "ask:seating_cites", "seating cites")
             })?;
-        // Only the gap that adds THIS key matters: another device's missing add
-        // holds nothing up.
-        if !read.devices.iter().any(|d| d.key == own_key) {
-            let gap = crate::ask::seats::gap_adding(dir.as_ref(), &read, &pen.iss, &own_key)
-                .await
-                .map_err(|e| {
-                    crate::ask::wait_error::federation_error(
-                        e,
-                        "ask:seating_cites",
-                        "seating cites",
-                    )
-                })?;
-            if !gap.is_empty() {
-                crate::ask::verdict_log::verdict(
-                    "seating_cites",
-                    None,
-                    "waits",
-                    "the row that adds the signing key is not complete yet",
-                    &gap,
-                );
-                return Err(crate::federation::Error::link_not_held(
-                    "ask:seating_cites",
-                    gap.iter().map(|r| r.hex()).collect::<Vec<_>>().join(","),
-                ));
-            }
-        }
-        Ok(read
-            .devices
-            .into_iter()
-            .find(|d| d.key == own_key)
-            .map(|d| d.roster_heads.into_iter().map(|h| h.0).collect())
-            .unwrap_or_default())
+        Ok(on.into_iter().map(|r| r.0).collect())
     }
 
     /// v63.1.0 -- **the pen a further voice over the held row `rid` signs
@@ -2545,6 +3146,7 @@ impl Engine {
     > {
         let directory = self.federation_directory();
         self.refuse_own_voice_on_a_minors_binding(statement).await?;
+        self.write_back(statement).await?;
         let arriving = self.arriving.mark(statement);
         let outcome = crate::federation::edition2::ingest::put_statement(
             directory.as_ref(),
@@ -2764,6 +3366,15 @@ impl Engine {
                 (None, Some(u)) => u > now_ms.saturating_add(RENEW_BEFORE_MS),
             };
             if same("identity_type") && same("attestation_evidence") && window {
+                // CIRISPersist#1389 — the record and the key's read model are two writes. Where the power went between them
+                // the record is held and nobody can look the key up. So it is finished here (`tests/own_key_cut.rs`).
+                if dir.lookup_public_key(&iref).await?.is_none() {
+                    crate::federation::edition2::projection::project_recorded_key(
+                        dir.as_ref(),
+                        &kid,
+                    )
+                    .await?;
+                }
                 return Ok(iref);
             }
         }
@@ -2881,7 +3492,18 @@ impl Engine {
             })
             .collect();
         let nonce = crate::federation::edition2::group_id::fresh_nonce()?;
-        let seat_cites = self.seating_cites(&pen).await?;
+        let mut seat_cites = self.seating_cites(&pen).await?;
+        // v63.11.0 (CIRISConstitution#335) — a listed key is a machine's in this room where the
+        // founding names its own word for it.
+        let dir = self.federation_directory();
+        for f in &founders {
+            let word = crate::ask::seats::a_machines_first_records(dir.as_ref(), &f.key).await;
+            seat_cites.extend(word.map_err(|e| {
+                crate::ask::wait_error::federation_error(e, "ask:seats", "a founder's own records")
+            })?);
+        }
+        seat_cites.sort_unstable();
+        seat_cites.dedup();
         let room = found_room(
             &pen,
             &Founding {
@@ -3626,6 +4248,10 @@ impl Engine {
         if let Some(b) = self.postgres_backend() {
             b.set_node_key_id(key_id);
         }
+        #[cfg(feature = "ceg")]
+        if let BackendDispatch::Ceg(b) = &self.backend {
+            b.set_node_key_id(key_id);
+        }
     }
 
     /// Borrow the SQLite backend Arc, if this Engine was constructed
@@ -3641,6 +4267,8 @@ impl Engine {
     pub fn sqlite_backend(&self) -> Option<&Arc<SqliteBackend>> {
         match &self.backend {
             BackendDispatch::Sqlite(b) => Some(b),
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(_) => None,
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(_) => None,
         }
@@ -3662,6 +4290,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => Some(b),
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(_) => None,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(_) => None,
         }
     }
 
@@ -3686,6 +4316,8 @@ impl Engine {
             BackendDispatch::Sqlite(b) => EngineMaintenance::Sqlite(
                 crate::maintenance::sqlite::SqliteMaintenanceBackend::new(b.conn_handle()),
             ),
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => EngineMaintenance::Ceg(b.clone()),
         }
     }
 
@@ -3765,6 +4397,16 @@ impl Engine {
                 };
                 pipeline.receive_and_persist_with(bytes, verify_mode).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(arc) => {
+                let pipeline = crate::ingest::IngestPipeline {
+                    backend: &**arc,
+                    canonicalizer: &crate::verify::PythonJsonDumpsCanonicalizer,
+                    scrubber,
+                    signer_key_id: &key_id,
+                };
+                pipeline.receive_and_persist_with(bytes, verify_mode).await
+            }
         }
     }
 
@@ -3785,6 +4427,14 @@ impl Engine {
             BackendDispatch::Postgres(arc) => crate::ingest::keep_trace_local(&**arc, trace).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(arc) => crate::ingest::keep_trace_local(&**arc, trace).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(_) => {
+                // This door has the trace rows alone, and that store keeps none: said before anything is done.
+                let _ = trace;
+                Err(crate::ingest::IngestError::Store(
+                    crate::store::ceg::CegBackend::no_traces(),
+                ))
+            }
         }
     }
 
@@ -3801,6 +4451,8 @@ impl Engine {
             BackendDispatch::Postgres(arc) => arc.blob_provenance(sha256).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(arc) => arc.blob_provenance(sha256).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(arc) => arc.blob_provenance(sha256).await,
         }
     }
 
@@ -3823,6 +4475,10 @@ impl Engine {
             }
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(arc) => {
+                community_trust_consent_for(arc.as_ref(), node_key_id).await
+            }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(arc) => {
                 community_trust_consent_for(arc.as_ref(), node_key_id).await
             }
         }
@@ -4000,6 +4656,18 @@ impl Engine {
                 )
                 .await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                crate::federation::key_grant::publish_self_occurrence_with_local_signer(
+                    b.as_ref(),
+                    local,
+                    identity_key_id,
+                    device_class,
+                    valid_until,
+                    author_signer,
+                )
+                .await
+            }
         }
     }
 
@@ -4022,6 +4690,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.minter_sentinel_resolved(),
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.minter_sentinel_resolved(),
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.minter_sentinel_resolved(),
         };
         if resolved {
             return Ok(());
@@ -4059,47 +4729,6 @@ impl Engine {
         Ok(())
     }
 
-    /// v43.0.0 (§11.6) — **the retention policy the sweep enforces.**
-    /// `Some(n)`: the sweep may evict and destroy epochs more than `n` behind
-    /// the current one; `None` (the default): retain indefinitely, the sweep
-    /// only disables. Without this on the surface a deployment could run a
-    /// sweep that was structurally unable to evict anything (C3-4).
-    #[cfg(any(feature = "postgres", feature = "sqlite"))]
-    pub async fn community_dek_set_retain_past_epochs(
-        &self,
-        community_key_id: &str,
-        retain_past_epochs: Option<u64>,
-    ) -> Result<(), crate::federation::BlobError> {
-        self.ensure_minter_sentinels_resolved().await.map_err(|e| {
-            crate::federation::BlobError::Backend(format!("V145 minter sentinel (#848): {e}"))
-        })?;
-        use crate::federation::BlobStorage as _;
-        // #848 — the policy rides this node's own pointer row.
-        let minter = self.local_derived_key_id().await.map_err(|e| {
-            crate::federation::BlobError::Backend(format!("local derived key id: {e}"))
-        })?;
-        match &self.backend {
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(arc) => {
-                arc.community_dek_set_retain_past_epochs(
-                    community_key_id,
-                    &minter,
-                    retain_past_epochs,
-                )
-                .await
-            }
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(arc) => {
-                arc.community_dek_set_retain_past_epochs(
-                    community_key_id,
-                    &minter,
-                    retain_past_epochs,
-                )
-                .await
-            }
-        }
-    }
-
     /// #832 (§12.5, I37) — **the live-stream handle**: the chunks of
     /// `stream_id` so far in `seq` order, each with the tier its row records
     /// and its plaintext size, plus the latest producer-signed STH's
@@ -4117,6 +4746,8 @@ impl Engine {
             BackendDispatch::Postgres(arc) => arc.stream_chunks(stream_id).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(arc) => arc.stream_chunks(stream_id).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(arc) => arc.stream_chunks(stream_id).await,
         }
     }
 
@@ -4523,6 +5154,8 @@ impl Engine {
             BackendDispatch::Postgres(arc) => arc.load_or_init_content_kem_identity().await?,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(arc) => arc.load_or_init_content_kem_identity().await?,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(arc) => arc.load_or_init_content_kem_identity().await?,
         };
 
         // ── RET-transport role — caller-supplied (#199), validated. ──
@@ -4580,72 +5213,6 @@ impl Engine {
             .await
     }
 
-    /// v9.1.0 (CC 1.13.3 / FSD §2.4, CIRISPersist#243) — Engine-facade for
-    /// [`BlobStorage::put_scope_blob`](crate::federation::BlobStorage::put_scope_blob):
-    /// admit one caller-pre-encrypted (XChaCha20-Poly1305) RaptorQ symbol
-    /// addressed by `(record_id, symbol_index)`. Persist never
-    /// encrypts/decrypts; it stores opaque ciphertext only. See the trait
-    /// method's doc for the first-write-wins idempotency contract and the
-    /// opaque-holder property.
-    #[cfg(any(feature = "postgres", feature = "sqlite"))]
-    pub async fn put_scope_blob(
-        &self,
-        record_id: [u8; 32],
-        symbol_index: u16,
-        nonce: [u8; 24],
-        ciphertext: Vec<u8>,
-        tag: [u8; 16],
-        group_dek_ref: crate::federation::GroupDekRef,
-    ) -> Result<(), crate::federation::BlobError> {
-        use crate::federation::BlobStorage;
-        match &self.backend {
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(arc) => {
-                arc.put_scope_blob(
-                    record_id,
-                    symbol_index,
-                    nonce,
-                    ciphertext,
-                    tag,
-                    group_dek_ref,
-                )
-                .await
-            }
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(arc) => {
-                arc.put_scope_blob(
-                    record_id,
-                    symbol_index,
-                    nonce,
-                    ciphertext,
-                    tag,
-                    group_dek_ref,
-                )
-                .await
-            }
-        }
-    }
-
-    /// v9.1.0 (FSD §2.4, CIRISPersist#243) — Engine-facade for
-    /// [`BlobStorage::get_scope_blob`](crate::federation::BlobStorage::get_scope_blob):
-    /// read one scope-blob symbol back by `(record_id, symbol_index)`, or
-    /// `None` if absent. Bumps the row's `last_accessed_at` (the LRU
-    /// signal). Bytes round-trip exactly what `put_scope_blob` admitted.
-    #[cfg(any(feature = "postgres", feature = "sqlite"))]
-    pub async fn get_scope_blob(
-        &self,
-        record_id: [u8; 32],
-        symbol_index: u16,
-    ) -> Result<Option<crate::federation::ScopeBlobSymbol>, crate::federation::BlobError> {
-        use crate::federation::BlobStorage;
-        match &self.backend {
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(arc) => arc.get_scope_blob(record_id, symbol_index).await,
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(arc) => arc.get_scope_blob(record_id, symbol_index).await,
-        }
-    }
-
     /// v2.0 (CIRISPersist#93) — borrow a per-backend
     /// [`AuditService`](crate::audit::AuditService) handle wrapping
     /// the Engine's underlying storage backend.
@@ -4675,6 +5242,8 @@ impl Engine {
             BackendDispatch::Sqlite(b) => AuditDispatch::Sqlite(Arc::new(
                 crate::audit::sqlite::SqliteAuditBackend::new(b.conn_handle()),
             )),
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => AuditDispatch::Ceg(b.clone()),
         }
     }
 
@@ -4695,6 +5264,10 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::ask::blobs::put_for_row(b.as_ref(), row, bytes).await?
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                crate::ask::blobs::put_for_row(b.as_ref(), row, bytes).await?
+            }
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::blobs::put_for_row(b.as_ref(), row, bytes).await?
@@ -4711,6 +5284,8 @@ impl Engine {
                 BackendDispatch::Sqlite(b) => {
                     crate::ask::blobs::is_tree_row(b.as_ref(), row).await?
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(b) => crate::ask::blobs::is_tree_row(b.as_ref(), row).await?,
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(b) => {
                     crate::ask::blobs::is_tree_row(b.as_ref(), row).await?
@@ -4748,13 +5323,18 @@ impl Engine {
                 BackendDispatch::Sqlite(b) => {
                     crate::ask::blobs::cut_if_withdrawn(b.as_ref(), row, &node).await
                 }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(b) => {
+                    crate::ask::blobs::cut_if_withdrawn(b.as_ref(), row, &node).await
+                }
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(b) => {
                     crate::ask::blobs::cut_if_withdrawn(b.as_ref(), row, &node).await
                 }
             }
         };
-        let cut = self.with_own_copy_keys(ask).await;
+        let cut = self.with_own_copy_keys(ask);
+        let cut = Box::pin(self.cutting(&[*row], cut)).await;
         match cut {
             Ok(false) | Err(BlobPlaneError::Waiting { .. }) => return Ok(()),
             Ok(true) => {}
@@ -4800,16 +5380,46 @@ impl Engine {
         })?;
         let now = crate::host::clock::now();
         let from = crate::ask::takedown::origin::LOCAL;
-        match &self.backend {
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(b) => {
-                crate::ask::takedown::execute(b.as_ref(), notice, &node, from, now).await
+        // In the scope that says which device keys this node holds, here and in the two
+        // doors below: whether another row that has the bytes is withdrawn is read by them.
+        self.with_own_copy_keys(async {
+            match &self.backend {
+                #[cfg(feature = "sqlite")]
+                BackendDispatch::Sqlite(b) => {
+                    Box::pin(crate::ask::takedown::execute(
+                        b.as_ref(),
+                        notice,
+                        &node,
+                        from,
+                        now,
+                    ))
+                    .await
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(b) => {
+                    let execute = Box::pin(crate::ask::takedown::execute(
+                        b.as_ref(),
+                        notice,
+                        &node,
+                        from,
+                        now,
+                    ));
+                    Box::pin(b.deleting(execute)).await.0
+                }
+                #[cfg(feature = "postgres")]
+                BackendDispatch::Postgres(b) => {
+                    Box::pin(crate::ask::takedown::execute(
+                        b.as_ref(),
+                        notice,
+                        &node,
+                        from,
+                        now,
+                    ))
+                    .await
+                }
             }
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(b) => {
-                crate::ask::takedown::execute(b.as_ref(), notice, &node, from, now).await
-            }
-        }
+        })
+        .await
     }
 
     /// v62.0.3 — **the takedown sweep**: every held takedown notice this node
@@ -4826,14 +5436,62 @@ impl Engine {
             crate::federation::Error::Backend(format!("takedown_sweep signer: {e}"))
         })?;
         let now = crate::host::clock::now();
-        match &self.backend {
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(b) => crate::ask::takedown::sweep(b.as_ref(), &node, now).await,
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(b) => {
-                crate::ask::takedown::sweep(b.as_ref(), &node, now).await
+        self.with_own_copy_keys(async {
+            match &self.backend {
+                #[cfg(feature = "sqlite")]
+                BackendDispatch::Sqlite(b) => {
+                    Box::pin(crate::ask::takedown::sweep(b.as_ref(), &node, now)).await
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(b) => {
+                    let sweep = Box::pin(crate::ask::takedown::sweep(b.as_ref(), &node, now));
+                    let swept = Box::pin(b.deleting(sweep)).await.0;
+                    // A notice that fails stops no other, and is in `skipped` (v63.9.0). Without the list
+                    // of the notices there is no sweep.
+                    let mut failed: Vec<String> = match &swept {
+                        Ok(done) => (done.skipped.iter())
+                            .filter(|(_, why)| why == crate::ask::takedown::SWEEP_FAILED)
+                            .map(|(notice, why)| format!("{why}: the notice {notice}"))
+                            .collect(),
+                        Err(e) => vec![e.to_string()],
+                    };
+                    // A purge whose record was damaged is carried out once more, for nobody knows whether it was done. No host
+                    // asks for that: it closed the purge long ago.
+                    match b.purges_to_carry_out_again().await {
+                        Err(e) => failed.push(e.to_string()),
+                        Ok(open) => {
+                            for notice in open {
+                                let done = crate::ask::takedown::finalize(b.as_ref(), &notice, now);
+                                match Box::pin(b.deleting(Box::pin(done))).await.0 {
+                                    // It rests on a row that is damaged: a peer or the host has to help.
+                                    Err(crate::federation::Error::PurgeRefused {
+                                        body, ..
+                                    }) if body.get("damaged").is_some() => {
+                                        failed.push(format!("the notice {}: {body}", notice.hex()));
+                                    }
+                                    // not settled, or it waits: the next sweep asks again
+                                    Ok(_) | Err(crate::federation::Error::PurgeRefused { .. }) => {}
+                                    Err(e) => {
+                                        failed.push(format!("the notice {}: {e}", notice.hex()))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    b.unfinished(
+                        "takedown_sweep",
+                        failed.len() as u64,
+                        failed.into_iter().next(),
+                    );
+                    swept
+                }
+                #[cfg(feature = "postgres")]
+                BackendDispatch::Postgres(b) => {
+                    Box::pin(crate::ask::takedown::sweep(b.as_ref(), &node, now)).await
+                }
             }
-        }
+        })
+        .await
     }
 
     /// v62.0.3 — **finalize** (hard-delete) an executed takedown once its
@@ -4848,6 +5506,18 @@ impl Engine {
         &self,
         notice_id: &str,
     ) -> Result<crate::ask::takedown::TakedownFinalized, crate::federation::Error> {
+        self.purge_finalize_at(notice_id, crate::host::clock::now())
+            .await
+    }
+
+    /// [`Self::purge_finalize`] at the instant `now`: a test's way past a window.
+    #[doc(hidden)]
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    pub async fn purge_finalize_at(
+        &self,
+        notice_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::ask::takedown::TakedownFinalized, crate::federation::Error> {
         let mut id = [0u8; 32];
         hex::decode_to_slice(notice_id, &mut id).map_err(|_| {
             crate::federation::Error::PurgeRefused {
@@ -4856,17 +5526,27 @@ impl Engine {
             }
         })?;
         let notice = crate::federation::edition2::names::RowId(id);
-        let now = crate::host::clock::now();
-        match &self.backend {
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(b) => {
-                crate::ask::takedown::finalize(b.as_ref(), &notice, now).await
+        self.with_own_copy_keys(async {
+            match &self.backend {
+                #[cfg(feature = "sqlite")]
+                BackendDispatch::Sqlite(b) => {
+                    Box::pin(crate::ask::takedown::finalize(b.as_ref(), &notice, now)).await
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(b) => {
+                    // Once it is judged and before anything is deleted the store writes down that the host asked:
+                    // a sweep ends only such a purge again.
+                    let end = crate::ask::takedown::finalize(b.as_ref(), &notice, now);
+                    let end = Box::pin(b.asked_to_end(&notice, end));
+                    Box::pin(b.deleting(end)).await.0
+                }
+                #[cfg(feature = "postgres")]
+                BackendDispatch::Postgres(b) => {
+                    Box::pin(crate::ask::takedown::finalize(b.as_ref(), &notice, now)).await
+                }
             }
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(b) => {
-                crate::ask::takedown::finalize(b.as_ref(), &notice, now).await
-            }
-        }
+        })
+        .await
     }
 
     /// v62.0.3 — **`purge_withheld`**: the takedown notice (row id, hex) that
@@ -4901,6 +5581,8 @@ impl Engine {
         let bytes = match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => crate::ask::blobs::bytes_of(b.as_ref(), sha256).await?,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => crate::ask::blobs::bytes_of(b.as_ref(), sha256).await?,
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => crate::ask::blobs::bytes_of(b.as_ref(), sha256).await?,
         };
@@ -4908,6 +5590,10 @@ impl Engine {
             match &self.backend {
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(b) => {
+                    crate::ask::tree_cache::touch(b.as_ref(), sha256).await?;
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(b) => {
                     crate::ask::tree_cache::touch(b.as_ref(), sha256).await?;
                 }
                 #[cfg(feature = "postgres")]
@@ -4944,6 +5630,8 @@ impl Engine {
         Ok(match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => crate::ask::tree_cache::held_bytes(b.as_ref()).await?,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => crate::ask::tree_cache::held_bytes(b.as_ref()).await?,
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => crate::ask::tree_cache::held_bytes(b.as_ref()).await?,
         })
@@ -4989,6 +5677,10 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::ask::tree_cache::evict(b.as_ref(), budget_bytes, &ask).await?
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                crate::ask::tree_cache::evict(b.as_ref(), budget_bytes, &ask).await?
+            }
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::tree_cache::evict(b.as_ref(), budget_bytes, &ask).await?
@@ -5014,7 +5706,17 @@ impl Engine {
                     b.as_ref(),
                     None,
                     sha,
-                    &node,
+                    &crate::ask::blobs::Cutting::alone(&node),
+                ))
+                .await?
+            }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                Box::pin(crate::ask::blobs::named_by_a_kept_file_or_trace_row(
+                    b.as_ref(),
+                    None,
+                    sha,
+                    &crate::ask::blobs::Cutting::alone(&node),
                 ))
                 .await?
             }
@@ -5024,7 +5726,7 @@ impl Engine {
                     b.as_ref(),
                     None,
                     sha,
-                    &node,
+                    &crate::ask::blobs::Cutting::alone(&node),
                 ))
                 .await?
             }
@@ -5223,6 +5925,10 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::ask::blobs::manifest_blob_not_held(b.as_ref(), row).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                crate::ask::blobs::manifest_blob_not_held(b.as_ref(), row).await
+            }
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::blobs::manifest_blob_not_held(b.as_ref(), row).await
@@ -5275,6 +5981,10 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::ask::blobs::put_for_build_row(b.as_ref(), row, bytes).await?
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                crate::ask::blobs::put_for_build_row(b.as_ref(), row, bytes).await?
+            }
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::blobs::put_for_build_row(b.as_ref(), row, bytes).await?
@@ -5316,6 +6026,10 @@ impl Engine {
         let out = match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => {
+                crate::ask::blobs::put_for_tree_row(b.as_ref(), row, bytes).await?
+            }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
                 crate::ask::blobs::put_for_tree_row(b.as_ref(), row, bytes).await?
             }
             #[cfg(feature = "postgres")]
@@ -5430,6 +6144,15 @@ impl Engine {
                 ))
                 .await?
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                Box::pin(crate::ask::blobs::own_manifest_here(
+                    b.as_ref(),
+                    &pen.iss,
+                    row,
+                ))
+                .await?
+            }
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 Box::pin(crate::ask::blobs::own_manifest_here(
@@ -5450,6 +6173,15 @@ impl Engine {
             let passes = match &self.backend {
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(b) => {
+                    Box::pin(crate::ask::blobs::held_bytes_are_the_manifest(
+                        b.as_ref(),
+                        row,
+                        &digest,
+                    ))
+                    .await?
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(b) => {
                     Box::pin(crate::ask::blobs::held_bytes_are_the_manifest(
                         b.as_ref(),
                         row,
@@ -5537,6 +6269,10 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::ask::tree_cache::note(b.as_ref(), sha, &row.hex(), own, size).await?;
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                crate::ask::tree_cache::note(b.as_ref(), sha, &row.hex(), own, size).await?;
+            }
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::tree_cache::note(b.as_ref(), sha, &row.hex(), own, size).await?;
@@ -5584,6 +6320,10 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::ask::file_trees::approval_standing(b.as_ref(), row).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                crate::ask::file_trees::approval_standing(b.as_ref(), row).await
+            }
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::file_trees::approval_standing(b.as_ref(), row).await
@@ -5604,6 +6344,10 @@ impl Engine {
         match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => {
+                crate::ask::file_trees::file_tree_standing(b.as_ref(), row).await
+            }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
                 crate::ask::file_trees::file_tree_standing(b.as_ref(), row).await
             }
             #[cfg(feature = "postgres")]
@@ -5631,6 +6375,10 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::ask::file_trees::file_trees_of(b.as_ref(), project, version, target).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                crate::ask::file_trees::file_trees_of(b.as_ref(), project, version, target).await
+            }
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::file_trees::file_trees_of(b.as_ref(), project, version, target).await
@@ -5651,6 +6399,8 @@ impl Engine {
         match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => crate::ask::builds::build_standing(b.as_ref(), row).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => crate::ask::builds::build_standing(b.as_ref(), row).await,
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::builds::build_standing(b.as_ref(), row).await
@@ -5674,6 +6424,10 @@ impl Engine {
         match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => {
+                crate::ask::builds::builds_of(b.as_ref(), project, version, target).await
+            }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
                 crate::ask::builds::builds_of(b.as_ref(), project, version, target).await
             }
             #[cfg(feature = "postgres")]
@@ -5703,6 +6457,8 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::ask::blobs::manifest_blobs_missing(b.as_ref()).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => crate::ask::blobs::manifest_blobs_missing(b.as_ref()).await,
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::blobs::manifest_blobs_missing(b.as_ref()).await
@@ -5728,6 +6484,8 @@ impl Engine {
         match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => crate::ask::blobs::manifest_blobs_held(b.as_ref()).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => crate::ask::blobs::manifest_blobs_held(b.as_ref()).await,
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::blobs::manifest_blobs_held(b.as_ref()).await
@@ -5749,6 +6507,8 @@ impl Engine {
         match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => crate::ask::blobs::len(b.as_ref(), sha256).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => crate::ask::blobs::len(b.as_ref(), sha256).await,
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => crate::ask::blobs::len(b.as_ref(), sha256).await,
         }
@@ -5830,6 +6590,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.clone(),
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.clone(),
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.clone(),
         }
     }
 
@@ -6029,6 +6791,10 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::ask::scoring::owner_change_in(dir.as_ref(), b.as_ref(), agent, window).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                crate::ask::scoring::owner_change_in(dir.as_ref(), b.as_ref(), agent, window).await
+            }
         }
     }
 
@@ -6077,6 +6843,10 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::ask::scoring::people_count(dir.as_ref(), b.as_ref(), agent, window).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                crate::ask::scoring::people_count(dir.as_ref(), b.as_ref(), agent, window).await
+            }
         }
     }
 
@@ -6104,6 +6874,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.trace_agents(window, scope).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.trace_agents(window, scope).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.trace_agents(window, scope).await,
         }
     }
 
@@ -6143,6 +6915,130 @@ impl Engine {
         crate::ask::party::trusted_through_of(self.federation_directory().as_ref(), key).await
     }
 
+    /// v63.7.0 (CC 3.1.3.2; CIRISPersist#1381) — **the newest content rows of
+    /// `member` in `room`**, for the row that ends their stay there: a removal
+    /// or their own resignation names
+    /// [`RoomTips::to_name`](crate::ask::party::RoomTips::to_name) in
+    /// `trusted_through`. An end that names none holds none of the member's
+    /// rows good. [`Self::trusted_through_of`] is over every room of a key, and
+    /// is the one for the end of a KEY. See
+    /// [`ask::party::room_tips_of`](crate::ask::party::room_tips_of).
+    ///
+    /// # Errors
+    /// As [`ask::party::room_tips_of`](crate::ask::party::room_tips_of).
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    pub async fn room_tips_of(
+        &self,
+        room: &str,
+        member: &crate::present::Key,
+    ) -> Result<crate::ask::party::RoomTips, crate::ask::seats::AskError> {
+        crate::ask::party::room_tips_of(self.federation_directory().as_ref(), room, member).await
+    }
+
+    /// v63.7.0 (CC 3.4) — **say whose room keys are**, for the refusal of a peer
+    /// in private rooms ([`ask::refusal_facts`](crate::ask::refusal_facts)). It
+    /// replaces everything said before for this node, and is kept in memory
+    /// alone: a host says it at each start.
+    ///
+    /// Nothing asks it yet: the door still judges a refused peer's rows as in
+    /// 63.6.0.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`](crate::federation::Error::Unsupported) for an
+    /// engine that has no node key.
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    pub fn set_refusal_facts(
+        &self,
+        facts: crate::ask::refusal_facts::RefusalFacts,
+    ) -> Result<(), crate::federation::Error> {
+        crate::ask::refusal_facts::set(&self.refusal_node()?, facts);
+        Ok(())
+    }
+
+    /// Add one room key to what [`Self::set_refusal_facts`] said; before it was
+    /// called this adds nothing.
+    ///
+    /// # Errors
+    /// As [`Self::set_refusal_facts`].
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    pub fn add_room_key(
+        &self,
+        key: &crate::present::Key,
+        of: crate::ask::refusal_facts::RoomKeyOf,
+    ) -> Result<(), crate::federation::Error> {
+        crate::ask::refusal_facts::add_room_key(&self.refusal_node()?, key.clone(), of);
+        Ok(())
+    }
+
+    /// Add one voice of the node's own person in the private room `room` (its
+    /// group id).
+    ///
+    /// # Errors
+    /// As [`Self::set_refusal_facts`].
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    pub fn add_voice(
+        &self,
+        room: &str,
+        voice: &crate::present::Key,
+    ) -> Result<(), crate::federation::Error> {
+        crate::ask::refusal_facts::add_voice(&self.refusal_node()?, room.to_owned(), voice.clone());
+        Ok(())
+    }
+
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    fn refusal_node(&self) -> Result<String, crate::federation::Error> {
+        self.federation_directory()
+            .node_key_id()
+            .ok_or(crate::federation::Error::Unsupported {
+                method: "set_refusal_facts",
+            })
+    }
+
+    /// v63.7.0 (CC 3.1.3.2; CIRISPersist#1381) — **the held content rows that are
+    /// not in their room's content**, by group id, each with why and whether
+    /// this node came to hold it only after the author's stay ended. A room
+    /// where nobody left or was removed costs one look and is not listed.
+    ///
+    /// Not to hide rows by yet: `membership:keeps` rows are not read before the
+    /// Kernel counts them, and an end that names no tip holds none of the
+    /// member's rows good. See
+    /// [`ask::seats::room_content`](crate::ask::seats::room_content).
+    ///
+    /// # Errors
+    /// As [`ask::seats::room_content::rooms_out`](crate::ask::seats::room_content::rooms_out).
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    pub async fn rooms_content_out(
+        &self,
+    ) -> Result<
+        std::collections::BTreeMap<String, crate::ask::seats::room_content::RoomOut>,
+        crate::ask::seats::AskError,
+    > {
+        Box::pin(crate::ask::seats::room_content::rooms_out(
+            self.federation_directory().as_ref(),
+        ))
+        .await
+    }
+
+    /// v63.7.0 (CIRISPersist#1381) — [`Self::room_tips_of`] over the rows this
+    /// node held before it held `end`: for the `membership:keeps` rows of a stay
+    /// that ended earlier, so that nothing the member signed afterwards is
+    /// vouched for. `None`: this node holds the member's rows only since the end
+    /// and cannot tell which came before. See
+    /// [`ask::party::room_tips_before`](crate::ask::party::room_tips_before).
+    ///
+    /// # Errors
+    /// As [`ask::party::room_tips_before`](crate::ask::party::room_tips_before).
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    pub async fn room_tips_before(
+        &self,
+        room: &str,
+        member: &crate::present::Key,
+        end: &crate::federation::edition2::names::RowId,
+    ) -> Result<Option<crate::ask::party::RoomTips>, crate::ask::seats::AskError> {
+        crate::ask::party::room_tips_before(self.federation_directory().as_ref(), room, member, end)
+            .await
+    }
+
     /// **The next step of taking `target` off `person`'s device list**
     /// (CC 3.3.6.4), drafted for `device` to sign, at this node's clock: the
     /// request, the waiting row, how long the day still runs, the landing, or
@@ -6159,7 +7055,9 @@ impl Engine {
     /// ([`Self::trusted_through_of`]), which is right only where nobody else
     /// used the device; the app shows the list and lets the person take rows
     /// out. A binding the person does not keep is ended first
-    /// (`revoke_owner_binding`). See
+    /// (`claim_withdraw` for one kept at `self`, else `revoke_owner_binding`). The
+    /// device's key in a private room is taken off there, by
+    /// [`Self::room_key_removal_next`]. See
     /// [`ask::seats::device_removal_next`](crate::ask::seats::device_removal_next).
     ///
     /// # Errors
@@ -6182,6 +7080,42 @@ impl Engine {
             person,
             target,
             device,
+            &trusted,
+            crate::host::clock::now().timestamp_millis(),
+        )
+        .await
+    }
+
+    /// v63.8.0 — **the next step of taking the room key `target` off the list
+    /// of `voice` in the private room `room`** (CC 3.1.3.2), drafted for `by`,
+    /// another room key of that voice, at this node's clock. A removal from the
+    /// person's list ([`Self::device_removal_next`]) ends nothing in a private
+    /// room, so a host asks this too, once for each such room the device had a
+    /// key in. `trusted` as there. See
+    /// [`ask::seats::room_key_removal_next`](crate::ask::seats::room_key_removal_next).
+    ///
+    /// # Errors
+    /// As [`ask::seats::room_key_removal_next`](crate::ask::seats::room_key_removal_next).
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    pub async fn room_key_removal_next(
+        &self,
+        room: (crate::ask::produce::GroupKind, &str),
+        voice: &crate::present::Key,
+        target: &crate::present::Key,
+        by: &crate::ask::produce::Pen,
+        trusted: Option<&[crate::federation::edition2::names::RowId]>,
+    ) -> Result<crate::ask::seats::RemovalStep, crate::ask::seats::AskError> {
+        let dir = self.federation_directory();
+        let trusted = match trusted {
+            Some(t) => t.to_vec(),
+            None => crate::ask::party::trusted_through_of(dir.as_ref(), target).await?,
+        };
+        crate::ask::seats::room_key_removal_next(
+            dir.as_ref(),
+            room,
+            voice,
+            target,
+            by,
             &trusted,
             crate::host::clock::now().timestamp_millis(),
         )
@@ -6311,6 +7245,7 @@ impl Engine {
         // (`withdrawn_content::descend_at_admission`), whichever of the
         // withdrawal and its target arrived first; here under this Engine's
         // bytes plane.
+        self.write_back(statement).await?;
         let arriving = self.arriving.mark(statement);
         let directory = self.federation_directory();
         let out = self
@@ -6353,6 +7288,7 @@ impl Engine {
         crate::federation::edition2::ingest::ReplicatedStatementOutcome,
         crate::federation::Error,
     > {
+        self.write_back(statement).await?;
         let arriving = self.arriving.mark(statement);
         let directory = self.federation_directory();
         let out = self
@@ -6416,6 +7352,15 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::ask::disclosures::statement_for_peer(b.as_ref(), peer, row).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                // This door asks no gate for a bare statement, and some rows say all in it. After a loss a withdrawn one may
+                // have to stay until its person says so; it is given to nobody meanwhile.
+                if b.is_withheld_for_a_word(row).await? {
+                    return Ok(None);
+                }
+                crate::ask::disclosures::statement_for_peer(b.as_ref(), peer, row).await
+            }
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::disclosures::statement_for_peer(b.as_ref(), peer, row).await
@@ -6477,6 +7422,15 @@ impl Engine {
                 )
                 .await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                crate::ask::disclosures::statement_for_peer_by_statement(
+                    b.as_ref(),
+                    statement_id,
+                    peer,
+                )
+                .await
+            }
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::disclosures::statement_for_peer_by_statement(
@@ -6518,6 +7472,11 @@ impl Engine {
                 crate::ask::disclosures::disclosures_wanted_since(b.as_ref(), me, cursor, limit)
                     .await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                crate::ask::disclosures::disclosures_wanted_since(b.as_ref(), me, cursor, limit)
+                    .await
+            }
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::disclosures::disclosures_wanted_since(b.as_ref(), me, cursor, limit)
@@ -6545,6 +7504,7 @@ impl Engine {
         crate::federation::edition2::ingest::ReplicatedStatementOutcome,
         crate::federation::Error,
     > {
+        self.write_back(statement).await?;
         let arriving = self.arriving.mark(statement);
         let directory = self.federation_directory();
         let out = self
@@ -6873,6 +7833,7 @@ impl Engine {
         // v62: the statement door (`ask::admit`), through `ingest::put_statement`.
         let directory = self.federation_directory();
         self.refuse_own_voice_on_a_minors_binding(statement).await?;
+        self.write_back(statement).await?;
         let arriving = self.arriving.mark(statement);
         let out = crate::federation::edition2::ingest::put_statement(
             directory.as_ref(),
@@ -6889,6 +7850,18 @@ impl Engine {
         )
         .await;
         Ok(out)
+    }
+
+    /// CIRISPersist#1389 — a statement that the CEG store holds with a damaged text is no new arrival: its text is
+    /// written back before the door judges it. Another store holds what it was given and tells of no damage.
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    async fn write_back(&self, statement: &[u8]) -> Result<(), crate::federation::Error> {
+        let _ = statement;
+        #[cfg(feature = "ceg")]
+        if let BackendDispatch::Ceg(b) = &self.backend {
+            Box::pin(b.write_back(statement)).await?;
+        }
+        Ok(())
     }
 
     /// v62.8.0 — **what an admission does once the statement is held**, in
@@ -6909,7 +7882,8 @@ impl Engine {
     ///    nothing and drains nothing.
     /// 2. **Match by signing key only.** A landed row makes provable the
     ///    statements SIGNED BY the key it proves: a key record's recorded key,
-    ///    an occurrence's `occurrence_key_id`. A waiting statement is matched
+    ///    an occurrence's `occurrence_key_id`, and for an agent's record or its
+    ///    owner's binding the agent's further keys. A waiting statement is matched
     ///    on its signing key alone, never on its issuer. The chain follows:
     ///    a re-run entry that is itself a key record or an occurrence adds the
     ///    keys it proves, so a person's record landing last re-runs the
@@ -6980,12 +7954,32 @@ impl Engine {
         if !own_proven {
             return;
         }
-        let landed = crate::ask::admit::keys_proved_by(statement);
+        let landed = Self::keys_settled_by(directory.as_ref(), statement).await;
         if landed.is_empty() {
             return;
         }
-        self.drain_awaiting(landed.into_iter().collect(), None)
-            .await;
+        self.drain_awaiting(landed, None).await;
+    }
+
+    /// The keys whose waiting statements a proven `statement` can settle: the
+    /// key it proves and, where it is an agent's record or its owner's binding
+    /// (v63.8.0), the agent's further keys. A failed read of those is logged,
+    /// and the statements wait for the next landing or the boot sweep.
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    async fn keys_settled_by(
+        directory: &dyn crate::federation::FederationDirectory,
+        statement: &[u8],
+    ) -> std::collections::BTreeSet<[u8; 32]> {
+        let mut keys: std::collections::BTreeSet<_> = crate::ask::admit::keys_proved_by(statement)
+            .into_iter()
+            .collect();
+        match crate::ask::agent_keys::keys_settled_by(directory, statement).await {
+            Ok(more) => keys.extend(more),
+            Err(e) => {
+                tracing::warn!(error = %e, "an agent's further keys could not be read: what they signed waits");
+            }
+        }
+        keys
     }
 
     /// Run the steps of each waiting statement signed by a key in `keys` (of
@@ -7032,7 +8026,7 @@ impl Engine {
                     .await;
                 queue().done(a.seq);
                 drop(arriving);
-                keys.extend(crate::ask::admit::keys_proved_by(&a.statement));
+                keys.extend(Self::keys_settled_by(directory.as_ref(), &a.statement).await);
                 progressed = true;
             }
             if !progressed {
@@ -7184,6 +8178,8 @@ impl Engine {
         let projected = match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => cg::project_grant_row(b.as_ref(), &row).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => cg::project_grant_row(b.as_ref(), &row).await,
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => cg::project_grant_row(b.as_ref(), &row).await,
         };
@@ -7204,7 +8200,8 @@ impl Engine {
             None => cg::late_list_of_target(directory.as_ref(), &p).await,
         };
         if let Some((device, person)) = late {
-            self.after_late_list(&device, &person).await;
+            // Rare, and the largest future on the admission path: on the heap.
+            Box::pin(self.after_late_list(&device, &person)).await;
         }
         let Some(cohort) = cg::cohort_touched(&p) else {
             return;
@@ -7230,14 +8227,10 @@ impl Engine {
         // Ask first, with one person read: does the list now really hold
         // this key for this person? A row that does not complete that (a
         // stranger's occurrence naming a busy device) reads nothing more.
-        let said = crate::ask::seats::person_of_key(
-            directory.as_ref(),
-            &device.to_owned(),
-            crate::ask::seats::Reader::Everyone,
-        )
-        .await;
+        let device_key = device.to_owned();
+        let said = crate::ask::seats::person_of_own_key(directory.as_ref(), &device_key).await;
         match said {
-            Ok(Some(ref found)) if found == person => {}
+            Ok(Some((ref found, _))) if found == person => {}
             Ok(_) => return,
             Err(e) => {
                 // The list answered that it waits on a row (or failed): the
@@ -7266,6 +8259,8 @@ impl Engine {
             let projected = match &self.backend {
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(b) => cg::project_grant_row(b.as_ref(), row).await,
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(b) => cg::project_grant_row(b.as_ref(), row).await,
                 #[cfg(feature = "postgres")]
                 BackendDispatch::Postgres(b) => cg::project_grant_row(b.as_ref(), row).await,
             };
@@ -7299,16 +8294,26 @@ impl Engine {
             let mut rows = vec![*row];
             rows.extend(w.refs.iter().filter(|n| n.role == "target").map(|n| n.row));
             for r in &rows {
-                let cut = match &self.backend {
-                    #[cfg(feature = "sqlite")]
-                    BackendDispatch::Sqlite(b) => {
-                        crate::ask::disclosures::cut_if_withdrawn(b.as_ref(), r, &node, at).await
-                    }
-                    #[cfg(feature = "postgres")]
-                    BackendDispatch::Postgres(b) => {
-                        crate::ask::disclosures::cut_if_withdrawn(b.as_ref(), r, &node, at).await
+                let cut = async {
+                    match &self.backend {
+                        #[cfg(feature = "sqlite")]
+                        BackendDispatch::Sqlite(b) => {
+                            crate::ask::disclosures::cut_if_withdrawn(b.as_ref(), r, &node, at)
+                                .await
+                        }
+                        #[cfg(feature = "ceg")]
+                        BackendDispatch::Ceg(b) => {
+                            crate::ask::disclosures::cut_if_withdrawn(b.as_ref(), r, &node, at)
+                                .await
+                        }
+                        #[cfg(feature = "postgres")]
+                        BackendDispatch::Postgres(b) => {
+                            crate::ask::disclosures::cut_if_withdrawn(b.as_ref(), r, &node, at)
+                                .await
+                        }
                     }
                 };
+                let cut = Box::pin(self.cutting(&rows, cut)).await;
                 if let Err(e) = cut {
                     tracing::warn!(error = %e, "cutting a withdrawn row's disclosures again failed");
                 }
@@ -7336,6 +8341,8 @@ impl Engine {
         let report = match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => cg::regrant(b.as_ref(), cohort).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => cg::regrant(b.as_ref(), cohort).await,
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => cg::regrant(b.as_ref(), cohort).await,
         }?;
@@ -7363,6 +8370,8 @@ impl Engine {
         let report = match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => cg::regrant_to(b.as_ref(), &key).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => cg::regrant_to(b.as_ref(), &key).await,
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => cg::regrant_to(b.as_ref(), &key).await,
         }?;
@@ -7421,21 +8430,17 @@ impl Engine {
         let now_ms = u64::try_from(crate::host::clock::now().timestamp_millis()).unwrap_or(0);
         // This node signs as a key of a voice (a device of a person) or as its
         // own identity (an agent, a server node: no person names its key, and
-        // nothing is cited). A device's grant cites its OWN voice's roster
-        // heads, so the key's seating is in the row's causal past.
+        // nothing is cited but, by an agent's further key, the row that adds
+        // it). A device's grant cites its OWN voice's roster heads, so the
+        // key's seating is in the row's causal past.
         let signer_roster: Vec<crate::federation::edition2::names::RowId> =
-            match crate::ask::seats::person_of_key(
-                directory.as_ref(),
-                &own_key,
-                crate::ask::seats::Reader::Everyone,
-            )
-            .await
-            {
-                Ok(Some(person)) => {
-                    let read = match crate::ask::seats::devices_of_read(
+            match crate::ask::seats::person_of_own_key(directory.as_ref(), &own_key).await {
+                Ok(Some((person, room))) => {
+                    let read = match crate::ask::seats::devices_of_read_in(
                         directory.as_ref(),
                         &person,
                         false,
+                        room.as_deref(),
                     )
                     .await
                     {
@@ -7494,7 +8499,16 @@ impl Engine {
                         }
                     }
                 }
-                _ => Vec::new(),
+                _ => match self.seating_cites(&pen).await {
+                    Ok(on) => on
+                        .into_iter()
+                        .map(crate::federation::edition2::names::RowId)
+                        .collect(),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "content grants are not emitted: the signing key's place cannot be read");
+                        return;
+                    }
+                },
             };
         // The roster heads the grants cite carry the held answers their rows
         // stand on, so a device added by another device's assent is landed in
@@ -7515,20 +8529,23 @@ impl Engine {
                             .ok(),
                         None => None,
                     };
-                    match heads.and_then(|h| h.heads.first().copied()) {
-                        Some(h) => Some(h.0),
-                        None => {
+                    // Every head: the roster they give together seats whoever
+                    // was admitted at the same moment as another.
+                    match heads.map(|h| h.heads.iter().map(|r| r.0).collect::<Vec<_>>()) {
+                        Some(h) if !h.is_empty() => Some(h),
+                        _ => {
                             tracing::warn!(family = %f, "no roster head: content grant not emitted");
                             continue;
                         }
                     }
                 }
             };
-            let placement = match (&g.cohort, head.as_ref()) {
-                (Cohort::Family(f), Some(h)) => GrantAt::Room {
+            let placement = match (&g.cohort, head.as_deref()) {
+                (Cohort::Family(f), Some([h, further @ ..])) => GrantAt::Room {
                     kind: GroupKind::Family,
                     id: f,
                     head: h,
+                    further_heads: further,
                 },
                 _ => GrantAt::SelfScope,
             };
@@ -7606,6 +8623,14 @@ impl Engine {
                 crate::ask::content_grants::keep_sealed(b.as_ref(), &me, presenter, row, items)
                     .await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                let kept =
+                    crate::ask::content_grants::keep_sealed(b.as_ref(), &me, presenter, row, items)
+                        .await?;
+                b.note_not_opened(&kept).await;
+                Ok(kept)
+            }
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::content_grants::keep_sealed(b.as_ref(), &me, presenter, row, items)
@@ -7633,6 +8658,10 @@ impl Engine {
         let kept = match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => {
+                crate::ask::disclosures::keep(b.as_ref(), statement, presenter).await
+            }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
                 crate::ask::disclosures::keep(b.as_ref(), statement, presenter).await
             }
             #[cfg(feature = "postgres")]
@@ -7663,6 +8692,10 @@ impl Engine {
                     BackendDispatch::Sqlite(b) => {
                         crate::ask::content_grants::grant_row(b.as_ref(), &row, !sealed_now).await
                     }
+                    #[cfg(feature = "ceg")]
+                    BackendDispatch::Ceg(b) => {
+                        crate::ask::content_grants::grant_row(b.as_ref(), &row, !sealed_now).await
+                    }
                     #[cfg(feature = "postgres")]
                     BackendDispatch::Postgres(b) => {
                         crate::ask::content_grants::grant_row(b.as_ref(), &row, !sealed_now).await
@@ -7685,9 +8718,8 @@ impl Engine {
     async fn cut_disclosures_of_withdrawn(&self, statement: &[u8]) -> SweepTally {
         let mut tally = SweepTally::default();
         for attempt in 1..=CUT_ATTEMPTS {
-            tally = self
-                .with_own_copy_keys(self.cut_disclosures_of_withdrawn_inner(statement))
-                .await;
+            let cut = self.with_own_copy_keys(self.cut_disclosures_of_withdrawn_inner(statement));
+            tally = Box::pin(self.cutting(&withdrawal_and_targets(statement), cut)).await;
             if tally.failed == 0 {
                 break;
             }
@@ -7724,6 +8756,10 @@ impl Engine {
             let cut = match &self.backend {
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(b) => {
+                    crate::ask::disclosures::cut_if_withdrawn(b.as_ref(), row, &node, at).await
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(b) => {
                     crate::ask::disclosures::cut_if_withdrawn(b.as_ref(), row, &node, at).await
                 }
                 #[cfg(feature = "postgres")]
@@ -7766,17 +8802,55 @@ impl Engine {
     /// Directory errors listing the rows.
     #[cfg(any(feature = "postgres", feature = "sqlite"))]
     pub async fn withdrawal_sweep(&self) -> Result<WithdrawalSweep, crate::federation::Error> {
+        #[cfg(feature = "ceg")]
+        if let BackendDispatch::Ceg(b) = &self.backend {
+            let sweep = Box::pin(self.withdrawals_carried_out());
+            let (swept, damaged) = Box::pin(b.deleting(sweep)).await;
+            let (mut out, mut first) = swept?;
+            // A held row that is damaged counts as missing: a withdrawal, or the row that one withdraws. It is counted, and
+            // named by its id.
+            for row in damaged? {
+                let why = format!("the held row {} is damaged and cannot be read", row.hex());
+                tracing::warn!(why, "withdrawal sweep: a row was passed over");
+                first.get_or_insert(why);
+                out.failed += 1;
+            }
+            b.unfinished("withdrawal_sweep", out.failed, first);
+            return Ok(out);
+        }
+        Ok(Box::pin(self.withdrawals_carried_out()).await?.0)
+    }
+
+    /// [`Self::withdrawal_sweep`], with the first failure in words.
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    async fn withdrawals_carried_out(
+        &self,
+    ) -> Result<(WithdrawalSweep, Option<String>), crate::federation::Error> {
         use crate::federation::edition2::index_reads::RowSelector;
         let directory = self.federation_directory();
         let ids = crate::ask::rows::select(directory.as_ref(), &RowSelector::Targeting)
             .await
             .map_err(|e| crate::federation::Error::Backend(format!("withdrawal_sweep: {e}")))?;
         let mut out = WithdrawalSweep::default();
+        let mut first: Option<String> = None;
+        #[cfg(feature = "ceg")]
+        let cuts = match &self.backend {
+            BackendDispatch::Ceg(b) => match b.cuts_to_do().await {
+                Ok(cuts) => Some(cuts),
+                Err(e) => {
+                    first = Some(e.to_string());
+                    out.failed += 1;
+                    None
+                }
+            },
+            _ => None,
+        };
         let mut settled = std::collections::BTreeSet::new();
         for id in ids {
             let loaded = match crate::ask::rows::load_row(directory.as_ref(), &id).await {
                 Ok(l) => l,
                 Err(e) => {
+                    first.get_or_insert_with(|| e.to_string());
                     tracing::warn!(error = %e, row = %hex::encode(id.0), "withdrawal sweep: a row could not be read");
                     out.failed += 1;
                     continue;
@@ -7803,6 +8877,7 @@ impl Engine {
                             }
                             Ok(false) => {}
                             Err(e) => {
+                                first.get_or_insert_with(|| e.to_string());
                                 tracing::warn!(error = %e, row = %hex::encode(id.0), "withdrawal sweep: a withdrawal's signature could not be read");
                                 out.failed += 1;
                                 continue;
@@ -7857,6 +8932,7 @@ impl Engine {
                                     out.waiting += 1;
                                 }
                                 Err(e) => {
+                                    first.get_or_insert_with(|| e.to_string());
                                     tracing::warn!(error = %e, row = %hex::encode(id.0), "withdrawal sweep: a withdrawn row could not be looked up");
                                     out.failed += 1;
                                 }
@@ -7865,6 +8941,7 @@ impl Engine {
                     }
                 }
                 Err(e) => {
+                    first.get_or_insert_with(|| e.to_string());
                     tracing::warn!(error = %e, row = %hex::encode(id.0), "withdrawal sweep: a withdrawal's statement could not be read");
                     out.failed += 1;
                 }
@@ -7888,12 +8965,28 @@ impl Engine {
                 }
             }
             Err(e) => {
+                first.get_or_insert_with(|| e.to_string());
                 tracing::warn!(error = %e, "withdrawal sweep: the own-copy reading failed");
                 out.failed += 1;
             }
         }
         out.settled = settled.len() as u64;
-        Ok(out)
+        #[cfg(feature = "ceg")]
+        if let BackendDispatch::Ceg(b) = &self.backend {
+            // A header can say "final" before its bytes are gone, and has a note until they are. The note goes when
+            // it was there when this began and its own withdrawal was settled now. Any other stays and is told.
+            if let Some(cuts) = cuts.filter(|c| !c.is_empty()) {
+                let is_done = |act: Option<_>| act.is_some_and(|act| settled.contains(&act));
+                let done = cuts.into_iter().filter(|(_, act)| is_done(*act));
+                let done = done.map(|(notice, _)| notice).collect();
+                // Where this cannot be written, as on a full disk, the notes stay and the store's news tell of it.
+                // The next sweep settles the same withdrawals again and takes them away.
+                if let Err(e) = b.cuts_are_done(done).await {
+                    tracing::warn!(error = %e, "withdrawal sweep: what was carried out could not be noted");
+                }
+            }
+        }
+        Ok((out, first))
     }
 
     /// v62.0.3 (CC 2.6.1.10) — row `row`'s disclosures for `peer` (a node
@@ -7937,6 +9030,8 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::ask::disclosures::fetch(b.as_ref(), peer, row).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => crate::ask::disclosures::fetch(b.as_ref(), peer, row).await,
             #[cfg(feature = "postgres")]
             BackendDispatch::Postgres(b) => {
                 crate::ask::disclosures::fetch(b.as_ref(), peer, row).await
@@ -7979,16 +9074,23 @@ impl Engine {
         row: &crate::federation::edition2::names::RowId,
     ) -> Result<Option<ciris_verify_core::cde::Value>, crate::ask::disclosures::DisclosureError>
     {
-        match &self.backend {
-            #[cfg(feature = "sqlite")]
-            BackendDispatch::Sqlite(b) => {
-                crate::ask::disclosures::payload_opened(b.as_ref(), row).await
+        let read = async {
+            match &self.backend {
+                #[cfg(feature = "sqlite")]
+                BackendDispatch::Sqlite(b) => {
+                    crate::ask::disclosures::payload_opened(b.as_ref(), row).await
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(b) => {
+                    crate::ask::disclosures::payload_opened(b.as_ref(), row).await
+                }
+                #[cfg(feature = "postgres")]
+                BackendDispatch::Postgres(b) => {
+                    crate::ask::disclosures::payload_opened(b.as_ref(), row).await
+                }
             }
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(b) => {
-                crate::ask::disclosures::payload_opened(b.as_ref(), row).await
-            }
-        }
+        };
+        Self::own_reading(read).await
     }
 
     /// v62.0.3 (CC 2.6.1.10) — keep a disclosure set `presenter` (a peer
@@ -8013,6 +9115,10 @@ impl Engine {
         match &self.backend {
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => {
+                crate::ask::disclosures::keep_set(b.as_ref(), row, set, p).await
+            }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
                 crate::ask::disclosures::keep_set(b.as_ref(), row, set, p).await
             }
             #[cfg(feature = "postgres")]
@@ -8082,9 +9188,8 @@ impl Engine {
     async fn cut_retracted_file_bytes(&self, statement: &[u8]) -> SweepTally {
         let mut tally = SweepTally::default();
         for attempt in 1..=CUT_ATTEMPTS {
-            tally = self
-                .with_own_copy_keys(self.cut_retracted_file_bytes_inner(statement))
-                .await;
+            let cut = self.with_own_copy_keys(self.cut_retracted_file_bytes_inner(statement));
+            tally = Box::pin(self.cutting(&withdrawal_and_targets(statement), cut)).await;
             if tally.failed == 0 {
                 break;
             }
@@ -8095,6 +9200,27 @@ impl Engine {
             );
         }
         tally
+    }
+
+    /// `cut` deletes what was withdrawn. On the CEG store nothing goes while a row that bears on it is damaged. `about`: the
+    /// withdrawn rows, and the withdrawal where it is known. Every call of a `cut_if_withdrawn` is made within this.
+    #[cfg(any(feature = "postgres", feature = "sqlite"))]
+    pub(crate) async fn cutting<T>(
+        &self,
+        about: &[crate::federation::edition2::names::RowId],
+        cut: impl std::future::Future<Output = T>,
+    ) -> T {
+        match &self.backend {
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                let about = about.iter().copied().collect();
+                Box::pin(b.cutting(about, Box::pin(cut))).await
+            }
+            _ => {
+                let _ = about;
+                cut.await
+            }
+        }
     }
 
     #[cfg(any(feature = "postgres", feature = "sqlite"))]
@@ -8119,6 +9245,10 @@ impl Engine {
             let cut = match &self.backend {
                 #[cfg(feature = "sqlite")]
                 BackendDispatch::Sqlite(b) => {
+                    crate::ask::blobs::cut_if_withdrawn(b.as_ref(), &n.row, &node).await
+                }
+                #[cfg(feature = "ceg")]
+                BackendDispatch::Ceg(b) => {
                     crate::ask::blobs::cut_if_withdrawn(b.as_ref(), &n.row, &node).await
                 }
                 #[cfg(feature = "postgres")]
@@ -9072,6 +10202,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.clone(),
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.clone(),
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.clone(),
         }
     }
 
@@ -9179,6 +10311,8 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::retention::sqlite::storage_summary_sqlite_with(b, true).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.storage_summary_with_table_bytes().await,
             #[allow(unreachable_patterns)]
             _ => Err(crate::retention::RetentionError::Backend(
                 "storage_summary_with_table_bytes: unsupported backend".into(),
@@ -9215,6 +10349,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => crate::retention::postgres::storage_summary_pg(b).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => crate::retention::sqlite::storage_summary_sqlite(b).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.storage_summary().await,
         }
     }
 
@@ -9236,6 +10372,8 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::maintenance::sqlite::store_space(b).await.map(Some)
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.store_space().await.map(Some),
         }
     }
 
@@ -9266,6 +10404,11 @@ impl Engine {
                     b, cutoff, max_rows,
                 )
                 .await
+            }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                b.prune_announced_peers_not_seen_since(cutoff, max_rows)
+                    .await
             }
             #[allow(unreachable_patterns)]
             _ => Err(crate::retention::RetentionError::Backend(
@@ -9301,6 +10444,11 @@ impl Engine {
                     b, cutoff, max_rows,
                 )
                 .await
+            }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => {
+                b.prune_transport_destinations_not_seen_since(cutoff, max_rows)
+                    .await
             }
             #[allow(unreachable_patterns)]
             _ => Err(crate::retention::RetentionError::Backend(
@@ -9342,6 +10490,8 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::retention::sqlite::delete_traces_older_than_sqlite(b, ts, max_rows).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.delete_traces_older_than(ts, max_rows).await,
         }
     }
 
@@ -9397,6 +10547,8 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::retention::sqlite::archive_audit_range_sqlite(b, from_ts, to_ts).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.archive_audit_range(from_ts, to_ts).await,
         }
     }
 
@@ -9422,6 +10574,8 @@ impl Engine {
             BackendDispatch::Sqlite(b) => {
                 crate::retention::sqlite::lookup_audit_archive_sqlite(b, archive_id).await
             }
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.lookup_audit_archive(archive_id).await,
         }
     }
 
@@ -9445,6 +10599,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.get_detection_events(filter).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.get_detection_events(filter).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.get_detection_events(filter).await,
         }
     }
 
@@ -9472,6 +10628,8 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.get_edge_detection_events(filter).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.get_edge_detection_events(filter).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.get_edge_detection_events(filter).await,
         }
     }
 
@@ -9515,8 +10673,23 @@ impl Engine {
             BackendDispatch::Postgres(b) => b.list_attestations(filter, cursor, limit, scope).await,
             #[cfg(feature = "sqlite")]
             BackendDispatch::Sqlite(b) => b.list_attestations(filter, cursor, limit, scope).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => b.list_attestations(filter, cursor, limit, scope).await,
         }
     }
+}
+
+/// Which rows a store keeps that are not statements of the CEG ([`Engine::keeps_tables`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeptTables {
+    /// The trace rows that the reads for a lens are made of (`trace_events`, `trace_llm_calls`).
+    pub trace_rows: bool,
+    /// The audit's entries.
+    pub audit: bool,
+    /// The two tables that detection events are read from. The signed `detection:` rows are statements and are kept.
+    pub detection_events: bool,
+    /// Fountain content, its aggregation tiers, and the storage budgets of nodes.
+    pub fountain_content: bool,
 }
 
 /// v2.0 (CIRISPersist#93) — per-backend
@@ -9539,6 +10712,9 @@ pub enum AuditDispatch {
     /// [`SqliteAuditBackend`](crate::audit::sqlite::SqliteAuditBackend).
     #[cfg(feature = "sqlite")]
     Sqlite(Arc<crate::audit::sqlite::SqliteAuditBackend>),
+    /// CIRISPersist#1389 — the CEG store's backend, which is the handle itself.
+    #[cfg(feature = "ceg")]
+    Ceg(Arc<crate::store::ceg::CegBackend>),
 }
 
 /// v1.2.0 (CIRISPersist#48) — per-backend
@@ -9556,6 +10732,9 @@ pub enum EngineMaintenance {
     /// SQLite-backed maintenance handle.
     #[cfg(feature = "sqlite")]
     Sqlite(crate::maintenance::sqlite::SqliteMaintenanceBackend),
+    /// CIRISPersist#1389 — the CEG store's backend, which is the handle itself.
+    #[cfg(feature = "ceg")]
+    Ceg(Arc<crate::store::ceg::CegBackend>),
 }
 
 /// Build the backend dispatch for an `Engine` from a DSN string: connect,
@@ -9578,6 +10757,11 @@ async fn build_backend(
     #[cfg_attr(not(feature = "sqlite"), allow(unused_variables))]
     host: crate::store::HostStoreProfile,
 ) -> Result<BackendDispatch, EngineError> {
+    // CIRISPersist#1389 — tests only: an SQLite address opens the CEG store.
+    #[cfg(feature = "ceg-under-test")]
+    let written = dsn;
+    #[cfg(feature = "ceg-under-test")]
+    let dsn = &*crate::store::ceg::under_test::address(dsn);
     if dsn.starts_with("postgresql://") || dsn.starts_with("postgres://") {
         #[cfg(feature = "postgres")]
         {
@@ -9621,6 +10805,29 @@ async fn build_backend(
             Err(EngineError::FeatureMissing {
                 dsn: dsn.to_string(),
                 feature: "sqlite",
+            })
+        }
+    } else if dsn.starts_with("ceg://") || dsn == "ceg::memory:" {
+        #[cfg(feature = "ceg")]
+        {
+            use crate::store::ceg::CegBackend;
+            let opened = match dsn.strip_prefix("ceg://") {
+                #[cfg(feature = "ceg-under-test")]
+                Some(folder) if dsn != written => {
+                    CegBackend::open_whatever_is_beside(folder.into()).await
+                }
+                Some(folder) => CegBackend::open(folder).await,
+                None => CegBackend::open_in_memory().await,
+            };
+            Ok(BackendDispatch::Ceg(Arc::new(
+                opened.map_err(EngineError::Store)?,
+            )))
+        }
+        #[cfg(not(feature = "ceg"))]
+        {
+            Err(EngineError::FeatureMissing {
+                dsn: dsn.to_string(),
+                feature: "ceg",
             })
         }
     } else {
@@ -9781,6 +10988,19 @@ pub struct WithdrawalSweep {
     pub waiting_for_device_keys: u64,
 }
 
+/// The row of this withdrawal and those that it names as its target.
+#[cfg(any(feature = "postgres", feature = "sqlite"))]
+fn withdrawal_and_targets(statement: &[u8]) -> Vec<crate::federation::edition2::names::RowId> {
+    use crate::federation::edition2::{liveness::statement_parts, names};
+    let payload = statement_parts(statement).map(|(_, payload)| payload);
+    let named = payload.and_then(|p| names::names_of(&p).ok());
+    let named = named.unwrap_or_default();
+    let targets = named.iter().filter(|n| n.role == "target").map(|n| n.row);
+    targets
+        .chain(names::RowId::of_statement(statement))
+        .collect()
+}
+
 /// v63.4.0 — what a read through the node's root reader answers where the
 /// reader did not read: the row it waits on where it names one
 /// ([`RootError::waited_row`](crate::ask::root::RootError::waited_row)).
@@ -9912,7 +11132,7 @@ mod tree_cache_listing_tests {
     where
         S: BlobWriteStore + FederationDirectory,
     {
-        let lifted = crate::ask::takedown::lifted_of(store, sha)
+        let lifted = crate::ask::takedown::passed_over(store, None, sha)
             .await
             .expect("the takedown look");
         store_blob_local_planned(
@@ -9978,6 +11198,10 @@ mod tree_cache_listing_tests {
         let backend = build_backend("sqlite::memory:", crate::store::HostStoreProfile::Native)
             .await
             .expect("a backend");
+        #[cfg(feature = "ceg")]
+        if let BackendDispatch::Ceg(b) = &backend {
+            return body(b.as_ref()).await;
+        }
         // With one backend compiled the pattern always matches.
         #[allow(irrefutable_let_patterns)]
         let BackendDispatch::Sqlite(b) = backend
