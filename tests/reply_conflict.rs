@@ -329,6 +329,7 @@ impl World {
             &self.prop_row.0,
             None,
             &RoomVoice::Private(&self.head_b.0),
+            &[],
             self.base + at,
         )
         .expect("acceptance");
@@ -379,6 +380,7 @@ impl World {
             group: &self.group,
             member: &self.rb.pen.iss,
             head: &self.founding.0,
+            further_heads: &[],
             effective_at_ms: self.base + 1_400,
             asserted_at_ms: self.base + 1_400,
             voice: RoomVoice::Private(&self.head_a.0),

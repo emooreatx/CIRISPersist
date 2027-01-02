@@ -1,0 +1,2 @@
+--lib --test ceg_ways_out
+binary(ceg_ways_out) | test(/^store::ceg::walks::/)
