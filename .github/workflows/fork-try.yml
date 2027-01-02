@@ -1,0 +1,50 @@
+name: the release, the new store's leg
+on:
+  push:
+    branches: ['try/relceg**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+  RUST_MIN_STACK: "67108864"
+jobs:
+  suite:
+    name: ceg ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/4", "2/4", "3/4", "4/4"]
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      # as ci.yml's leg `ceg` runs it
+      - name: the tests
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; echo "$F"
+          cargo nextest run --all-targets --no-fail-fast --features "$F" --partition count:${{ matrix.part }} -E 'not kind(bench) and not test(/postgres/)'
+  shipped:
+    name: the store as a host builds it
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - name: without the switch for tests
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg-shipped)"; echo "$F"
+          cargo nextest run --no-fail-fast --features "$F" --test ceg_shell --test ceg_traces --test beside -E 'not test(/postgres/)'
