@@ -162,7 +162,9 @@ where
 
 /// [`presented`] for a row whose id came from an index or from "rows naming
 /// X" (not asked by id): a held row with no proven statement is skipped, as
-/// if it were not held (`None`); every other answer is [`presented`]'s.
+/// if it were not held (`None`), and so is one that nobody who could state it
+/// has stated ([`crate::present::PresentError::is_no_row_yet`]); every other
+/// answer is [`presented`]'s.
 async fn presented_if_proven<D>(
     dir: &D,
     id: &RowId,
@@ -170,10 +172,11 @@ async fn presented_if_proven<D>(
 where
     D: FederationDirectory + ?Sized,
 {
-    if matches!(load_row(dir, id).await?, Loaded::Unproven { .. }) {
-        return Ok(None);
+    match load_row(dir, id).await? {
+        Loaded::Unproven { .. } => Ok(None),
+        Loaded::NotPresentable { error, .. } if error.is_no_row_yet() => Ok(None),
+        _ => presented(dir, id).await.map(Some),
     }
-    presented(dir, id).await.map(Some)
 }
 
 /// Why [`key_linked_bound`] could not answer.
@@ -216,10 +219,8 @@ where
     for id in rows::rows_about_in_family(dir, &crate::ask::seats::ownership_family(), key).await? {
         let row = match presented_if_proven(dir, &id).await {
             Ok(Some(row)) => row,
-            Ok(None)
-            | Err(ReadError::NotPresentable(_, crate::present::PresentError::Incomplete)) => {
-                continue
-            }
+            Ok(None) => continue,
+            Err(ReadError::NotPresentable(_, e)) if e.is_half_a_binding() => continue,
             Err(e) => return Err(e),
         };
         out.push(PRoute::new(row, 0, false).map_err(|e| ReadError::Route(id, e))?);
@@ -1133,7 +1134,8 @@ pub enum FeedClass {
     Identity = 0,
     /// The accord's own rows: lifecycle, invocations, the dignity row.
     Accord = 1,
-    /// Group rosters, membership, key grants, consent.
+    /// Group rosters, membership, key grants, consent, and the rows of a room's
+    /// encrypted group.
     Membership = 2,
     /// A room's chat rows.
     Chat = 3,
@@ -1175,6 +1177,12 @@ pub const FEED_CLASSES: &[(&str, FeedClass)] = &[
     ("consent:state:.stance", FeedClass::Membership),
     ("consent:stream:.kind", FeedClass::Membership),
     ("consent:.kind", FeedClass::Membership),
+    // v63.9.0 (CIRISEdge#1287) — an encrypted group's own rows: last of all, a call's
+    // commit stood behind every message a device had missed.
+    ("mls:commit", FeedClass::Membership),
+    ("mls:key_package", FeedClass::Membership),
+    ("mls:leaf_vouch", FeedClass::Membership),
+    ("mls:welcome", FeedClass::Membership),
     // Accord
     ("accord:.", FeedClass::Accord),
     ("accord:human_dignity", FeedClass::Accord),

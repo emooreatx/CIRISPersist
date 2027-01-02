@@ -1,7 +1,9 @@
 //! Gathering the rows an answer needs. Lane ROWS.
 
+use crate::ask::admit::Proof;
+use crate::ask::touches::{Change, Reads};
 use crate::federation::edition2::door::AdmittedRow;
-use crate::federation::edition2::index_reads::{RowHead, RowSelector};
+use crate::federation::edition2::index_reads::{is_past_name, RowHead, RowSelector};
 use crate::federation::edition2::liveness::statement_parts;
 use crate::federation::edition2::names::{names_of, Name, RowId};
 use crate::federation::edition2::receipts::statement_id_of;
@@ -294,13 +296,17 @@ where
     // v62.5.1 — under a read door's kept state ([`held`]) a row loaded
     // since it last changed is answered from memory.
     let Ok(kept) = HELD.try_with(Arc::clone) else {
-        return Ok(read_row(dir, row_id).await?.0);
+        let (row, keep) = read_row(dir, row_id).await?;
+        note_loaded(row_id, &row, keep);
+        return Ok(row);
     };
     if let Some(row) = kept.rows.get(row_id) {
         crate::ask::counters::bump(&crate::ask::counters::ROWS_SHARED);
+        note_loaded(row_id, &row, true);
         return Ok(row);
     }
     let (row, keep) = read_row(dir, row_id).await?;
+    note_loaded(row_id, &row, keep);
     // v62.8.0 — a row read without all of its statements (some unproven) or
     // none proven stays out of the kept state: the next key-plane change can
     // prove more of it, and nothing in the change log names a row whose proof
@@ -309,6 +315,400 @@ where
         kept.rows.put(*row_id, kept.generation.seq, row.clone());
     }
     Ok(row)
+}
+
+// ---- WHAT A READING READ ----------------------------------------------------
+
+tokio::task_local! {
+    /// What the reading this task is in the middle of has read.
+    static NOTED: Arc<std::sync::Mutex<Reads>>;
+}
+
+/// `f`, with what it read. One inside another is part of what the outer one read.
+pub(crate) async fn noting<F: std::future::Future>(f: F) -> (F::Output, Reads) {
+    let mine: Arc<std::sync::Mutex<Reads>> = Arc::default();
+    let out = NOTED.scope(mine.clone(), f).await;
+    let mut mine = mine
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reads = std::mem::take(&mut *mine);
+    note(|outer| outer.add(&reads));
+    (out, reads)
+}
+
+/// `f`, none of whose reads the reading around it notes: what it answers says by itself how
+/// long it is good for.
+pub(crate) async fn unnoted<F: std::future::Future>(f: F) -> F::Output {
+    NOTED.scope(Arc::default(), f).await
+}
+
+/// Note a read, where a reading is being noted.
+pub(crate) fn note(f: impl FnOnce(&mut Reads)) {
+    let _ = NOTED.try_with(|n| {
+        f(&mut n.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    });
+}
+
+/// A row loaded by id. `whole`: every statement held of it is proven.
+fn note_loaded(id: &RowId, row: &Loaded, whole: bool) {
+    note(|n| {
+        n.unsettled |= !whole || matches!(row, Loaded::Unproven { .. });
+        n.ids.insert(*id);
+    });
+}
+
+/// The rows of one family were asked for.
+pub(crate) fn note_family(family: &str) {
+    note(|n| {
+        n.families.insert(family.to_owned());
+    });
+}
+
+/// The rows of a family at an address were asked for. A family that is not known to have
+/// addresses is asked for whole: a change would not say the address.
+pub(crate) fn note_address(family: &str, address: &str) {
+    if !crate::federation::edition2::store::has_addresses(family) {
+        return note_family(family);
+    }
+    note(|n| {
+        n.addresses.insert((family.to_owned(), address.to_owned()));
+    });
+}
+
+/// The rows a selector finds were asked for.
+pub(crate) fn note_selected(selector: &RowSelector, found: &BTreeSet<RowId>) {
+    note(|n| match selector {
+        RowSelector::LaneRows(k) | RowSelector::OccurrenceKey(k) => {
+            n.keys.insert(k.clone());
+        }
+        RowSelector::TargetedByRecord(id) => {
+            n.records_of.insert(*id);
+        }
+        RowSelector::RoomRoster(group) => {
+            n.rooms.insert(*group);
+        }
+        // What a change is over is told of the seat law's families only ([`change_of`]).
+        RowSelector::OverIn(seeds, families)
+            if families
+                .iter()
+                .all(|f| crate::ask::seats::is_seat_family(f)) =>
+        {
+            n.over_in(families, seeds.iter().copied());
+        }
+        // Held or not: a row that comes later goes on from there.
+        RowSelector::Past(_) => n.ids.extend(found),
+        RowSelector::Sub(sub) => {
+            n.subs.insert(sub.clone());
+        }
+        RowSelector::Signer(key) => {
+            n.signers.insert(key.clone());
+        }
+        RowSelector::Naming(id) => {
+            n.named.insert(*id);
+        }
+        RowSelector::OverIn(..) | RowSelector::Targeting | RowSelector::Over(_) => n.wide = true,
+    });
+}
+
+/// The seat readings kept for this store and the count of its changes, under a read door's
+/// kept state ([`held`]).
+pub(crate) fn kept_sets_here() -> Option<(Arc<crate::ask::seats::KeptSets>, u64)> {
+    HELD.try_with(|k| (k.sets.clone(), k.generation.seq)).ok()
+}
+
+/// What the rows `changed`, whose heads are `heads`, say of themselves, as far as it tells
+/// which kept readings they touch ([`crate::ask::touches`]). `None` where that cannot be told,
+/// or costs more than the readings are worth: one of them is not held any more or is no row,
+/// they are many, or too much lies behind them.
+async fn change_of<D>(
+    dir: &D,
+    base: &Kept,
+    changed: &[RowId],
+    heads: &BTreeMap<RowId, RowHead>,
+) -> Result<Option<Change>, Error>
+where
+    D: FederationDirectory + ?Sized,
+{
+    use crate::ask::counters::{bump, SEAT_ENDS_FAR, SEAT_ENDS_GONE, SEAT_ENDS_MANY};
+    /// Past this many the readings are made again.
+    const MANY: usize = 256;
+    /// And past this many rows behind the changed ones.
+    const BEHIND: usize = 8_192;
+    if changed.len() > MANY {
+        bump(&SEAT_ENDS_MANY);
+        return Ok(None);
+    }
+    let (record, revocation) = (family_id("key:record"), family_id("key:revocation"));
+    let mut c = Change {
+        ids: changed.iter().copied().collect(),
+        ..Change::default()
+    };
+    for id in changed {
+        let Some(h) = heads.get(id) else {
+            bump(&SEAT_ENDS_GONE);
+            return Ok(None);
+        };
+        c.about.insert((h.family.clone(), h.sub.clone()));
+        c.names.extend(&h.names);
+        c.signers.extend(h.keys.iter().cloned());
+        if let Some(author) = &h.author {
+            c.authored.insert((h.family.clone(), author.clone()));
+        }
+        if h.family == record || h.family == revocation || is_occurrence_family(&h.family) {
+            c.keys.insert(h.sub.clone());
+            c.keys.extend(
+                h.identity_key_id
+                    .iter()
+                    .chain(&h.occurrence_key_id)
+                    .cloned(),
+            );
+        }
+        if h.family == record {
+            c.targets.extend(&h.targets);
+        }
+        let addressed = crate::federation::edition2::store::has_addresses(&h.family);
+        if !addressed && !crate::ask::seats::names_groups(&h.family) {
+            continue;
+        }
+        // Every statement of a row states the same payload.
+        let held = dir.edition2_voices(id).await?;
+        let Some((_, payload)) = held.first().and_then(|st| statement_parts(st)) else {
+            return Ok(None);
+        };
+        if addressed {
+            let row = held.first().and_then(|st| decode_statement(st).ok());
+            let at = row
+                .as_ref()
+                .and_then(crate::federation::edition2::store::address_of);
+            c.addresses.extend(at.map(|at| (h.family.clone(), at)));
+        }
+        if !crate::ask::seats::names_groups(&h.family) {
+            continue;
+        }
+        c.groups
+            .extend(crate::ask::seats::groups_named_by(&payload));
+        c.rooms
+            .extend(crate::federation::edition2::index_reads::room_of(
+                &h.family, &payload,
+            ));
+    }
+    let families: Vec<String> = crate::ask::seats::seat_families().iter().cloned().collect();
+    let over = dir
+        .edition2_rows_where(&RowSelector::OverIn(changed.to_vec(), families.clone()))
+        .await?;
+    if over.is_empty() {
+        return Ok(Some(c));
+    }
+    if over.len() > MANY {
+        c.over.extend(families);
+    } else {
+        let known = |id: &RowId| base.heads.get(id);
+        let unknown: Vec<RowId> = over
+            .iter()
+            .filter(|i| known(i).is_none())
+            .copied()
+            .collect();
+        c.over
+            .extend(over.iter().filter_map(known).map(|h| h.family.clone()));
+        if !unknown.is_empty() {
+            let read = dir.edition2_row_heads(&unknown).await?;
+            c.over.extend(read.into_values().map(|h| h.family));
+        }
+    }
+    match dir.edition2_rows_behind(changed, BEHIND).await? {
+        Some(behind) => c.behind = behind,
+        None => {
+            bump(&SEAT_ENDS_FAR);
+            return Ok(None);
+        }
+    }
+    Ok(Some(c))
+}
+
+/// [`FederationDirectory::edition2_rows_behind`] by the heads of each step.
+///
+/// # Errors
+/// A read failure.
+pub(crate) async fn walk_behind<D>(
+    dir: &D,
+    ids: &[RowId],
+    most: usize,
+) -> Result<Option<BTreeSet<RowId>>, crate::federation::Error>
+where
+    D: FederationDirectory + ?Sized,
+{
+    let mut out: BTreeSet<RowId> = ids.iter().copied().collect();
+    let mut step = ids.to_vec();
+    while !step.is_empty() {
+        let mut next = Vec::new();
+        for h in dir.edition2_row_heads(&step).await?.values() {
+            next.extend(h.names.iter().filter(|n| out.insert(**n)));
+        }
+        if out.len() > most {
+            return Ok(None);
+        }
+        step = next;
+    }
+    Ok(Some(out))
+}
+
+/// Test support: what a reading is noted for that asks `dir` itself and not through a door of
+/// this module: `[a read nobody describes is good for one state, a fact is a fact, the rows of
+/// an author are that and no more]`.
+///
+/// # Errors
+/// A read failure.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-anchor"))]
+pub async fn the_store_notes_what_it_is_asked<D>(dir: &D) -> Result<[bool; 3], Error>
+where
+    D: FederationDirectory + ?Sized,
+{
+    let (r, unsaid) = noting(dir.edition2_rows_of_key("k", None, 1)).await;
+    r?;
+    let (r, fact) = noting(dir.purge_tombstoned("attestation", "00")).await;
+    r?;
+    let (r, author) = noting(dir.edition2_rows_authored_in_family("f", "a")).await;
+    r?;
+    let only = Reads {
+        authored: BTreeSet::from([("f".to_owned(), "a".to_owned())]),
+        ..Reads::default()
+    };
+    Ok([unsaid.wide, fact.facts && !fact.wide, author == only])
+}
+
+/// Test support: every row held now that answers a question touches a reading that asked it,
+/// were that row the change; and so does each row between the rows over one and that one.
+/// `Err` names the first that does not. Returns how many were looked at.
+///
+/// # Errors
+/// The question and the row.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-anchor"))]
+pub async fn answers_touch_their_questions<D>(dir: &D) -> Result<usize, String>
+where
+    D: FederationDirectory + ?Sized,
+{
+    async fn asked<F, T>(f: F) -> Result<(T, Reads), String>
+    where
+        F: std::future::Future<Output = Result<T, Error>>,
+    {
+        let (out, reads) = noting(f).await;
+        Ok((out.map_err(|e| format!("{e:?}"))?, reads))
+    }
+    let say = |e: &dyn std::fmt::Debug| format!("{e:?}");
+    let base = Scan::kept(dir).await.map_err(|e| say(&e))?;
+    let base = base.ok_or("no generation")?;
+    let scan = Scan::of(dir).await.map_err(|e| say(&e))?;
+    let ids: Vec<RowId> = scan.rows.keys().copied().collect();
+    let heads = dir.edition2_row_heads(&ids).await.map_err(|e| say(&e))?;
+    let mut changes: BTreeMap<RowId, Change> = BTreeMap::new();
+    for id in &ids {
+        let c = change_of(dir, &base, &[*id], &heads).await;
+        let c = c.map_err(|e| say(&e))?;
+        changes.insert(*id, c.ok_or(format!("nothing is told of {id:?}"))?);
+        // The store's one query, and the walk by heads.
+        let asked = dir.edition2_rows_behind(&[*id], ids.len() * 9).await;
+        let walked = walk_behind(dir, &[*id], ids.len() * 9).await;
+        if asked.map_err(|e| say(&e))? != walked.map_err(|e| say(&e))? {
+            return Err(format!("behind {id:?} the store finds other rows"));
+        }
+    }
+    let seat: Vec<String> = crate::ask::seats::seat_families().iter().cloned().collect();
+    let mut found: Vec<(String, Reads, BTreeSet<RowId>)> = Vec::new();
+    let mut selectors: Vec<RowSelector> = Vec::new();
+    let mut about: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut groups: BTreeMap<String, BTreeSet<RowId>> = BTreeMap::new();
+    for (id, r) in &scan.rows {
+        about.insert((r.family.clone(), r.sub.clone()));
+        selectors.push(RowSelector::TargetedByRecord(*id));
+        selectors.push(RowSelector::OverIn(vec![*id], seat.clone()));
+        selectors.push(RowSelector::Naming(*id));
+        selectors.push(RowSelector::Sub(r.sub.clone()));
+        selectors.extend(r.keys.iter().cloned().map(RowSelector::Signer));
+        if let Some(author) = &r.author {
+            let asked_of = dir.edition2_rows_authored_in_family(&r.family, author);
+            let (rows, reads) = noting(asked_of).await;
+            let rows = rows.map_err(|e| say(&e))?;
+            let what = format!("{} by {author}", r.family);
+            found.push((what, reads, rows.into_iter().collect()));
+        }
+        for (family, at) in &changes[id].addresses {
+            let (rows, reads) = asked(rows_at_address(dir, family, at)).await?;
+            found.push((
+                format!("{family} at {at}"),
+                reads,
+                rows.into_iter().collect(),
+            ));
+        }
+        selectors.extend(r.room.map(RowSelector::RoomRoster));
+        for k in [
+            Some(&r.sub),
+            r.identity_key_id.as_ref(),
+            r.occurrence_key_id.as_ref(),
+        ] {
+            for k in k.into_iter().cloned() {
+                selectors.push(RowSelector::LaneRows(k.clone()));
+                selectors.push(RowSelector::OccurrenceKey(k));
+            }
+        }
+        if crate::ask::seats::names_groups(&r.family) {
+            let held = dir.edition2_voices(id).await.map_err(|e| say(&e))?;
+            let (_, payload) = statement_parts(&held[0]).ok_or("a payload")?;
+            for g in crate::ask::seats::groups_named_by(&payload) {
+                groups.entry(g).or_default().insert(*id);
+            }
+        }
+    }
+    for s in selectors {
+        let (rows, reads) = asked(select(dir, &s)).await?;
+        found.push((say(&s), reads, rows));
+    }
+    for (f, k) in &about {
+        let (rows, reads) = asked(rows_about_in_family(dir, f, k)).await?;
+        found.push((format!("{f} about {k}"), reads, rows.into_iter().collect()));
+        let (rows, reads) = asked(rows_by_family(dir, f)).await?;
+        found.push((
+            format!("the rows of {f}"),
+            reads,
+            rows.into_iter().collect(),
+        ));
+    }
+    for (g, rows) in groups {
+        let one = BTreeSet::from([g.clone()]);
+        let family = seat.iter().find(|f| crate::ask::seats::names_groups(f));
+        let family = family.ok_or("a family that names groups")?;
+        let (_, reads) = asked(rows_of_groups(dir, family, &one)).await?;
+        found.push((format!("the rows that name {g}"), reads, rows));
+    }
+    let mut looked = 0;
+    let mut touch = |what: &str, reads: &Reads, id: &RowId| {
+        looked += 1;
+        if reads.wide || changes[id].touches(reads) {
+            return Ok(());
+        }
+        Err(format!("{id:?} answers and does not touch: {what}"))
+    };
+    for (what, reads, rows) in &found {
+        for id in rows {
+            touch(what, reads, id)?;
+        }
+    }
+    // A row over one of the seat law's, and between it and a row it stands on.
+    for s in &ids {
+        let q = RowSelector::OverIn(vec![*s], seat.clone());
+        let (_, reads) = asked(select(dir, &q)).await?;
+        for c in scan.descendants(&BTreeSet::from([*s])) {
+            if !changes[&c].over.is_empty() {
+                touch(
+                    "the rows of the seat law over one, by a row between",
+                    &reads,
+                    &c,
+                )?;
+            }
+        }
+    }
+    Ok(looked)
 }
 
 /// [`load_row`], read from the directory.
@@ -378,9 +778,17 @@ where
     let all_voices = voices.len();
     let mut proven: Vec<AdmittedRow> = Vec::with_capacity(all_voices);
     let state = proof_state(dir).await;
+    // v63.11.0 — one that is proven by what is held now and no longer is as one that is not
+    // proven yet: a row that comes can take it away, and nothing in the change log names this one.
+    let mut for_now = false;
     for v in voices {
-        if crate::ask::voice_gate::is_proven(dir, state.as_deref(), &v).await? {
-            proven.push(v);
+        match crate::ask::voice_gate::proof_of(dir, state.as_deref(), &v).await? {
+            Proof::Holds => proven.push(v),
+            Proof::HoldsForNow => {
+                for_now = true;
+                proven.push(v);
+            }
+            Proof::No => {}
         }
     }
     let partial = proven.len() != all_voices;
@@ -405,7 +813,12 @@ where
             };
             let mut names = BTreeSet::new();
             for v in &voices {
-                names.extend(v.names.iter().map(|n| n.row));
+                names.extend(
+                    v.names
+                        .iter()
+                        .filter(|n| is_past_name(&v.family, &n.role))
+                        .map(|n| n.row),
+                );
                 names.extend(attached_digest(&v.payload));
             }
             Loaded::NotPresentable {
@@ -415,7 +828,7 @@ where
             }
         }
     };
-    Ok((loaded, !partial))
+    Ok((loaded, !partial && !for_now))
 }
 
 /// v62.8.0 -- of `ids`, those that are a row yet: not [`Loaded::Unproven`] and
@@ -598,6 +1011,9 @@ pub struct ScanRow {
     pub author: Option<String>,
     /// Every row id the payload names (refs, and `attached_head_digest`).
     pub names: BTreeSet<RowId>,
+    /// v63.7.0 — of `names`, the rows that are no part of its past
+    /// ([`is_past_name`]).
+    pub no_past: BTreeSet<RowId>,
     /// The identity reference of each signing key held.
     pub keys: BTreeSet<Key>,
     /// Each held statement id.
@@ -615,6 +1031,9 @@ pub struct ScanRow {
     /// where it has none. A selector only: [`crate::ask::route::route_of`]
     /// reads the route.
     pub destination_hash: Option<Vec<u8>>,
+    /// v63.7.0 — the group id a membership record states
+    /// ([`crate::federation::edition2::index_reads::room_of`]).
+    pub room: Option<[u8; 32]>,
 }
 
 impl ScanRow {
@@ -655,14 +1074,27 @@ pub struct Kept {
     proven_new: Arc<std::sync::Mutex<Vec<[u8; 32]>>>,
     /// v62.8.0 — the statement ids read unproven AT this generation.
     unproven: ProofSet,
+    /// v63.11.0 — the statement ids proven by what is held AT this generation, and no longer
+    /// ([`crate::ask::admit::Proof::HoldsForNow`]).
+    proven_for_now: ProofSet,
     /// v63.4.0 — the ROW ids found to state that they are for everyone
     /// (`ask::list_owed`). What a row states never changes, so this is carried
     /// across generations.
     for_everyone: Arc<ProofSet>,
+    /// v63.11.0 — the ROW ids with all that is behind them held
+    /// (`seats::behind::all_behind_is_held`). A row that is held stays so, or leaves its kept set,
+    /// so this is carried across the generations of one store.
+    past_is_held: Arc<ProofSet>,
+    /// v63.11.0 — of ROW ids of which that is not so, a row behind them that was not held.
+    gaps: Arc<std::sync::Mutex<std::collections::HashMap<RowId, RowId>>>,
     /// v63.6.1 (CIRISServer#1143) — what a lane built over the rows of THIS
     /// generation and is asked for again: never carried to another. The
     /// [`MADE_MAX`] last asked for, the newest last.
     made: std::sync::Mutex<Vec<Made>>,
+    /// v63.8.0 — the answers of [`answered`], by question, AT this generation.
+    answers: std::sync::Mutex<BTreeMap<String, Answer>>,
+    /// v63.9.0 — the seat readings, carried over every change that can change none of them.
+    sets: Arc<crate::ask::seats::KeptSets>,
 }
 
 /// A lane's key and what it built.
@@ -674,6 +1106,8 @@ const MADE_MAX: usize = 4;
 /// What was built under `key` over the store as this read door sees it
 /// ([`held`]). `None` outside one.
 pub(crate) fn made_here<T: Send + Sync + 'static>(key: &[u8; 32]) -> Option<Arc<T>> {
+    // What went into it is not said again.
+    note(|n| n.wide = true);
     HELD.try_with(|k| {
         let mut made = k
             .made
@@ -703,6 +1137,70 @@ pub(crate) fn make_here<T: Send + Sync + 'static>(key: [u8; 32], v: &Arc<T>) {
         }
         made.push((key, v.clone()));
     });
+}
+
+/// v63.8.0 — an answer kept by [`answered`].
+type Answer = (Arc<dyn std::any::Any + Send + Sync>, Arc<Reads>);
+
+/// v63.8.0 — what [`answered`] runs for an answer it has not kept.
+pub(crate) type Asked<'a, T, E> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, E>> + Send + 'a>>;
+
+/// v63.9.0 — the future `f` makes, on the heap from the start: the caller's frame holds a
+/// pointer to it. A long reading that awaits its steps in line has a place for each of them
+/// in one frame, in a debug build 147 KB for a gather, of the 2 MiB a thread has.
+#[inline(never)]
+pub(crate) fn apart<'a, T, F>(
+    f: impl FnOnce() -> F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
+where
+    F: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(f())
+}
+
+/// The most answers one generation keeps; past it they are asked again.
+const ANSWERS_MAX: usize = 4_096;
+
+/// v63.8.0 — **the answer to `question`, kept until the store changes**: the
+/// one read at this generation, else `ask`'s. `question` spells out everything
+/// `ask` reads beside the rows held, and `ask` reads no clock and no reader.
+/// Nothing is kept of a failure, nor for a directory that keeps no generation.
+/// No lock is held while `ask` runs. Its future is boxed: the readings that
+/// keep an answer are asked from inside each other.
+pub(crate) async fn answered<'a, D, T, E>(
+    dir: &D,
+    question: String,
+    ask: impl FnOnce() -> Asked<'a, T, E> + Send,
+) -> Result<Arc<T>, E>
+where
+    D: FederationDirectory + ?Sized,
+    T: Send + Sync + 'static,
+{
+    let Some(kept) = proof_state(dir).await else {
+        return ask().await.map(Arc::new);
+    };
+    let answers = || {
+        kept.answers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let known = answers().get(&question).cloned();
+    if let Some((v, reads)) = known {
+        if let Ok(v) = v.downcast::<T>() {
+            // Who asks second rests on what the first one asked.
+            note(|n| n.add(&reads));
+            return Ok(v);
+        }
+    }
+    let (v, reads) = noting(ask()).await;
+    let v = Arc::new(v?);
+    let mut a = answers();
+    if a.len() >= ANSWERS_MAX {
+        a.clear();
+    }
+    a.insert(question, (v.clone(), Arc::new(reads)));
+    Ok(v)
 }
 
 /// How many proofs are written to the store in one go.
@@ -760,14 +1258,50 @@ where
 impl Kept {
     /// v62.8.0 — what is remembered of the proof of `statement_id`: `None`
     /// where it was not asked at this generation.
-    pub(crate) fn proof_known(&self, statement_id: &[u8; 32]) -> Option<bool> {
+    pub(crate) fn proof_known(&self, statement_id: &[u8; 32]) -> Option<Proof> {
         if proof_set_has(&self.proven, statement_id) {
-            Some(true)
+            Some(Proof::Holds)
+        } else if proof_set_has(&self.proven_for_now, statement_id) {
+            Some(Proof::HoldsForNow)
         } else if proof_set_has(&self.unproven, statement_id) {
-            Some(false)
+            Some(Proof::No)
         } else {
             None
         }
+    }
+
+    /// v63.11.0 — whether all that is behind the row `id` is known to be held.
+    pub(crate) fn knows_past_of(&self, id: &RowId) -> bool {
+        proof_set_has(&self.past_is_held, &id.0)
+    }
+
+    /// v63.11.0 — remember that all behind these is held.
+    pub(crate) fn note_past_of(&self, ids: impl IntoIterator<Item = RowId>) {
+        for id in ids {
+            proof_set_put(&self.past_is_held, id.0);
+        }
+    }
+
+    /// v63.11.0 — a row behind `id` that was not held when that was last looked at.
+    pub(crate) fn gap_behind(&self, id: &RowId) -> Option<RowId> {
+        let gaps = self.gaps.lock();
+        let gaps = gaps.unwrap_or_else(std::sync::PoisonError::into_inner);
+        gaps.get(id).copied()
+    }
+
+    /// v63.11.0 — remember that `gap` is behind `id` and not held.
+    pub(crate) fn note_gap(&self, id: &RowId, gap: &RowId) {
+        let gaps = self.gaps.lock();
+        let mut gaps = gaps.unwrap_or_else(std::sync::PoisonError::into_inner);
+        if gaps.len() >= PROOFS_MAX {
+            gaps.clear();
+        }
+        gaps.insert(*id, *gap);
+    }
+
+    /// v63.11.0 — remember a proof that holds at this generation.
+    pub(crate) fn proof_note_for_now(&self, statement_id: [u8; 32]) {
+        proof_set_put(&self.proven_for_now, statement_id);
     }
 
     /// v62.8.0 — remember a proof's answer.
@@ -855,6 +1389,8 @@ impl Verdicts {
 
 /// The kept verdict on `occurrence`, under a read door's kept state.
 pub(crate) fn kept_verdict(occurrence: &RowId) -> Option<bool> {
+    // What it was judged by is not said again.
+    note(|n| n.wide = true);
     HELD.try_with(|k| {
         k.verdicts
             .map
@@ -1418,15 +1954,24 @@ impl Scan {
             Arc::new({
                 let mut names: BTreeSet<RowId> = v.names.iter().map(|n: &Name| n.row).collect();
                 names.extend(attached_digest(&v.payload));
+                let mut behind: BTreeSet<RowId> = v
+                    .names
+                    .iter()
+                    .filter(|n| is_past_name(&v.family, &n.role))
+                    .map(|n| n.row)
+                    .collect();
+                behind.extend(attached_digest(&v.payload));
                 ScanRow {
                     family: v.family.clone(),
                     sub: v.sub.clone(),
                     author: v.author.clone(),
+                    no_past: names.difference(&behind).copied().collect(),
                     names,
                     keys: BTreeSet::new(),
                     statements: BTreeSet::new(),
                     identity_key_id: text(&v.payload, "identity_key_id"),
                     occurrence_key_id: text(&v.payload, "occurrence_key_id"),
+                    room: crate::federation::edition2::index_reads::room_of(&v.family, &v.payload),
                     targets: v
                         .names
                         .iter()
@@ -1505,6 +2050,7 @@ impl Scan {
     where
         D: FederationDirectory + ?Sized,
     {
+        note(|n| n.wide = true);
         match Self::kept(dir).await? {
             Some(k) => k.scan(dir).await,
             None => {
@@ -1567,7 +2113,8 @@ impl Scan {
         // One build for every asker of this generation; a failed build
         // leaves the cell empty for the next asker.
         let kept = cell
-            .get_or_try_init(|| Self::advance_kept(dir, generation))
+            // What the store is asked here is no question of the reading that came by.
+            .get_or_try_init(|| unnoted(Self::advance_kept(dir, generation)))
             .await?;
         Ok(Some(kept.clone()))
     }
@@ -1609,8 +2156,22 @@ impl Scan {
             // `standing` refusal depended on). A verdict is computed from
             // proven rows only, so one taken while a statement read unproven
             // would otherwise stay stale for the life of the process.
+            let heads = if base.verdicts.is_empty() && base.sets.is_empty() {
+                BTreeMap::new()
+            } else {
+                dir.edition2_row_heads(&changed).await?
+            };
+            // v63.9.0 — a seat reading stands until a row that can change it comes.
+            let change = if base.sets.is_empty() {
+                None
+            } else {
+                change_of(dir, &base, &changed, &heads).await?
+            };
+            let sets = base.sets.carried(base.generation, head);
+            if let Some(sets) = &sets {
+                sets.changed(head.seq, change);
+            }
             if !base.verdicts.is_empty() {
-                let heads = dir.edition2_row_heads(&changed).await?;
                 let (record, occurrence, ownership) = (
                     family_id("key:record"),
                     family_id("identity:occurrence"),
@@ -1634,8 +2195,18 @@ impl Scan {
                 proven: base.proven.clone(),
                 proven_new: base.proven_new.clone(),
                 for_everyone: base.for_everyone.clone(),
+                // these say something of this store, and a copy of it may not hold the same
+                past_is_held: (sets.as_ref())
+                    .map(|_| base.past_is_held.clone())
+                    .unwrap_or_default(),
+                gaps: (sets.as_ref())
+                    .map(|_| base.gaps.clone())
+                    .unwrap_or_default(),
                 unproven: ProofSet::default(),
+                proven_for_now: ProofSet::default(),
                 made: std::sync::Mutex::default(),
+                answers: std::sync::Mutex::default(),
+                sets: sets.unwrap_or_default(),
             }));
         }
         // v63.4.0 — the proofs an earlier run of this store wrote down.
@@ -1653,8 +2224,13 @@ impl Scan {
             proven: Arc::new(proven),
             proven_new: Arc::default(),
             for_everyone: Arc::default(),
+            past_is_held: Arc::default(),
+            gaps: Arc::default(),
             unproven: ProofSet::default(),
+            proven_for_now: ProofSet::default(),
             made: std::sync::Mutex::default(),
+            answers: std::sync::Mutex::default(),
+            sets: Arc::default(),
         }))
     }
 
@@ -1859,7 +2435,7 @@ impl Scan {
                 let mut queue: VecDeque<RowId> = out.iter().copied().collect();
                 while let Some(id) = queue.pop_front() {
                     if let Some(r) = self.rows.get(&id) {
-                        for n in &r.names {
+                        for n in r.names.difference(&r.no_past) {
                             if out.insert(*n) {
                                 queue.push_back(*n);
                             }
@@ -1877,6 +2453,12 @@ impl Scan {
                         .get(i)
                         .is_some_and(|r| families.contains(&r.family))
                 })
+                .collect(),
+            RowSelector::RoomRoster(group) => self
+                .rows
+                .iter()
+                .filter(|(_, r)| r.room.as_ref() == Some(group))
+                .map(|(id, _)| *id)
                 .collect(),
         }
     }
@@ -1965,6 +2547,7 @@ where
         }
     }
     visited(out.len());
+    note(|n| n.ids.extend(ids));
     Ok(out)
 }
 
@@ -1988,7 +2571,9 @@ where
     crate::ask::counters::bump(&crate::ask::counters::INDEX_READS);
     let found = dir.edition2_rows_where(selector).await?;
     visited(found.len());
-    Ok(found.into_iter().collect())
+    let found = found.into_iter().collect();
+    note_selected(selector, &found);
+    Ok(found)
 }
 
 /// v62.7.0 — every row whose past contains one of `seeds`, and the held
@@ -2147,6 +2732,15 @@ struct LaneRun<'a, D: ?Sized> {
     targeting: BTreeMap<RowId, Vec<RowId>>,
 }
 
+/// Whether a row of the `identity:occurrence` family is the withdrawal of an add: it names the add
+/// as its target, states the add's family and `sub`, and no identity. Whose it may be, and whether
+/// it ends anything, is the Kernel's to say (CC 3.1.3.2: a room key's seat in its voice "is ended by
+/// the voice's own count or by the key's own withdrawal"). Anybody can write one, so it brings no
+/// key into the lane.
+fn takes_back_an_add(r: &RowHead) -> bool {
+    r.identity_key_id.is_none() && !r.targets.is_empty()
+}
+
 impl<'a, D> LaneRun<'a, D>
 where
     D: FederationDirectory + ?Sized,
@@ -2267,11 +2861,14 @@ where
             return Ok(());
         };
         let occ = is_occurrence_family(&r.family);
+        let takes_back = r.family == self.occ_add && takes_back_an_add(&r);
         let hit = if r.family == self.rec {
             self.ks.contains(&r.sub)
                 || self.named_by_lane(&id).await?
                 || r.targets.iter().any(|t| self.lane.contains(t))
         } else if r.family == self.rev {
+            self.ks.contains(&r.sub)
+        } else if takes_back {
             self.ks.contains(&r.sub)
         } else if occ && !self.is_foreign_add(&r) {
             self.ks.contains(&r.sub)
@@ -2298,7 +2895,7 @@ where
         if r.family == self.rec {
             self.joined.insert(id);
             self.learn_key(r.sub.clone()).await?;
-        } else if occ {
+        } else if occ && !takes_back {
             for k in r.identity_key_id.iter().chain(&r.occurrence_key_id) {
                 self.learn_key(k.clone()).await?;
             }
@@ -2401,6 +2998,9 @@ pub async fn rows_about_in_family<D>(dir: &D, family: &str, sub: &str) -> Result
 where
     D: FederationDirectory + ?Sized,
 {
+    note(|n| {
+        n.about.insert((family.to_owned(), sub.to_owned()));
+    });
     let mut out = BTreeSet::new();
     for b in dir.edition2_statements_about(family, sub).await? {
         let id = RowId::of_statement(&b).ok_or(Error::NotARowStatement)?;
@@ -2433,6 +3033,9 @@ pub async fn rows_naming_role<D>(dir: &D, row_id: &RowId, role: &str) -> Result<
 where
     D: FederationDirectory + ?Sized,
 {
+    note(|n| {
+        n.named.insert(*row_id);
+    });
     let mut v = dir.edition2_rows_naming(row_id, role).await?;
     v.sort();
     v.dedup();
@@ -2466,7 +3069,29 @@ pub async fn rows_by_family<D>(dir: &D, family: &str) -> Result<Vec<RowId>, Erro
 where
     D: FederationDirectory + ?Sized,
 {
+    note_family(family);
     dir.edition2_rows_of_family(family)
+        .await
+        .map_err(|e| Error::Directory(Box::new(e)))
+}
+
+/// The rows of `family`, for a reader that wants of them those that name one of `groups` in
+/// their payload and passes over the others: only such a row touches the reading.
+///
+/// # Errors
+/// [`Error::Directory`].
+pub(crate) async fn rows_of_groups<D>(
+    dir: &D,
+    family: &str,
+    groups: &BTreeSet<String>,
+) -> Result<Vec<RowId>, Error>
+where
+    D: FederationDirectory + ?Sized,
+{
+    debug_assert!(crate::ask::seats::names_groups(family));
+    note(|n| n.groups.extend(groups.iter().cloned()));
+    // The store would note that every row of the family was asked for.
+    unnoted(dir.edition2_rows_of_family(family))
         .await
         .map_err(|e| Error::Directory(Box::new(e)))
 }
@@ -2488,6 +3113,7 @@ pub async fn rows_at_address<D>(dir: &D, family: &str, address: &str) -> Result<
 where
     D: FederationDirectory + ?Sized,
 {
+    note_address(family, address);
     dir.edition2_rows_at_address(family, address)
         .await
         .map_err(|e| Error::Directory(Box::new(e)))
@@ -2507,6 +3133,7 @@ where
     D: FederationDirectory + ?Sized,
 {
     const FILE: &str = crate::federation::edition2::store::FILE_FAMILY;
+    note(|n| n.wide = true);
     let Some(streams) = dir
         .dag_streams_naming(sha)
         .await
@@ -2805,6 +3432,9 @@ pub async fn load_row_as_stored<D>(dir: &D, row_id: &RowId) -> Result<Loaded, Er
 where
     D: FederationDirectory + ?Sized,
 {
+    note(|n| {
+        n.ids.insert(*row_id);
+    });
     let held = dir.edition2_voices(row_id).await?;
     if held.is_empty() {
         return Ok(Loaded::Absent);

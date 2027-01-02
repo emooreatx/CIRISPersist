@@ -1,0 +1,40 @@
+name: records of a host
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  named:
+    name: probes
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: probes
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ ceg ceg-under-test/}"
+          cat .github/probe_leaves.rs >> tests/blob_gate_private_room.rs
+          python3 .github/edit.py
+          cargo nextest run --no-fail-fast --features "$F" --test ask_occurrence_withdrawals --test persons_in_rooms --test removal_closes_the_room --test persons_and_devices --test object_to_removal --test scan_index --test scan_index_review --test seat_lane_author --test ask_rows --test ask_seats --test room_growth -E 'not test(/postgres/)' --success-output never --failure-output final
+      - name: the lines
+        if: always()
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ ceg ceg-under-test/}"
+          cargo test --no-fail-fast --features "$F" --test persons_in_rooms -- --nocapture sqlite_a_seat_that_names 2>&1 | grep -E "^error|SCENE|^test " || true
+          python3 .github/dbg.py
+          cargo test --no-fail-fast --features "$F" --test blob_gate_private_room -- --nocapture zz_probe 2>&1 | grep -E "^error|PROBE|DBG|^test " -A3 || true
