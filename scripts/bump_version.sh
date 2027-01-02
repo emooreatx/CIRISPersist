@@ -97,7 +97,7 @@ fi
 # rebuilding from scratch. Quiet so we don't drown the script
 # output in compile noise.
 echo "Refreshing Cargo.lock via cargo check..."
-cargo check --quiet --features postgres,pyo3 2>&1 | tail -3
+cargo check --quiet --features pyo3-sqlite 2>&1 | tail -3
 
 # ── Next steps ────────────────────────────────────────────────
 cat <<EOF

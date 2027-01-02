@@ -8,11 +8,7 @@
 //! absent, (b) with it present, and (c) after the store is opened again (the
 //! proven memo starts empty). On sqlite, and on postgres when
 //! `CIRIS_PERSIST_TEST_PG_URL` is set.
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
-
-#[path = "common/fresh_pg.rs"]
-#[cfg(feature = "postgres")]
-mod fresh_pg;
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
 use ciris_persist::ask::admit::{
     admit, ids_of, voice_reading, Admitted, ConcludedOccurrences, NothingConcluded, VoiceReading,
@@ -418,16 +414,4 @@ async fn sqlite_the_directory_holds_what_the_reading_asks_and_no_more() {
     let dsn = format!("sqlite:///{}", home.path().join("walk.db").display());
     run(&dsn).await;
     run_more(&dsn).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_the_directory_holds_what_the_reading_asks_and_no_more() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    run(&dsn).await;
-    run_more(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

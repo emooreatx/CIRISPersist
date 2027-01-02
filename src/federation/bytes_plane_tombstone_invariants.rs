@@ -7,10 +7,7 @@
 
 /// The I149–I153 bodies, one per backend runner (sqlite + postgres: the
 /// memory backend has no blob storage).
-#[cfg(all(
-    any(test, feature = "test-anchor"),
-    any(feature = "sqlite", feature = "postgres")
-))]
+#[cfg(all(any(test, feature = "test-anchor"), feature = "sqlite"))]
 pub mod bodies {
     use crate::federation::edition2::fixture_switch as e2;
     use crate::federation::tier_ingest::test_support as ts;

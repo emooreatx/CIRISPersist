@@ -132,6 +132,5 @@ async fn late_withdrawal(dsn: &str) {
 
 both!(
     sqlite_a_withdrawal_waits_for_the_list_that_lands_last,
-    postgres_a_withdrawal_waits_for_the_list_that_lands_last,
     late_withdrawal
 );

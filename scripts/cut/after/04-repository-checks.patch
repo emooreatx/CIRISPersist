@@ -1,0 +1,2876 @@
+# Why the tool cannot do this: these checks compare a list or a scan with the tree; the list names a file or a backend the cut removed, and the change is at the list, never at a generated file.
+diff --git a/docs/MUTATION_TESTING.md b/docs/MUTATION_TESTING.md
+index cf34fba..dc9842e 100644
+--- a/docs/MUTATION_TESTING.md
++++ b/docs/MUTATION_TESTING.md
+@@ -168,7 +168,6 @@ scope's header comment names the issues and invariants it covers.
+ | `scope-s6v-vendor` | the vendored CC policy: the policy table read at runtime (`governance_policy.rs`), `TwoPathPolicy::check_corridor`, the self-roster admission site, the registry loader, and two refusals (`check_row_mirror_members_closed`, `validate_subject_key_ids`) | I1300–I1311, I84, the CC governance vectors, the self_roster traces and the registry pins | weekly, 3 shards |
+ | `scope-601-asks` | the accord threshold and its roster read, the key-grant and `DimensionRejected` retryability predicates, the `identity_amendment:v1` gate, and the takedown reversal (fold, withheld read, finalize skip, re-ack candidates, the reversal's authority) | I1360–I1367, I742, I655, I790, I773, I972, I1218 | weekly, 4 shards |
+ | `scope-5911-principals` | the principal fold: `principals_of` drops a node's owner only on an effective occurrence revocation, `may_receive_group_plane` reads that fold, and `epoch_minter::resolve` keeps the one granting minter that acts for the author | I1470–I1473, I1475, I128, I141, I121–I124 | nightly |
+-| `scope-5912-pool` | the Postgres pool: `pool_config` floors a default pool at 16, and `checkout` turns a wait past the bound into the typed `PoolExhausted` | I1480–I1483 | nightly |
+ 
+ The scope file names carry the work item that introduced them; the name is
+ what CI and the allow-list key on, so it does not change.
+diff --git a/evidence/migration_checksums.tsv b/evidence/migration_checksums.tsv
+index 7c1a27c..1ef1522 100644
+--- a/evidence/migration_checksums.tsv
++++ b/evidence/migration_checksums.tsv
+@@ -30,47 +30,27 @@
+ # v62.0.0 (HALT-235): re-pinned over V300's accord_active_halt.latch_json (both dialects, in the CREATE TABLE; unshipped). SipHash-1-3 port that first reproduced the prior pins (13124305495889973914 / 14373835563093693915) on b47b1d12.
+ # v62.0.0 (WD-fix1.schema.rev3): re-pinned over V300's appended federation_attestations_withdrawals partial index (both dialects, beside the restatement index; unshipped). SipHash-1-3 port that first reproduced the prior pins (17565760247690057539 / 4177080292406235471) on f966b790.
+ # v62.0.0 (PRE4-V300-a): re-pinned over ONE in-place V300 edit (both dialects; unshipped): record_row_id on the four typed membership tables (KR-fix34), leaf on the two revocation tables (RESIGN-V300), and the four room-content tables ceg_room_content / ceg_content_ends / ceg_content_end_tips / ceg_content_answers (CONTENT-V300.rev3). SipHash-1-3 port (P/tools/sip13_v300.py) that first reproduced the prior pins (12672152078844300934 / 11019519024583143922) on c44edf6d.
++# 64.0.0: the postgres rows went with migrations/postgres; sqlite rows are as they were.
+ sqlite	300	edition2_baseline	5285564693650613600
+-postgres	300	edition2_baseline	6253439079050318119
+ sqlite	301	disclosure_seals	12343150736217096034
+-postgres	301	disclosure_seals	1451118572175955293
+ sqlite	302	purge_row_stubs	11372860386100636052
+-postgres	302	purge_row_stubs	17449031153258639906
+ sqlite	303	ceg_statements_by_author	1829694923512130893
+-postgres	303	ceg_statements_by_author	16583308191353089410
+ sqlite	304	ceg_statements_by_key	4873072846955937576
+-postgres	304	ceg_statements_by_key	9975937577722919398
+ sqlite	305	ceg_statements_placement	15328078775548814859
+-postgres	305	ceg_statements_placement	16761527410882699337
+ sqlite	306	ceg_statements_address	3498451451859245331
+-postgres	306	ceg_statements_address	8033657463301036670
+ # v62.7.0 (CIRISPersist#1330): V307 and V308 shipped in 62.5.0 and 62.5.1 without rows (the gate had
+ # been red since); pinned here with V309, computed by the SipHash-1-3 port that reproduces every row above.
+ sqlite	307	ceg_generation	14963836289461712322
+-postgres	307	ceg_generation	6446137841454365710
+ sqlite	308	ceg_changes	13931478710688166157
+-postgres	308	ceg_changes	10754955282869255319
+ sqlite	309	ceg_statements_scan_columns	10389451748565595294
+-postgres	309	ceg_statements_scan_columns	2223225854623459878
+ sqlite	310	blob_key_grant_row	6222300755241317288
+-postgres	310	blob_key_grant_row	17902264461127044207
+ sqlite	311	file_tree_cache	5431555342063921125
+-postgres	311	file_tree_cache	8602086926987238521
+ sqlite	312	ceg_statements_family_sub	4057525455570522440
+-postgres	312	ceg_statements_family_sub	6163951183966016391
+ sqlite	313	federation_keys_slim_edition2	14816861381703459579
+-postgres	313	federation_keys_slim_edition2	5947658187395051896
+ sqlite	314	local_removal_acks	4163214061324846910
+-postgres	314	local_removal_acks	2717113368228478867
+ sqlite	315	local_root_edges_carried	12371622377981130742
+-postgres	315	local_root_edges_carried	12316355653422400484
+ sqlite	316	local_blob_received	5266640207873226422
+-postgres	316	local_blob_received	5664212351354564477
+ sqlite	317	voice_proofs	2396945963446863635
+-postgres	317	voice_proofs	8998999974585415299
+ sqlite	318	ceg_room_rows	8750718061126345682
+-postgres	318	ceg_room_rows	13717876241568019658
+ sqlite	319	agent_records	2764802660250970495
+-postgres	319	agent_records	11573260457043197474
+ sqlite	320	dag_chunks_by_stream	17754553442642288043
+-postgres	320	dag_chunks_by_stream	15993355997337321572
+diff --git a/rule-tests/cfg-test-forms-test.yml b/rule-tests/cfg-test-forms-test.yml
+index 58b5763..c370f21 100644
+--- a/rule-tests/cfg-test-forms-test.yml
++++ b/rule-tests/cfg-test-forms-test.yml
+@@ -21,7 +21,7 @@ valid:
+   - |
+     #[cfg(all(
+         any(test, feature = "test-anchor"),
+-        any(feature = "postgres", feature = "sqlite")
++        any(feature = "ceg", feature = "sqlite")
+     ))]
+     mod t {}
+ invalid:
+diff --git a/rule-tests/i14-storage-floor-test.yml b/rule-tests/i14-storage-floor-test.yml
+index cf6ef5d..b2bf3af 100644
+--- a/rule-tests/i14-storage-floor-test.yml
++++ b/rule-tests/i14-storage-floor-test.yml
+@@ -11,7 +11,7 @@ valid:
+     #[cfg(test)]
+     mod t { fn a() { b.store_blob_local(x); } }
+   - |
+-    #[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
++    #[cfg(all(test, any(feature = "sqlite", feature = "ceg")))]
+     pub(crate) mod bodies { fn a() { b.seal_stream_with_scope(x); } }
+   - |
+     #[tokio::test]
+diff --git a/rule-tests/pg-provisioner-env-read-test.yml b/rule-tests/pg-provisioner-env-read-test.yml
+deleted file mode 100644
+index 1134a4b..0000000
+--- a/rule-tests/pg-provisioner-env-read-test.yml
++++ /dev/null
+@@ -1,15 +0,0 @@
+-id: pg-provisioner-env-read
+-valid:
+-  - |
+-    fn a() { let d = crate::test_pg::dsn(); }
+-  - |
+-    fn a() { let s = "std::env::var(\"CIRIS_PERSIST_TEST_PG_URL\")"; }
+-  - |
+-    fn a() { line.contains("CIRIS_PERSIST_TEST_PG_URL") && line.contains("env::var") }
+-invalid:
+-  - |
+-    fn a() { let d = std::env::var("CIRIS_PERSIST_TEST_PG_URL").unwrap(); }
+-  - |
+-    fn a() { let d = env::var_os("CIRIS_PERSIST_TEST_PG_URL"); }
+-  - |
+-    fn a() { println!("{:?}", std::env::var("CIRIS_PERSIST_TEST_PG_URL")); }
+diff --git a/rule-tests/serial-keys-test.yml b/rule-tests/serial-keys-test.yml
+index 96ffc23..11f0c99 100644
+--- a/rule-tests/serial-keys-test.yml
++++ b/rule-tests/serial-keys-test.yml
+@@ -2,7 +2,7 @@ id: serial-keys
+ valid:
+   - |
+     #[tokio::test]
+-    #[serial_test::serial(postgres)]
++    #[serial_test::serial(engine_singleton)]
+     async fn t() {}
+   - |
+     #[test]
+@@ -31,7 +31,7 @@ invalid:
+     fn t() {}
+   - |
+     #[test]
+-    #[serial(postgres)]
++    #[serial(engine_singleton)]
+     fn t() {}
+   - |
+     #[test]
+diff --git a/rules/expected.json b/rules/expected.json
+index 8d7415b..a3b1e41 100644
+--- a/rules/expected.json
++++ b/rules/expected.json
+@@ -3,19 +3,15 @@
+   "i110-check-consent-scope-tokens": {
+     "src/federation/admission.rs": 0,
+     "src/federation/attestation_admit.rs": 0,
+-    "src/store/postgres.rs": 0,
+     "src/store/sqlite.rs": 0
+   },
+   "i26-cached-content-master": {
+-    "src/store/postgres.rs": 1,
+     "src/store/sqlite.rs": 1
+   },
+   "i26-uncached-content-master": {
+-    "src/store/postgres.rs": 0,
+     "src/store/sqlite.rs": 0
+   },
+   "i448-prev-head-check": {
+-    "src/store/postgres.rs": 0,
+     "src/store/sqlite.rs": 0
+   },
+   "i14-storage-floor-blobs": {
+@@ -36,9 +32,6 @@
+   "620-sync-signing-verb": {
+     "src/**/*.rs": 0
+   },
+-  "pg-provisioner-env-read": {
+-    "src/**/*.rs": 0
+-  },
+   "cfg-test-forms": {
+     "src/**/*.rs": 0
+   },
+diff --git a/rules/i110-check-consent-scope-tokens.yml b/rules/i110-check-consent-scope-tokens.yml
+index d2d3905..e8caf6b 100644
+--- a/rules/i110-check-consent-scope-tokens.yml
++++ b/rules/i110-check-consent-scope-tokens.yml
+@@ -10,6 +10,5 @@ rule:
+     regex: '(^|::|\.)check_consent_scope_tokens$'
+ files:
+   - src/store/sqlite.rs
+-  - src/store/postgres.rs
+   - src/federation/admission.rs
+   - src/federation/attestation_admit.rs
+diff --git a/rules/i26-cached-content-master.yml b/rules/i26-cached-content-master.yml
+index f08e24a..a337571 100644
+--- a/rules/i26-cached-content-master.yml
++++ b/rules/i26-cached-content-master.yml
+@@ -10,4 +10,3 @@ rule:
+     regex: '(^|::|\.)resolve_persisted_content_master_cached$'
+ files:
+   - src/store/sqlite.rs
+-  - src/store/postgres.rs
+diff --git a/rules/i26-uncached-content-master.yml b/rules/i26-uncached-content-master.yml
+index b2e5aac..f34504c 100644
+--- a/rules/i26-uncached-content-master.yml
++++ b/rules/i26-uncached-content-master.yml
+@@ -10,4 +10,3 @@ rule:
+     regex: '(^|::|\.)resolve_persisted_content_master$'
+ files:
+   - src/store/sqlite.rs
+-  - src/store/postgres.rs
+diff --git a/rules/i448-prev-head-check.yml b/rules/i448-prev-head-check.yml
+index a59fab6..492c79c 100644
+--- a/rules/i448-prev-head-check.yml
++++ b/rules/i448-prev-head-check.yml
+@@ -17,4 +17,3 @@ rule:
+       regex: '^(store_planned_supersede)$'
+ files:
+   - src/store/sqlite.rs
+-  - src/store/postgres.rs
+diff --git a/rules/pg-provisioner-env-read.yml b/rules/pg-provisioner-env-read.yml
+deleted file mode 100644
+index b08b8d4..0000000
+--- a/rules/pg-provisioner-env-read.yml
++++ /dev/null
+@@ -1,21 +0,0 @@
+-# store/postgres.rs::every_postgres_test_goes_through_the_provisioner: nothing
+-# under src/ but src/test_pg.rs reads CIRIS_PERSIST_TEST_PG_URL from the
+-# environment; a direct read gets the SHARED database. Expected 0.
+-id: pg-provisioner-env-read
+-language: rust
+-severity: hint
+-message: "a direct read of CIRIS_PERSIST_TEST_PG_URL"
+-rule:
+-  any:
+-    - kind: call_expression
+-      all:
+-        - has: {field: function, regex: '(^|::)env::var\w*$'}
+-        - has: {field: arguments, stopBy: end, kind: string_content, regex: '^CIRIS_PERSIST_TEST_PG_URL$'}
+-    - kind: token_tree
+-      all:
+-        - has: {kind: identifier, regex: '^var\w*$', stopBy: end}
+-        - has: {kind: string_content, regex: '^CIRIS_PERSIST_TEST_PG_URL$', stopBy: end}
+-files:
+-  - src/**/*.rs
+-ignores:
+-  - src/test_pg.rs
+diff --git a/rules/serial-keys.yml b/rules/serial-keys.yml
+index ea14c29..62466fc 100644
+--- a/rules/serial-keys.yml
++++ b/rules/serial-keys.yml
+@@ -1,11 +1,6 @@
+ # CIRISPersist#1003 — every `#[serial_test::serial(…)]` names the shared
+ # resource it guards, from this closed list, one line of reason each:
+ #
+-#   postgres               under `cargo test` (one process) `test_pg::dsn()` hands
+-#                          every test that process's ONE database; this lock is
+-#                          what isolates them there. Inert under nextest (a process,
+-#                          so a database, per test). A test that owns its database
+-#                          (`isolated_dsn`/`empty_dsn`) or touches none carries none.
+ #   test_anchor_env        mutates the anchor environment variables (process-global;
+ #                          integration binaries only, #738).
+ #   engine_singleton       installs the process-global PyO3 `ENGINE_SINGLETON`.
+@@ -27,7 +22,7 @@ rule:
+   kind: attribute_item
+   regex: '^#\[\s*(serial_test::)?(serial|parallel|file_serial)\b'
+   not:
+-    regex: '^#\[\s*serial_test::serial\s*\(\s*(postgres|test_anchor_env|engine_singleton|gil_teardown|runtime_teardown_gauge|env_ciris_data_dir|genesis_scratch)(\s*,\s*(postgres|test_anchor_env|engine_singleton|gil_teardown|runtime_teardown_gauge|env_ciris_data_dir|genesis_scratch))*\s*\)\s*\]$'
++    regex: '^#\[\s*serial_test::serial\s*\(\s*(test_anchor_env|engine_singleton|gil_teardown|runtime_teardown_gauge|env_ciris_data_dir|genesis_scratch)(\s*,\s*(test_anchor_env|engine_singleton|gil_teardown|runtime_teardown_gauge|env_ciris_data_dir|genesis_scratch))*\s*\)\s*\]$'
+ files:
+   - src/**/*.rs
+   - tests/**/*.rs
+diff --git a/scripts/ci_feature_matrix.py b/scripts/ci_feature_matrix.py
+index 114d71a..3444695 100755
+--- a/scripts/ci_feature_matrix.py
++++ b/scripts/ci_feature_matrix.py
+@@ -46,8 +46,6 @@ Usage:
+     scripts/ci_feature_matrix.py legs            # matrix-leg names, one per line
+     scripts/ci_feature_matrix.py set <name>      # space-separated cargo feature string
+                                                  # (a leg, a rider, `lint` or `all`)
+-    scripts/ci_feature_matrix.py anchor-tests    # `--test X` for each file that needs
+-                                                 # `postgres` and `test-anchor` together
+     scripts/ci_feature_matrix.py report          # human-readable coverage table
+     scripts/ci_feature_matrix.py alone           # features that must compile ALONE
+                                                  # (CIRISPersist#1030), one per line
+@@ -69,10 +67,10 @@ NEXTEST_TOML = REPO / ".config" / "nextest.toml"
+ 
+ # ── The plan ────────────────────────────────────────────────────────────────
+ 
+-#: Carried by every test leg: both backends + the HTTP surface + the FFI. The
++#: Carried by every test leg: the SQLite backend + the HTTP surface + the FFI. The
+ #: substrate axes below are `cfg`-independent of each other, so one leg per
+ #: axis parallelizes instead of summing (see ci.yml's matrix comment).
+-BASE = ("postgres", "pyo3", "sqlite")
++BASE = ("pyo3-sqlite", "sqlite")
+ 
+ #: One leg per substrate axis, each = BASE + itself. These exist for
+ #: wall-clock, not for coverage — `rest` would cover them too.
+@@ -104,16 +102,13 @@ LINT_SHIPPED = BASE + AXIS_LEGS
+ #: needs its own invocation, and nextest's process isolation is load-bearing
+ #: because the genesis fixtures use `std::env::set_var`.
+ #:
+-#: v63.5.0 (CIRISPersist#1322) — `test-anchor-pg` rides that row as a second
+-#: step. A test file gated on both `postgres` and `test-anchor`, or the postgres
+-#: half of one, was compiled by clippy and run by nothing: no invocation enabled
+-#: the two together. It runs only those files (`anchor-tests` lists them).
++#: 64.0.0 — `scrub` rides the row. Three test files are gated on `sqlite`,
++#: `scrub` and `test-anchor` together (`age_self_declared`, `ask_people_count`,
++#: `trace_run_kind`). Their SQLite halves ran in the row `test-anchor-pg`
++#: (CIRISPersist#1322), which went with PostgreSQL; in the `ceg` row some of those
++#: halves are ignored on purpose, for they ask for SQLite itself.
+ RIDERS: dict[str, tuple[str, tuple[str, ...]]] = {
+-    "test-anchor": ("test-anchor", ("sqlite", "test-anchor")),
+-    "test-anchor-pg": (
+-        "test-anchor",
+-        ("postgres", "scrub", "sqlite", "test-anchor"),
+-    ),
++    "test-anchor": ("test-anchor", ("scrub", "sqlite", "test-anchor")),
+     # CIRISPersist#1389 — the CEG store has two. `ceg`, a row of its own with a
+     # derived set (`ceg_row`), runs the whole suite with an SQLite address opening
+     # the new store. `ceg-shipped` rides it: the store as a host builds it, without
+@@ -122,7 +117,7 @@ RIDERS: dict[str, tuple[str, tuple[str, ...]]] = {
+     # store with itself.
+     "ceg-shipped": (
+         "ceg",
+-        ("ceg", "cirisgraph", "encrypted-kv", "host", "postgres", "scrub", "sqlite", "test-anchor"),
++        ("ceg", "cirisgraph", "encrypted-kv", "host", "scrub", "sqlite", "test-anchor"),
+     ),
+ }
+ 
+@@ -203,9 +198,7 @@ def closure(seeds: list[str]) -> set[str]:
+ 
+ def ceg_row() -> list[str]:
+     """Every feature that a test leg runs and that can be built without Python,
+-    with the switch that opens the CEG store at an SQLite address. Postgres is in
+-    it for the files that need both; the row leaves their postgres halves out by
+-    name (`ci.yml`), for they run where they always did."""
++    with the switch that opens the CEG store at an SQLite address."""
+     python = {f for f in declared_features() if "_pyffi" in closure([f])}
+     return [f for f in declared_features() if f not in python and f not in NOT_TESTED]
+ 
+@@ -308,15 +301,6 @@ def never_run() -> list[str]:
+     return out
+ 
+ 
+-def anchor_tests() -> list[str]:
+-    """The test files `test-anchor-pg` runs: each that names both features."""
+-    return [
+-        p.stem
+-        for p in sorted(TESTS.glob("*.rs"))
+-        if '"test-anchor"' in (t := p.read_text()) and '"postgres"' in t
+-    ]
+-
+-
+ def feature_set(leg: str) -> str:
+     if leg == "lint":
+         return " ".join(LINT_SHIPPED)
+@@ -421,11 +405,6 @@ def check() -> int:
+             f"code and never runs it (CIRISPersist#1322). Loosen the gate, or give "
+             f"it an invocation."
+         )
+-    if "ci_feature_matrix.py anchor-tests" not in CI_YML.read_text():
+-        problems.append(
+-            "ci.yml no longer runs the files `ci_feature_matrix.py anchor-tests` "
+-            "lists: their postgres halves run nowhere (CIRISPersist#1322)."
+-        )
+ 
+     # 3. COMPILE coverage: the totality anchor is still in the workflow.
+     ci = CI_YML.read_text()
+@@ -557,8 +536,7 @@ def check() -> int:
+             "the bench row no longer restricts itself to bench targets",
+         ),
+         (
+-            "-E '${{ matrix.substrate.leg == 'ceg' && 'not kind(bench) and not test(/postgres/)' || "
+-            "matrix.substrate.gauntlet && 'not kind(bench)' || "
++            "-E '${{ matrix.substrate.gauntlet && 'not kind(bench)' || "
+             "'not kind(bench) and not test(/substrate_machine/)' }}'",
+             "the test rows no longer exclude the bench targets on BOTH branches "
+             "of the gauntlet switch, so benches run under the suite's per-test "
+@@ -651,9 +629,6 @@ def main(argv: list[str]) -> int:
+             raise SystemExit("usage: ci_feature_matrix.py set <leg>")
+         print(feature_set(argv[2]))
+         return 0
+-    if cmd == "anchor-tests":
+-        print(" ".join(f"--test {n}" for n in anchor_tests()))
+-        return 0
+     if cmd == "alone":
+         print("\n".join(ALONE_COMPILE))
+         return 0
+diff --git a/scripts/earlier_form_doors.py b/scripts/earlier_form_doors.py
+index 3ad608f..2cfc0b6 100644
+--- a/scripts/earlier_form_doors.py
++++ b/scripts/earlier_form_doors.py
+@@ -58,9 +58,8 @@ CALLED from the previous body (`name(`, or `name::<..>(`, comments and
+ literals blanked, test code removed); a federation or store hop at the top
+ level of its body, a host-dispatch hop (src/engine.rs, src/ffi/) anywhere.
+ 
+-A trait door is checked on EVERY backend: in each of
+-`impl FederationDirectory for SqliteBackend` (store/sqlite.rs) and `... for
+-PostgresBackend` (store/postgres.rs) its override's body, or the trait's
++A trait door is checked on EVERY backend: in
++`impl FederationDirectory for SqliteBackend` (store/sqlite.rs) its override's body, or the trait's
+ default body where a backend does not override, must call the first hop. The
+ generated double (directory_double.rs) delegates to a real backend, which is
+ where the rule runs; it is not a door of its own.
+@@ -94,10 +93,7 @@ TRAITS = (
+     (TRAIT_FILE, TRAIT_NAME),
+     ("src/federation/blobs.rs", "BlobStorage"),
+ )
+-BACKENDS = (
+-    ("src/store/sqlite.rs", "SqliteBackend"),
+-    ("src/store/postgres.rs", "PostgresBackend"),
+-)
++BACKENDS = (("src/store/sqlite.rs", "SqliteBackend"),)
+ PYO3_FILES_GLOB = ("src/ffi/pyo3.rs", "src/ffi/pyo3/*.rs")
+ SERVER_GLOB = "src/server/*.rs"
+ 
+@@ -1269,7 +1265,6 @@ def _write_fixture(d: Path, overrides: dict[str, str] | None = None) -> None:
+         "src/federation/door_x.rs": FIX_DOOR,
+         "src/federation/some_invariants.rs": "fn put_x(j: SignedFamily) { }\n",
+         "src/store/sqlite.rs": FIX_SQLITE,
+-        "src/store/postgres.rs": FIX_SQLITE.replace("SqliteBackend", "PostgresBackend"),
+         "src/ffi/pyo3.rs": FIX_PYO3,
+         "src/server/mod.rs": FIX_SERVER,
+         TSV: FIX_TSV,
+@@ -1380,10 +1375,10 @@ def _self_test() -> int:
+         ("a test cfg that does not parse is red",
+          {"src/federation/door_x.rs": "#[cfg(all(test,, ))]\nfn x() {}\n" + FIX_DOOR},
+          "a test cfg this gate cannot read"),
+-        ("one backend that skips the hop is red",
+-         {"src/store/postgres.rs": FIX_SQLITE.replace("SqliteBackend", "PostgresBackend").replace(
++        ("a backend that skips the hop is red",
++         {"src/store/sqlite.rs": FIX_SQLITE.replace(
+              "crate::federation::door_x::plan_family(family).await", "store_family(family).await")},
+-         "src/store/postgres.rs::put_family does not call `plan_family(`"),
++         "src/store/sqlite.rs::put_family does not call `plan_family(`"),
+         ("a backend override of a defaulted door is read, not the default",
+          {"src/store/sqlite.rs": FIX_SQLITE.replace(
+              "    async fn put_local_note",
+@@ -1437,8 +1432,7 @@ def _self_test() -> int:
+          "is `composite` but still calls an earlier-form verifier (verify_hybrid_via_directory)"),
+         ("a second door trait (BlobStorage) is inventoried: an object door with no row is red",
+          {"src/federation/blobs.rs": FIX_BLOBS,
+-          "src/store/sqlite.rs": FIX_SQLITE + FIX_BLOBS_IMPL,
+-          "src/store/postgres.rs": (FIX_SQLITE + FIX_BLOBS_IMPL).replace("SqliteBackend", "PostgresBackend")},
++          "src/store/sqlite.rs": FIX_SQLITE + FIX_BLOBS_IMPL},
+          "UNCLASSIFIED trait door `put_claim`"),
+         ("a node-local door without the producer rule is red",
+          {"src/server/mod.rs": FIX_SERVER.replace(
+diff --git a/scripts/earlier_form_doors.tsv b/scripts/earlier_form_doors.tsv
+index 4f55e10..5078390 100644
+--- a/scripts/earlier_form_doors.tsv
++++ b/scripts/earlier_form_doors.tsv
+@@ -12,7 +12,7 @@ trait	put_wholeness_witness	composite	federation/evidence_admit.rs::put_wholenes
+ trait	widen_audience	exempt	-	the widening of a row this node holds: it reads the prior and ends in a named Unsupported (the authored put is deleted at v63.0.0); no object is verified or written
+ pyo3	agent_graph_put_edge	exempt	-	a producer: takes an unsigned edge of the agent's own graph, stores it and signs the engine's own edition-2 row of it; no signed object is admitted
+ pyo3	agent_graph_put_node	exempt	-	a producer: takes an unsigned node of the agent's own graph, stores it and signs the engine's own edition-2 row of it; no signed object is admitted
+-pyo3	audit_record_entry	composite	audit/sqlite.rs::record_entry > audit/verify.rs::verify_entry_signature | audit/postgres.rs::record_entry > audit/verify.rs::verify_entry_signature	F0-cp8: ONE composite over the entry's binary preimage under the signer's identity-ref (CC 6.1.3); a lone Ed25519 is refused verify_component_signature
++pyo3	audit_record_entry	composite	audit/sqlite.rs::record_entry > audit/verify.rs::verify_entry_signature	F0-cp8: ONE composite over the entry's binary preimage under the signer's identity-ref (CC 6.1.3); a lone Ed25519 is refused verify_component_signature
+ pyo3	ceremony_record	exempt	-	agent-local store of an unsigned record; no signed object is admitted
+ pyo3	cirisgraph_upsert_edge	exempt	-	agent-local store of an unsigned record; no signed object is admitted
+ pyo3	cirisgraph_upsert_node	exempt	-	agent-local store of an unsigned record; no signed object is admitted
+diff --git a/scripts/mutants/scope-5912-pool.txt b/scripts/mutants/scope-5912-pool.txt
+deleted file mode 100644
+index 96c0d8a..0000000
+--- a/scripts/mutants/scope-5912-pool.txt
++++ /dev/null
+@@ -1,21 +0,0 @@
+-# Mutation scope: the Postgres pool's size floor and its typed starvation
+-# error (v59.1.2). On v59.1.1, `PostgresBackend::connect` left deadpool's
+-# default: 2 x CPUs (2 on a 1-vCPU node) and no timeouts. Doors that held a
+-# pooled client across a second checkout wedged the node for good.
+-# `pool_config` floors the size at 16 and sets every timeout; `checkout`
+-# turns a wait timeout into `CheckoutError::Exhausted`. The drop points that
+-# un-nest the doors are statement deletions, which cargo-mutants generates
+-# no operator for. Each one witnessed was removed by hand and its witness
+-# went red (I1482, I1483).
+-# cargo-mutants generates 2 mutants here: `pool_config` -> Default is
+-# caught (by I1480, I1481, I1482 and I1483, which all build a pool with it);
+-# `checkout` -> Ok(Default) is unviable (a pooled Object has no Default).
+-# 0 missed (measured 2026-10-30).
+-# Grammar: docs/MUTATION_TESTING.md.
+-# v62.8 (the nightly's "no tests to run"): I1480-I1483 are gone with the v61/v62
+-# refactors. The witnesses that go red under `pool_config -> Default` today
+-# (slice-gate run 48999650549, every lib test run) are I1553
+-# (`foreign_runtime_1231_invariants`) and I320c (`postgres_runtime_connect`).
+-tests: test(/i1553|i320c/)
+-src/store/postgres.rs pool_config
+-src/store/postgres.rs checkout
+diff --git a/scripts/mutants/scope-s0-hard-case.txt b/scripts/mutants/scope-s0-hard-case.txt
+index 4ecfc04..72d5859 100644
+--- a/scripts/mutants/scope-s0-hard-case.txt
++++ b/scripts/mutants/scope-s0-hard-case.txt
+@@ -33,8 +33,7 @@
+ # `store::silo_read_witnesses` (kind, recency, emitter and the unfiltered read).
+ 
+ tests: test(/i1165|silo_read_witnesses/)
+-features: postgres,sqlite
++features: sqlite
+ 
+ src/federation/hard_case.rs project_hard_case_row hard_case_envelope
+ src/store/sqlite.rs list_hard_case_events
+-src/store/postgres.rs list_hard_case_events
+diff --git a/scripts/mutants/scope-s2-rooms.txt b/scripts/mutants/scope-s2-rooms.txt
+index 03f0c88..a28f44c 100644
+--- a/scripts/mutants/scope-s2-rooms.txt
++++ b/scripts/mutants/scope-s2-rooms.txt
+@@ -43,4 +43,3 @@ tests: test(/i150[0-9]|i151[0-4]|i1516|i1521|i162[0-5]|consensus::tests|i712_|i7
+ src/federation/crossing.rs same_placement
+ src/federation/attestation_query.rs lifecycle_predicate
+ src/store/sqlite.rs composer_replay_held
+-src/store/postgres.rs composer_replay_held
+diff --git a/scripts/mutants/scope-s4a-plans.txt b/scripts/mutants/scope-s4a-plans.txt
+index d0d8480..224d017 100644
+--- a/scripts/mutants/scope-s4a-plans.txt
++++ b/scripts/mutants/scope-s4a-plans.txt
+@@ -20,12 +20,10 @@
+ #
+ # Grammar: docs/MUTATION_TESTING.md "Scope files".
+ tests: test(/accord|location_proof|touch_claim|wholeness|witness_corpus|erasure|dsar|delete_traces|fountain|aggregat|scores|attestation_log|registration_history|derived_hex|rendition|peer_record|add_peer|known_wire|wire_hash|purge_put|revoke_trust|trust_revocation|chunk|stream_sth|delivery_receipt|holding_claim|stream_dek|adopt_sealed|seal_stream|dag_manifest|put_blob|store_blob_local|tombstone|one_connection_pool|pool_checkout_gate|^store::parity::|blob_surface_gates::|doors_takedown_invariants::|media_source_invariants::|holder_claim_index_invariants::|row_type_invariants::|scores_read_audit::/)
+-features: postgres,sqlite,cirisaudit
++features: sqlite,cirisaudit
+ 
+ src/federation/evidence_admit.rs
+ src/federation/directory_admit.rs
+ src/federation/blob_admit.rs
+ src/store/backend_plan.rs
+ src/federation/steward_purge.rs refuse_tombstoned_at_write refuse_standing_notice
+-src/store/postgres.rs checkout_bounded fmt
+-src/audit/merkle_store.rs from_backend
+diff --git a/scripts/mutants/scope-s4b-plans.txt b/scripts/mutants/scope-s4b-plans.txt
+index 0c5c53c..2291572 100644
+--- a/scripts/mutants/scope-s4b-plans.txt
++++ b/scripts/mutants/scope-s4b-plans.txt
+@@ -24,7 +24,7 @@
+ #
+ # Grammar: docs/MUTATION_TESTING.md "Scope files".
+ tests: test(/transport|destination|provenance|self_at_login|occurrence|family|roster|group_plane|group_amendment|hard_case|supersede|lineage_head|roster_head|rc5_adopts|cohort|amend|dissol|^store::parity::|ast_gate_parity::|device_readd_invariants::|i1622/)
+-features: postgres,sqlite,cirisaudit
++features: sqlite,cirisaudit
+ 
+ src/federation/transport_admit.rs
+ src/federation/occurrence_admit.rs
+diff --git a/scripts/mutants/scope-s5-memory-retire.txt b/scripts/mutants/scope-s5-memory-retire.txt
+index 5b51698..7c42ef9 100644
+--- a/scripts/mutants/scope-s5-memory-retire.txt
++++ b/scripts/mutants/scope-s5-memory-retire.txt
+@@ -35,7 +35,7 @@
+ # opts in and hides the rest.
+ 
+ tests: test(/i1321|i1323|i1813|i1814|the_clone_is_migrated|silo_read_witnesses/)
+-features: postgres,sqlite
++features: sqlite
+ 
+ src/federation/attestation_query.rs lifecycle_predicate
+ src/ceg/list/federation.rs hiding_composers
+diff --git a/scripts/mutants_scopes_check.py b/scripts/mutants_scopes_check.py
+index edcacd3..8851204 100755
+--- a/scripts/mutants_scopes_check.py
++++ b/scripts/mutants_scopes_check.py
+@@ -217,7 +217,7 @@ def disk_identifiers() -> set[str]:
+         for p in root.rglob("*.rs"):
+             out.update(m[1] for m in IDENT.findall(p.read_text(encoding="utf-8", errors="replace")))
+     # `mod name;` file modules and the macro-generated backend modules.
+-    out.update({"memory", "sqlite", "postgres", "tests"})
++    out.update({"memory", "sqlite", "tests"})
+     return out
+ 
+ 
+diff --git a/scripts/size_report.py b/scripts/size_report.py
+index 895c882..6fe7369 100644
+--- a/scripts/size_report.py
++++ b/scripts/size_report.py
+@@ -9,7 +9,7 @@
+ 
+ One row per `src/**/*.rs` file: code, comment and blank lines (tokei's three
+ columns, counted here with the stdlib so no tool has to be installed), plus a
+-`BACKENDS` row (src/store/{sqlite,postgres}.rs summed) and a `TOTAL` row.
++`BACKENDS` row (src/store/sqlite.rs) and a `TOTAL` row.
+ Rows are sorted by path; the file carries no version and no date, so it only
+ changes when src/ does.
+ 
+@@ -38,13 +38,13 @@ import sys
+ from pathlib import Path
+ 
+ TARGET = "evidence/size.tsv"
+-BACKENDS = ("src/store/sqlite.rs", "src/store/postgres.rs")
++BACKENDS = ("src/store/sqlite.rs",)
+ 
+ HEADER = """\
+ # evidence/size.tsv — per-file line counts of src/**/*.rs (CIRISPersist#934).
+ # GENERATED by `scripts/size_report.py write`; `check` diffs the working tree
+ # against it (or `--against <ref>`). Comment-aware, #[cfg(test)]-blind.
+-# BACKENDS = src/store/{sqlite,postgres}.rs summed; TOTAL = every row.
++# BACKENDS = src/store/sqlite.rs; TOTAL = every row.
+ path\tcode\tcomment\tblank\tlines
+ """
+ 
+@@ -252,7 +252,7 @@ def main(argv: list[str]) -> int:
+     ck.add_argument("--against", metavar="REF",
+                     help="baseline = src/ at this git ref (default: the committed tsv)")
+     ck.add_argument("--fail-if-backends-grew", action="store_true",
+-                    help="exit 1 if src/store/{sqlite,postgres}.rs grew in total")
++                    help="exit 1 if src/store/sqlite.rs grew")
+     args = ap.parse_args(argv[1:])
+ 
+     base = root()
+diff --git a/scripts/size_report_test.py b/scripts/size_report_test.py
+index 21e5e8e..350a9cd 100644
+--- a/scripts/size_report_test.py
++++ b/scripts/size_report_test.py
+@@ -86,7 +86,6 @@ def tree(base: Path, files: dict[str, str]) -> None:
+ FILES = {
+     "src/lib.rs": "pub mod store;\n// c\n",
+     "src/store/sqlite.rs": "fn s() {}\n\n",
+-    "src/store/postgres.rs": "fn p() {}\n",
+     "src/ünïcode.rs": "fn u() {}\n",
+     "src/data.json": "{}\n",
+ }
+@@ -110,8 +109,8 @@ class Table(unittest.TestCase):
+         self.assertEqual(body[0], "path\tcode\tcomment\tblank\tlines")
+         paths = [l.split("\t")[0] for l in body[1:]]
+         self.assertEqual(paths, sorted(p for p in FILES if p.endswith(".rs")) + ["BACKENDS", "TOTAL"])
+-        self.assertIn("BACKENDS\t2\t0\t1\t3", body)
+-        self.assertIn("TOTAL\t4\t1\t1\t6", body)
++        self.assertIn("BACKENDS\t1\t0\t1\t2", body)
++        self.assertIn("TOTAL\t3\t1\t1\t5", body)
+ 
+     def test_write_is_stable(self):
+         run(["write"], self.root)
+@@ -131,11 +130,11 @@ class Table(unittest.TestCase):
+         rc, out, _ = run(["check"], self.root)
+         self.assertEqual(rc, 0)
+         self.assertRegex(out, r"src/store/sqlite\.rs\s+2\s+3\s+\+1")
+-        self.assertRegex(out, r"BACKENDS\s+3\s+4\s+\+1")
++        self.assertRegex(out, r"BACKENDS\s+2\s+3\s+\+1")
+ 
+     def test_fail_if_backends_grew_is_red_on_growth(self):
+         run(["write"], self.root)
+-        tree(self.root, {"src/store/postgres.rs": "fn p() {}\nfn q() {}\n"})
++        tree(self.root, {"src/store/sqlite.rs": "fn s() {}\nfn q() {}\n\n"})
+         rc, out, _ = run(["check", "--fail-if-backends-grew"], self.root)
+         self.assertEqual(rc, 1)
+         self.assertIn("RED", out)
+@@ -146,7 +145,7 @@ class Table(unittest.TestCase):
+                          "src/store/sqlite.rs": "fn s() {}\n"})
+         rc, out, _ = run(["check", "--fail-if-backends-grew"], self.root)
+         self.assertEqual(rc, 0, out)
+-        self.assertRegex(out, r"BACKENDS\s+3\s+2\s+-1")
++        self.assertRegex(out, r"BACKENDS\s+2\s+1\s+-1")
+ 
+     def test_added_and_removed_files_are_named(self):
+         run(["write"], self.root)
+@@ -167,7 +166,7 @@ class Table(unittest.TestCase):
+         git("init", "-q")
+         git("-c", "user.name=t", "-c", "user.email=t@t", "add", "-A")
+         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base")
+-        tree(self.root, {"src/store/postgres.rs": "fn p() {}\nfn q() {}\n"})
++        tree(self.root, {"src/store/sqlite.rs": "fn s() {}\nfn q() {}\n\n"})
+         rc, out, _ = run(["check", "--against", "HEAD", "--fail-if-backends-grew"], self.root)
+         self.assertEqual(rc, 1, out)
+         self.assertIn("working tree vs HEAD", out)
+diff --git a/src/ast_gate_parity.rs b/src/ast_gate_parity.rs
+index f6e3ce5..d0666bd 100644
+--- a/src/ast_gate_parity.rs
++++ b/src/ast_gate_parity.rs
+@@ -79,11 +79,6 @@ const GUARDS: &[(&str, &str, &str)] = &[
+         "src/ffi/pyo3.rs",
+         "no_sync_signing_verb_is_called_from_persists_own_tree",
+     ),
+-    (
+-        "pg-provisioner-env-read",
+-        "src/store/postgres.rs",
+-        "every_postgres_test_goes_through_the_provisioner",
+-    ),
+     ("cfg-test-forms", "", ""),
+     // CIRISPersist#1003 — the serial_test key registry; new with its rule.
+     ("serial-keys", "", ""),
+diff --git a/src/federation/blob_surface_gates.rs b/src/federation/blob_surface_gates.rs
+index c723c18..9bac38b 100644
+--- a/src/federation/blob_surface_gates.rs
++++ b/src/federation/blob_surface_gates.rs
+@@ -156,7 +156,8 @@ mod tests {
+     /// backend that calls it directly bypasses the cache.
+     #[test]
+     fn i26_backends_resolve_the_content_master_through_the_cache() {
+-        for rel in ["src/store/sqlite.rs", "src/store/postgres.rs"] {
++        #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
++        for rel in ["src/store/sqlite.rs"] {
+             let text = production_only(&src(rel));
+             let cached = text
+                 .matches("resolve_persisted_content_master_cached(")
+@@ -315,16 +316,10 @@ mod tests {
+     /// text with a good and a bad delete, or it could not be seen to work.
+     #[test]
+     fn i288_every_stream_chunk_delete_clears_its_counters() {
+-        let tables = [
+-            (
+-                "src/store/sqlite.rs",
+-                "DELETE FROM federation_stream_chunks",
+-            ),
+-            (
+-                "src/store/postgres.rs",
+-                "DELETE FROM cirislens.federation_stream_chunks",
+-            ),
+-        ];
++        let tables = [(
++            "src/store/sqlite.rs",
++            "DELETE FROM federation_stream_chunks",
++        )];
+         for (_, table) in tables {
+             let planted = format!(
+                 "    fn clears(&self) {{\n        run(\"{table} WHERE a\");\n        \
+diff --git a/src/federation/key_plane_retired_invariants.rs b/src/federation/key_plane_retired_invariants.rs
+index be6c483..0cd6c5e 100644
+--- a/src/federation/key_plane_retired_invariants.rs
++++ b/src/federation/key_plane_retired_invariants.rs
+@@ -59,7 +59,6 @@ mod run {
+         for file in [
+             "src/federation/mod.rs",
+             "src/store/sqlite.rs",
+-            "src/store/postgres.rs",
+             "src/ffi/pyo3.rs",
+             "src/federation/directory_double.rs",
+             "python/ciris_persist/ciris_persist.pyi",
+diff --git a/src/observe/tests.rs b/src/observe/tests.rs
+index 979919d..0bac1e4 100644
+--- a/src/observe/tests.rs
++++ b/src/observe/tests.rs
+@@ -172,10 +172,8 @@ const SHARED_FOLD_DOORS: &[(&str, &str)] =
+ #[test]
+ fn i551_each_backend_records_under_its_own_label() {
+     let files = code_outside_observe();
+-    for (file, own) in [
+-        ("store/sqlite.rs", "Sqlite"),
+-        ("store/postgres.rs", "Postgres"),
+-    ] {
++    #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
++    for (file, own) in [("store/sqlite.rs", "Sqlite")] {
+         let (_, code) = files
+             .iter()
+             .find(|(p, _)| p.ends_with(file))
+diff --git a/src/store/edition_baseline.rs b/src/store/edition_baseline.rs
+index c12bd29..a4e9cfe 100644
+--- a/src/store/edition_baseline.rs
++++ b/src/store/edition_baseline.rs
+@@ -6,7 +6,7 @@
+ //! then whatever appends after it (V301, V302, ...). The baseline's first part
+ //! is edition 1's schema as V216 left it, object for object; its last part is
+ //! the edition-2 additions, [`EDITION_TWO_ADDITIONS`], and the columns
+-//! [`KEYS_EDITION_TWO_SQLITE`] / [`KEYS_EDITION_TWO_POSTGRES`] add to
++//! [`KEYS_EDITION_TWO_SQLITE`] adds to
+ //! `federation_keys`.
+ //!
+ //! The witness (I1950) compares a normalized catalog of what the baseline
+@@ -150,12 +150,6 @@ pub(crate) const ATTESTATIONS_RESTATEMENT_INDEX: (&str, &str) = (
+     "federation_attestations_restatement",
+     "CREATE INDEX federation_attestations_restatement ON federation_attestations (attesting_key_id, restatement_key) WHERE restatement_key IS NOT NULL",
+ );
+-/// The PostgreSQL twin: the column and the index, as V300 states them.
+-#[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+-pub(crate) const ATTESTATIONS_EDITION_TWO_POSTGRES: &[&str] = &[
+-    "ALTER TABLE cirislens.federation_attestations ADD COLUMN restatement_key text;",
+-    "CREATE INDEX federation_attestations_restatement ON cirislens.federation_attestations USING btree (attesting_key_id, restatement_key) WHERE (restatement_key IS NOT NULL);",
+-];
+ /// v62.0.0 (WD-fix1) — the withdrawn-content sweep's index, an edition-2
+ /// object on an edition-1 table (P8-fix14's restatement index is the
+ /// precedent): `(name, SQLite DDL as sqlite_schema stores it)`.
+@@ -164,10 +158,7 @@ pub(crate) const ATTESTATIONS_WITHDRAWALS_INDEX: (&str, &str) = (
+     "federation_attestations_withdrawals",
+     "CREATE INDEX federation_attestations_withdrawals ON federation_attestations (admitted_at, attestation_id) WHERE attestation_type IN ('withdraws', 'recants')",
+ );
+-/// Its PostgreSQL DDL, as V300 states it.
+-#[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+-pub(crate) const ATTESTATIONS_WITHDRAWALS_INDEX_POSTGRES: &str = "CREATE INDEX federation_attestations_withdrawals ON cirislens.federation_attestations USING btree (admitted_at, attestation_id) WHERE (attestation_type = ANY (ARRAY['withdraws'::text, 'recants'::text]));";
+-/// The column [`ATTESTATIONS_EDITION_TWO_POSTGRES`] adds.
++/// The column [`ATTESTATIONS_EDITION_TWO_SQLITE`] adds.
+ #[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+ pub(crate) const ATTESTATIONS_EDITION_TWO_COLUMNS: &[&str] = &["restatement_key"];
+ 
+@@ -181,13 +172,6 @@ pub(crate) const STAMP_RANGE_SQLITE: (&str, &str) = (
+     "withdraws_admission_rule BETWEEN 0 AND 5",
+ );
+ 
+-/// [`STAMP_RANGE_SQLITE`], as PostgreSQL prints the constraint.
+-#[cfg(test)]
+-pub(crate) const STAMP_RANGE_POSTGRES: (&str, &str) = (
+-    "((withdraws_admission_rule >= 1) AND (withdraws_admission_rule <= 5))",
+-    "((withdraws_admission_rule >= 0) AND (withdraws_admission_rule <= 5))",
+-);
+-
+ /// v62.0.0 (PRE4-V300-a; KR-fix34b; Constitution's ruling (a): a
+ /// reverse-quorum objection to a roster event names that event's ROW in
+ /// `refs.answers`) — the four typed membership tables carry the edition-2 row
+@@ -228,21 +212,9 @@ pub(crate) const MEMBERSHIP_ROW_ID_SQLITE: &str = "    record_row_id BLOB\n
+ #[cfg(test)]
+ pub(crate) const MEMBERSHIP_LEAF_SQLITE: &str = "    leaf                     TEXT NOT NULL DEFAULT 'removal' CHECK (leaf IN ('removal', 'resignation')),\n";
+ 
+-/// The PostgreSQL twin of [`KEYS_EDITION_TWO_SQLITE`], one statement.
+-#[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+-pub(crate) const KEYS_EDITION_TWO_POSTGRES: &str = "ALTER TABLE cirislens.federation_keys\n    ADD COLUMN edition smallint DEFAULT 1 NOT NULL CONSTRAINT federation_keys_edition_check CHECK (edition IN (1, 2)),\n    ADD COLUMN record_row_id bytea CONSTRAINT federation_keys_record_row_id_check CHECK (octet_length(record_row_id) = 32),\n    ADD COLUMN kid bytea CONSTRAINT federation_keys_kid_check CHECK (octet_length(kid) = 32),\n    ADD CONSTRAINT federation_keys_edition_two_ids CHECK (edition <> 2 OR (record_row_id IS NOT NULL AND kid IS NOT NULL));";
+-
+-/// The columns and (PostgreSQL) constraints [`KEYS_EDITION_TWO_POSTGRES`] adds.
++/// The columns [`KEYS_EDITION_TWO_SQLITE`] adds.
+ #[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+ pub(crate) const KEYS_EDITION_TWO_COLUMNS: &[&str] = &["edition", "record_row_id", "kid"];
+-#[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+-pub(crate) const KEYS_EDITION_TWO_PG_CONSTRAINTS: &[&str] = &[
+-    "federation_keys_edition_check",
+-    "federation_keys_record_row_id_check",
+-    "federation_keys_kid_check",
+-    "federation_keys_edition_two_ids",
+-];
+-
+ /// v62.0.0 (F0-cp5; RULINGS "composite signatures only") — the CIRISNode
+ /// delivery attestation's change, made IN V300's edition-1 `CREATE TABLE`
+ /// (V300 is unshipped; no `ALTER … DROP COLUMN`, which a system SQLite older
+@@ -263,17 +235,9 @@ pub(crate) const DELIVERY_SQLITE_DDL: &str = "CREATE TABLE cirisnode_federation_
+ #[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+ pub(crate) const HALT_LATCH_SQLITE_DDL: &str = "CREATE TABLE accord_active_halt (\n    family_key_id        TEXT PRIMARY KEY,\n    active_halt_id       TEXT NOT NULL,\n    set_at               TEXT NOT NULL,            -- RFC-3339\n    latch_json           TEXT CHECK (latch_json IS NULL OR json_valid(latch_json))\n)";
+ 
+-/// The column [`HALT_LATCH_SQLITE_DDL`] adds, on PostgreSQL.
+-#[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+-pub(crate) const HALT_LATCH_PG_COLUMN: (&str, &str) =
+-    ("cirislens.accord_active_halt", "latch_json");
+-
+-/// The delivery-attestation table: its SQLite name, its PostgreSQL name.
++/// The delivery-attestation table: its SQLite name, and the name it had on the second dialect.
+ #[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+-pub(crate) const DELIVERY_TABLE: (&str, &str) = (
+-    "cirisnode_federation_delivery_attestations",
+-    "cirisnode.federation_delivery_attestations",
+-);
++pub(crate) const DELIVERY_TABLE: &str = "cirisnode_federation_delivery_attestations";
+ /// The columns edition 2 removed from the table, and the (PostgreSQL)
+ /// constraints that went with them.
+ #[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+@@ -282,18 +246,9 @@ pub(crate) const DELIVERY_DROPPED_COLUMNS: &[&str] = &[
+     "signature_classical",
+     "signature_pqc",
+ ];
+-#[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+-pub(crate) const DELIVERY_DROPPED_PG_CONSTRAINTS: &[&str] = &[
+-    "federation_delivery_attestations_signature_classical_check",
+-    "federation_delivery_attestations_signature_pqc_check",
+-];
+-/// The column, and the (PostgreSQL) constraint, it adds.
++/// The column it adds.
+ #[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+ pub(crate) const DELIVERY_ADDED_COLUMNS: &[&str] = &["signature_composite"];
+-#[cfg_attr(not(test), allow(dead_code))] // the witnesses read it
+-pub(crate) const DELIVERY_ADDED_PG_CONSTRAINTS: &[&str] =
+-    &["federation_delivery_attestations_signature_composite_check"];
+-
+ /// v62.0.0 (P1-fix8; CC 2.6.1.5, the lead's ruling) — **the ledger facts
+ /// edition 2 makes exact.** Edition 1 stored a credits `balance` and an
+ /// `expertise` as floats; the baseline stores them as postgres `numeric` and
+@@ -309,11 +264,6 @@ pub(crate) fn exact_ledger_fact(line: &str) -> bool {
+         "object\ttable\tcirisnode_credits_ledger\t",
+         "object\ttable\tcirisnode_expertise_ledger\t",
+         "object\tindex\texpertise_routable\t",
+-        // postgres: the two columns, the range check, the routable index.
+-        "col\tcirisnode.credits_ledger\t5\tbalance\t",
+-        "col\tcirisnode.expertise_ledger\t4\texpertise\t",
+-        "con\tcirisnode.expertise_ledger\texpertise_ledger_expertise_check\t",
+-        "idx\tCREATE INDEX expertise_routable ON cirisnode.expertise_ledger ",
+     ];
+     PREFIXES.iter().any(|p| line.starts_with(p))
+ }
+@@ -330,10 +280,6 @@ pub(crate) fn rekeyed_manifest_fact(line: &str) -> bool {
+         "object\ttable\tfederation_dag_chunks\t",
+         "object\tindex\tfederation_dag_chunks_by_chunk\t",
+         "object\tindex\tfederation_dag_chunks_by_stream\t",
+-        // postgres: the primary key, the index under it, the second index.
+-        "con\tcirislens.federation_dag_chunks\tfederation_dag_chunks_pkey\t",
+-        "idx\tCREATE UNIQUE INDEX federation_dag_chunks_pkey ON ",
+-        "idx\tCREATE INDEX federation_dag_chunks_by_stream ON ",
+     ];
+     PREFIXES.iter().any(|p| line.starts_with(p))
+ }
+@@ -450,20 +396,12 @@ mod tests {
+             .expect("the frozen edition-1 catalog");
+         let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+         // v62.0.0 (KR-fix18.stamp) — the stamp's range, edited in V300's
+-        // CREATE TABLE on both dialects (0 joins): the frozen edition-1 text
+-        // is restated with edition 2's range before anything is compared.
+-        let (head, (was, now)) = if dialect == "sqlite" {
+-            (
+-                "object\ttable\tfederation_attestations\tfederation_attestations\t",
+-                super::STAMP_RANGE_SQLITE,
+-            )
+-        } else {
+-            (
+-                "con\tcirislens.federation_attestations\t\
+-                 federation_attestations_withdraws_admission_rule_range\t",
+-                super::STAMP_RANGE_POSTGRES,
+-            )
+-        };
++        // CREATE TABLE (0 joins): the frozen edition-1 text is restated with
++        // edition 2's range before anything is compared.
++        let (head, (was, now)) = (
++            "object\ttable\tfederation_attestations\tfederation_attestations\t",
++            super::STAMP_RANGE_SQLITE,
++        );
+         let line = lines
+             .iter_mut()
+             .find(|l| l.starts_with(head))
+@@ -506,7 +444,7 @@ mod tests {
+             }
+             // v62.0.0 (F0-cp5) — the delivery table's edition-2 DDL, edited in
+             // V300's CREATE TABLE: its text replaces the frozen one.
+-            let table = super::DELIVERY_TABLE.0;
++            let table = super::DELIVERY_TABLE;
+             let head = format!("object\ttable\t{table}\t{table}\t");
+             let line = lines
+                 .iter_mut()
+@@ -619,9 +557,6 @@ mod tests {
+             1,
+             "I1950: the halt table's edition-2 DDL is V300's own text"
+         );
+-        let pg = std::fs::read_to_string(root.join("postgres/lens/V300__edition2_baseline.sql"))
+-            .unwrap();
+-        assert_eq!(pg.matches(super::KEYS_EDITION_TWO_POSTGRES).count(), 1);
+         // v62.0.0 (P8-fix14) — the restatement column and index, verbatim.
+         for a in super::ATTESTATIONS_EDITION_TWO_SQLITE {
+             assert_eq!(sqlite.matches(a).count(), 1, "I1950: {a}");
+@@ -633,10 +568,7 @@ mod tests {
+             1,
+             "I1950: the restatement index is V300's own text"
+         );
+-        for a in super::ATTESTATIONS_EDITION_TWO_POSTGRES {
+-            assert_eq!(pg.matches(a).count(), 1, "I1950: {a}");
+-        }
+-        // v62.0.0 (WD-fix1) — the withdrawals index, verbatim, both dialects.
++        // v62.0.0 (WD-fix1) — the withdrawals index, verbatim.
+         assert_eq!(
+             sqlite
+                 .matches(&format!("{};", super::ATTESTATIONS_WITHDRAWALS_INDEX.1))
+@@ -644,37 +576,16 @@ mod tests {
+             1,
+             "I1950: the withdrawals index is V300's own text"
+         );
++        // v62.0.0 (KR-fix18.stamp) — the stamp's range is 0..=5, V300's own
++        // text; the edition-1 range is gone.
++        let (was, now) = super::STAMP_RANGE_SQLITE;
+         assert_eq!(
+-            pg.matches(super::ATTESTATIONS_WITHDRAWALS_INDEX_POSTGRES)
+-                .count(),
+-            1,
+-            "I1950: the withdrawals index is V300's own text (postgres)"
++            (sqlite.matches(was).count(), sqlite.matches(now).count()),
++            (0, 1),
++            "I1950: the stamp's range {now}"
+         );
+-        // The PostgreSQL delivery table carries the composite, not the
+-        // earlier columns (its edition-1 DDL edited in place).
+-        let at = pg
+-            .find("CREATE TABLE cirisnode.federation_delivery_attestations (")
+-            .expect("the delivery table in V300 (postgres)");
+-        let block = &pg[at..at + pg[at..].find("\n);").expect("its end")];
+-        for c in super::DELIVERY_DROPPED_COLUMNS {
+-            assert!(!block.contains(c), "I1950: {c} is gone (postgres)");
+-        }
+-        assert!(block.contains("signature_composite bytea NOT NULL"));
+-        // v62.0.0 (KR-fix18.stamp) — the stamp's range is 0..=5, V300's own
+-        // text on both dialects; the edition-1 range is gone.
+-        for (text, (was, now)) in [
+-            (&sqlite, super::STAMP_RANGE_SQLITE),
+-            (&pg, super::STAMP_RANGE_POSTGRES),
+-        ] {
+-            assert_eq!(
+-                (text.matches(was).count(), text.matches(now).count()),
+-                (0, 1),
+-                "I1950: the stamp's range {now}"
+-            );
+-        }
+         // v62.0.0 (PRE4-V300-a) — the membership tables' record_row_id (and
+-        // the revocation tables' leaf) is V300's own text, once per table on
+-        // each dialect.
++        // the revocation tables' leaf) is V300's own text, once per table.
+         assert_eq!(
+             (
+                 sqlite.matches(super::MEMBERSHIP_ROW_ID_SQLITE).count(),
+@@ -684,27 +595,8 @@ mod tests {
+                 super::MEMBERSHIP_ROW_ID_TABLES.len(),
+                 super::MEMBERSHIP_LEAF_TABLES.len()
+             ),
+-            "I1950: record_row_id and leaf in the membership tables (sqlite)"
++            "I1950: record_row_id and leaf in the membership tables"
+         );
+-        for t in super::MEMBERSHIP_ROW_ID_TABLES {
+-            assert_eq!(
+-                pg.matches(&format!(
+-                    "record_row_id bytea CONSTRAINT {t}_record_row_id_check CHECK (octet_length(record_row_id) = 32)"
+-                ))
+-                .count(),
+-                1,
+-                "I1950: record_row_id in {t} (postgres)"
+-            );
+-        }
+-        for t in super::MEMBERSHIP_LEAF_TABLES {
+-            assert_eq!(
+-                pg.matches(&format!("CONSTRAINT {t}_leaf_check CHECK"))
+-                    .count(),
+-                1,
+-                "I1950: leaf in {t} (postgres)"
+-            );
+-        }
+-        assert!(!pg.contains("DROP COLUMN"), "I1950: no DROP COLUMN in V300");
+         assert!(
+             !sqlite.contains("DROP COLUMN"),
+             "I1950: no DROP COLUMN in V300"
+diff --git a/src/store/foreign_runtime_1231_invariants.rs b/src/store/foreign_runtime_1231_invariants.rs
+index b970844..ac25470 100644
+--- a/src/store/foreign_runtime_1231_invariants.rs
++++ b/src/store/foreign_runtime_1231_invariants.rs
+@@ -36,24 +36,8 @@ use super::pool_checkout_gate::{blank, fn_body, rust_files};
+ /// reason no foreign copy of persist's code reads it as data. Adding a holder
+ /// here is a review event: name how the foreign copy is kept off it.
+ const ALLOWED: &[(&str, &str, &str)] = &[
+-    (
+-        "src/store/postgres_runtime_connect.rs",
+-        "PersistRuntimeConnect",
+-        "deadpool holds it as the `Box<dyn Connect>` persist's .so built; only that vtable's code reads the Handle (#705)",
+-    ),
+-    (
+-        "src/store/postgres_runtime_connect.rs",
+-        "CapturedRuntime",
+-        "held only as `Arc<dyn PersistRuntimeTimer>` persist's .so built (#1231)",
+-    ),
+     // v62.0.0 (P8): `PgMerkleStore` and `SqliteMerkleStore` hold no runtime
+     // type any more (async end to end / synchronous), so they left this list.
+-    (
+-        "src/audit/hybrid_head_1233_invariants.rs",
+-        "PgSync",
+-        "test-only: the I1564/I1565 bridge from the sync witnesses to the async PG store, \
+-         built from the test's own `Handle::current()` and dropped in that test",
+-    ),
+     (
+         "src/ffi/pyo3.rs",
+         "SharedRuntime",
+@@ -62,7 +46,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
+ ];
+ 
+ /// The backends a foreign copy is HANDED and walks as data. Never a holder.
+-const HANDED_TO_FOREIGN_COPIES: [&str; 2] = ["PostgresBackend", "SqliteBackend"];
++const HANDED_TO_FOREIGN_COPIES: [&str; 1] = ["SqliteBackend"];
+ 
+ fn is_ident(c: u8) -> bool {
+     c == b'_' || c.is_ascii_alphanumeric()
+@@ -178,8 +162,7 @@ fn root() -> PathBuf {
+ 
+ /// **I1555.** No struct or enum anywhere in `src/` (tests included) holds a
+ /// tokio `Handle` or `Runtime` unless [`ALLOWED`] names it with its reason.
+-/// Neither backend a foreign copy is handed ever holds one, on postgres or
+-/// sqlite.
++/// Neither backend a foreign copy is handed ever holds one, on sqlite.
+ #[test]
+ fn i1555_no_backend_a_foreign_copy_walks_holds_a_raw_runtime() {
+     let root = root();
+@@ -211,7 +194,7 @@ fn i1555_no_backend_a_foreign_copy_walks_holds_a_raw_runtime() {
+                 offenders.push(format!(
+                     "  {rel}:{line}: `{ty}` holds a raw `{word}`; a foreign copy of persist \
+                      walks this backend as data (#1231). Hold an `Arc<dyn …>` persist's .so \
+-                     builds instead (`postgres_runtime_connect::PersistTimer`)"
++                     builds instead"
+                 ));
+             } else if ALLOWED.iter().any(|(f, t, _)| *f == rel && *t == ty) {
+                 found.insert((rel.clone(), ty));
+@@ -243,47 +226,16 @@ fn i1555_no_backend_a_foreign_copy_walks_holds_a_raw_runtime() {
+     );
+ }
+ 
+-/// **I1556.** The functions a foreign copy runs on the checkout path,
+-/// `checkout_bounded` and the retry `pause`, name a `Handle` only to ask
+-/// the running copy's own tokio (`Handle::try_current()`). Their signatures
+-/// and bodies carry no `Handle` of persist's.
+-#[test]
+-fn i1556_the_checkout_path_takes_no_raw_handle() {
+-    let root = root();
+-    for (file, sig) in [
+-        ("src/store/postgres.rs", "fn checkout_bounded("),
+-        ("src/store/postgres_runtime_connect.rs", "fn pause("),
+-    ] {
+-        let code = blank(&super::tree_read::read(&root.join(file)));
+-        let at = code
+-            .find(sig)
+-            .unwrap_or_else(|| panic!("I1556: {file} has no `{sig}`; the anchor moved"));
+-        let (_, end) = fn_body(&code, sig).unwrap_or_else(|| panic!("I1556: `{sig}` has no body"));
+-        let region = &code[at..end];
+-        assert!(
+-            region.contains("Handle::try_current()"),
+-            "I1556: `{sig}` no longer asks the running copy's tokio; the anchor moved"
+-        );
+-        assert_eq!(
+-            raw_handles(region),
+-            0,
+-            "CIRISPersist#1231: `{sig}` in {file} takes or builds a raw tokio `Handle`. A \
+-             foreign copy of it would walk persist's runtime with its own tokio. Go \
+-             through `postgres_runtime_connect::PersistRuntimeTimer`"
+-        );
+-    }
+-    super::tree_read::assert_unmoved();
+-}
+-
+ /// **I1557.** The scanners read fields and calls, not mentions: a planted
+ /// raw `Handle` field is found on its line, and `JoinHandle`, a comment, a
+ /// string and `Handle::try_current()` are not.
+ #[test]
+ fn i1557_the_gates_read_types_not_mentions() {
+-    let planted = "pub struct PostgresBackend {\n    pool: Pool,\n    rt: Option<tokio::runtime::Handle>,\n}\n";
++    let planted =
++        "pub struct SqliteBackend {\n    pool: Pool,\n    rt: Option<tokio::runtime::Handle>,\n}\n";
+     assert_eq!(
+         stored_runtime_types(&blank(planted)),
+-        vec![("PostgresBackend".to_owned(), 3, "Handle")]
++        vec![("SqliteBackend".to_owned(), 3, "Handle")]
+     );
+     let tuple = "struct Holder(Arc<Runtime>);";
+     assert_eq!(
+diff --git a/src/store/host_seams_gate.rs b/src/store/host_seams_gate.rs
+index e6b3724..8b8393f 100644
+--- a/src/store/host_seams_gate.rs
++++ b/src/store/host_seams_gate.rs
+@@ -119,20 +119,6 @@ const RAW: &[(&str, &str)] = &[
+ 
+ /// `(file under src/, raw spelling, count, reason)`. A review event to add.
+ const VETTED: &[(&str, &str, usize, &str)] = &[
+-    (
+-        "store/postgres.rs",
+-        "tokio::time::timeout",
+-        1,
+-        "checkout_bounded's running-copy arm (#1231): postgres is host-only, and the arm \
+-         must use the RUNNING copy's tokio, never a seam a foreign copy could walk",
+-    ),
+-    (
+-        "store/postgres_runtime_connect.rs",
+-        "tokio::time::sleep",
+-        2,
+-        "the #1231 persist-runtime timer: persist's own tokio, reached through a vtable \
+-         persist's .so built; postgres is host-only",
+-    ),
+     (
+         "store/test_backend.rs",
+         ".block_on(",
+@@ -140,12 +126,6 @@ const VETTED: &[(&str, &str, usize, &str)] = &[
+         "the test constructor (#1002): pub for consumers' tests, on its own thread and \
+          runtime, never on a node path",
+     ),
+-    (
+-        "store/postgres.rs",
+-        "cfg(unix)",
+-        1,
+-        "tokio-postgres' `Host::Unix` socket DSN exists only on unix; postgres is host-only",
+-    ),
+     (
+         "store/moving/look.rs",
+         "cfg(windows)",
+@@ -600,7 +580,8 @@ fn i1856_the_manifest_keeps_host_crates_off_the_node() {
+             .find(|l| l.split('=').next().is_some_and(|k| k.trim() == name))
+             .unwrap_or_else(|| panic!("I1856: no `{name}` feature"))
+     };
+-    for implied in ["postgres", "_pyffi"] {
++    #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
++    for implied in ["_pyffi"] {
+         assert!(
+             feature_line(implied).contains("\"host\""),
+             "I1856: `{implied}` must imply `host`"
+diff --git a/src/store/migration_immutability.rs b/src/store/migration_immutability.rs
+index 3845f68..9d19500 100644
+--- a/src/store/migration_immutability.rs
++++ b/src/store/migration_immutability.rs
+@@ -66,7 +66,8 @@ fn manifest_path() -> std::path::PathBuf {
+ fn files_on_disk() -> Vec<(String, i32, std::path::PathBuf)> {
+     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("migrations");
+     let mut out = Vec::new();
+-    for dialect in ["sqlite", "postgres"] {
++    #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
++    for dialect in ["sqlite"] {
+         let dir = root.join(dialect).join("lens");
+         let mut entries: Vec<_> = std::fs::read_dir(&dir)
+             .unwrap_or_else(|e| panic!("read {dir:?}: {e}"))
+@@ -182,7 +183,8 @@ mod tests {
+         // A from-disk gate that simply finds nothing must not pass: the
+         // baseline is on disk for both dialects, and every file is pinned.
+         let baseline = crate::store::edition_baseline::EDITION_TWO_BASELINE;
+-        for dialect in ["sqlite", "postgres"] {
++        #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
++        for dialect in ["sqlite"] {
+             assert!(
+                 disk.iter()
+                     .any(|(d, v, _, _)| d == dialect && *v == baseline),
+@@ -239,7 +241,8 @@ mod tests {
+     fn edition_two_begins_at_the_baseline() {
+         let baseline = crate::store::edition_baseline::EDITION_TWO_BASELINE;
+         let files = files_on_disk();
+-        for dialect in ["sqlite", "postgres"] {
++        #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
++        for dialect in ["sqlite"] {
+             let mine: Vec<_> = files.iter().filter(|(d, _, _)| d == dialect).collect();
+             assert!(!mine.is_empty(), "{dialect}: no migrations on disk");
+             let (_, v, path) = mine[0];
+diff --git a/src/store/migration_timing.rs b/src/store/migration_timing.rs
+index 57fff89..cc3a3f3 100644
+--- a/src/store/migration_timing.rs
++++ b/src/store/migration_timing.rs
+@@ -167,7 +167,7 @@ mod tests {
+         // without env-var pollution affecting other tests, so check
+         // the format string shape directly.
+         let timing = MigrationTiming {
+-            backend: "postgres",
++            backend: "sqlite",
+             elapsed: std::time::Duration::from_micros(4521),
+             applied_count: 2,
+             applied_versions: "58,59".into(),
+@@ -184,7 +184,7 @@ mod tests {
+         // Parseable as JSON.
+         let v: serde_json::Value = serde_json::from_str(entry.trim_end()).unwrap();
+         assert_eq!(v["unix_ms"], 1717445000123u64);
+-        assert_eq!(v["backend"], "postgres");
++        assert_eq!(v["backend"], "sqlite");
+         assert_eq!(v["total_wall_us"], 4521u64);
+         assert_eq!(v["applied_count"], 2);
+         assert_eq!(v["applied_versions"], "58,59");
+diff --git a/src/store/mod.rs b/src/store/mod.rs
+index 2a981a5..f3348f5 100644
+--- a/src/store/mod.rs
++++ b/src/store/mod.rs
+@@ -93,7 +93,6 @@ mod pool_checkout_gate;
+ /// v54.0.0 (Codex on PR #1050) — the striped per-record lock a wire-index
+ /// re-index holds from its read through its replacement.
+ pub(crate) mod record_locks;
+-mod schema_parity;
+ #[cfg(feature = "sqlite")]
+ pub(crate) mod scope_bind;
+ #[cfg(feature = "sqlite")]
+diff --git a/src/store/parity.rs b/src/store/parity.rs
+index b782243..9c00f5f 100644
+--- a/src/store/parity.rs
++++ b/src/store/parity.rs
+@@ -1494,10 +1494,7 @@ mod tests {
+     use std::collections::{BTreeMap, BTreeSet};
+ 
+     /// The backend sources, by the name the failure message uses.
+-    const BACKENDS: [(&str, &str); 2] = [
+-        ("sqlite", "src/store/sqlite.rs"),
+-        ("postgres", "src/store/postgres.rs"),
+-    ];
++    const BACKENDS: [(&str, &str); 1] = [("sqlite", "src/store/sqlite.rs")];
+ 
+     /// The traits whose impls are compared, and where each trait's **default**
+     /// bodies live. A backend that does not override a defaulted method runs
+@@ -1953,7 +1950,7 @@ mod tests {
+     /// Trailing substrate suffixes stripped before comparison.
+     /// `check_revocation_anti_rollback_sqlite` and `..._postgres` are ONE
+     /// logical gate whose "find the newest stored row" half is per-substrate.
+-    const SUBSTRATE_SUFFIXES: [&str; 3] = ["_sqlite", "_postgres", "_pg"];
++    const SUBSTRATE_SUFFIXES: [&str; 1] = ["_sqlite"];
+ 
+     /// The prefix a [`Class::Plan`] call contributes to a door's sequence:
+     /// the decision is the shared plan's, so the door's token NAMES the plan
+@@ -1976,9 +1973,6 @@ mod tests {
+             "src/store/sqlite.rs" => {
+                 super::super::tree_read::read_compiled(&p, include_str!("sqlite.rs"))
+             }
+-            "src/store/postgres.rs" => {
+-                super::super::tree_read::read_compiled(&p, include_str!("postgres.rs"))
+-            }
+             _ => super::super::tree_read::read(&p),
+         }
+     }
+diff --git a/src/store/pool_checkout_gate.rs b/src/store/pool_checkout_gate.rs
+index 7853334..6f1c753 100644
+--- a/src/store/pool_checkout_gate.rs
++++ b/src/store/pool_checkout_gate.rs
+@@ -1,35 +1,10 @@
+-//! v61 (CIRISPersist#1166) — **every Postgres checkout is the bounded one.**
+-//!
+-//! v59.1.2 bounded a pooled checkout at its wait and made starvation a typed
+-//! `PoolExhausted`, but only for the doors that went through
+-//! `PostgresBackend::checkout`. Every other site called the pool's own
+-//! `get()`, which waits without a bound: on a starved pool those sites hung
+-//! instead of erroring (outbound, read, telemetry, cirisnode, the ledgers,
+-//! the engine, the Python surface, the audit Merkle store's own get). v61
+-//! routes all of them through `store::postgres::checkout_bounded`, and this
+-//! gate keeps it that way.
+-//!
+-//! It reads every `src/**/*.rs` from disk (tests included: a test that
+-//! checks out a client the old way would model a door that no longer
+-//! exists), blanks comments and string literals so a mention is not a call,
+-//! drops whitespace so a call split over lines is still one call, and
+-//! refuses any `pool().get()`, `.pool.get()` or bare `pool.get()` outside
+-//! `checkout_bounded` itself. The shape follows the pre-commit hook's bare
+-//! `Row::get` ban: a spelling that is the defect, refused wherever it
+-//! appears, with the one approved site named.
+-//!
+-//! The `pool()` accessor stays public (a host's `LISTEN`/`NOTIFY` and the
+-//! integration tests outside `src/` hold the pool itself); the gate is about
+-//! this crate's own checkouts.
++//! Source-text helpers for the from-disk gates: [`blank`] (comments and string
++//! literals blanked), [`fn_body`] and [`rust_files`]. (v61, CIRISPersist#1166
++//! kept every PostgreSQL checkout the bounded one from here; that gate went
++//! with the PostgreSQL backend.)
+ 
+ use std::path::{Path, PathBuf};
+ 
+-/// The one function a bare pooled `get()` may live in, and its file.
+-const THE_CHECKOUT: (&str, &str) = ("src/store/postgres.rs", "fn checkout_bounded(");
+-
+-/// The bare spellings of a pooled checkout, whitespace removed.
+-const BARE: [&str; 3] = ["pool().get()", ".pool.get()", "pool.get()"];
+-
+ /// `src` with comments and string/char literal contents blanked (byte
+ /// length and newlines kept). A lifetime's `'` is not a quote.
+ pub(super) fn blank(src: &str) -> String {
+@@ -127,45 +102,6 @@ pub(super) fn fn_body(code: &str, sig: &str) -> Option<(usize, usize)> {
+     None
+ }
+ 
+-/// Every bare checkout in `code` (already blanked), as 1-based lines.
+-fn bare_checkouts(code: &str) -> Vec<usize> {
+-    // Whitespace removed, with each kept byte's line.
+-    let mut flat = String::with_capacity(code.len());
+-    let mut lines = Vec::with_capacity(code.len());
+-    let mut line = 1usize;
+-    for c in code.chars() {
+-        if c == '\n' {
+-            line += 1;
+-        }
+-        if !c.is_whitespace() {
+-            flat.push(c);
+-            lines.push(line);
+-        }
+-    }
+-    let bytes = flat.as_bytes();
+-    let mut hits = Vec::new();
+-    for pat in BARE {
+-        let mut from = 0;
+-        while let Some(p) = flat[from..].find(pat) {
+-            let at = from + p;
+-            from = at + pat.len();
+-            // `pool.get()` must be the WHOLE receiver: not the tail of
+-            // `.pool.get()` or `x_pool.get()` (each counted by its own form
+-            // or not a pool), and `pool().get()` is its own form.
+-            if pat == "pool.get()" {
+-                let before = at.checked_sub(1).map(|i| bytes[i]);
+-                if matches!(before, Some(c) if c == b'.' || c == b'_' || c.is_ascii_alphanumeric())
+-                {
+-                    continue;
+-                }
+-            }
+-            hits.push(lines[at.min(lines.len() - 1)]);
+-        }
+-    }
+-    hits.sort_unstable();
+-    hits
+-}
+-
+ pub(super) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+     for entry in std::fs::read_dir(dir).expect("read src") {
+         let path = entry.expect("dir entry").path();
+@@ -176,71 +112,3 @@ pub(super) fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+         }
+     }
+ }
+-
+-/// **The gate.** No bare pooled `get()` anywhere in `src/` outside
+-/// [`THE_CHECKOUT`], which holds them all.
+-#[test]
+-fn every_postgres_checkout_is_the_bounded_one_1166() {
+-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+-    let mut files = Vec::new();
+-    rust_files(&root.join("src"), &mut files);
+-    files.sort();
+-    assert!(
+-        files.len() > 200,
+-        "the scan reached {} files under src/ — it would pass vacuously",
+-        files.len()
+-    );
+-    let mut offenders = Vec::new();
+-    let mut approved = 0usize;
+-    for path in &files {
+-        let rel = path
+-            .strip_prefix(&root)
+-            .expect("under root")
+-            .to_string_lossy()
+-            .replace('\\', "/");
+-        let mut code = blank(&super::tree_read::read(path));
+-        if rel == THE_CHECKOUT.0 {
+-            let (a, b) = fn_body(&code, THE_CHECKOUT.1)
+-                .unwrap_or_else(|| panic!("{} has no `{}`", THE_CHECKOUT.0, THE_CHECKOUT.1));
+-            approved = bare_checkouts(&code[a..b]).len();
+-            let blanked: String = code[a..b]
+-                .chars()
+-                .map(|c| if c == '\n' { '\n' } else { ' ' })
+-                .collect();
+-            code.replace_range(a..b, &blanked);
+-        }
+-        for line in bare_checkouts(&code) {
+-            offenders.push(format!("  {rel}:{line}"));
+-        }
+-    }
+-    super::tree_read::assert_unmoved();
+-    assert_eq!(
+-        approved, 3,
+-        "`checkout_bounded` should hold the crate's only pooled gets (one per timer arm); \
+-         found {approved} — the gate's anchor moved"
+-    );
+-    assert!(
+-        offenders.is_empty(),
+-        "CIRISPersist#1166: a bare pooled checkout waits without a bound and hangs on a starved \
+-         pool. Use `PostgresBackend::checkout` (or `store::postgres::checkout_bounded` for a \
+-         holder of the bare pool):\n{}",
+-        offenders.join("\n")
+-    );
+-}
+-
+-/// The gate sees a call split over lines, and not a mention in a comment or
+-/// a string.
+-#[test]
+-fn the_gate_reads_calls_not_mentions() {
+-    let planted =
+-        "fn f() {\n    let c = self\n        .pool()\n        .get()\n        .await;\n}\n";
+-    assert_eq!(bare_checkouts(&blank(planted)), vec![3]);
+-    let field = "fn f() { let c = self.pool.get().await; }";
+-    assert_eq!(bare_checkouts(&blank(field)), vec![1]);
+-    let local = "fn f() { let c = pool\n.get().await; }";
+-    assert_eq!(bare_checkouts(&blank(local)), vec![1]);
+-    let mentions = "fn f() {\n    // self.pool().get()\n    /* pool.get() */\n    let s = \"pool.get()\";\n}\n";
+-    assert!(bare_checkouts(&blank(mentions)).is_empty());
+-    let other = "fn f() { let c = my_pool.get(); let d = self.checkout().await; }";
+-    assert!(bare_checkouts(&blank(other)).is_empty());
+-}
+diff --git a/src/store/restatement_key_gate.rs b/src/store/restatement_key_gate.rs
+index ca1e453..03ae32d 100644
+--- a/src/store/restatement_key_gate.rs
++++ b/src/store/restatement_key_gate.rs
+@@ -34,18 +34,11 @@ struct Dialect {
+     stamp: &'static str,
+ }
+ 
+-const DIALECTS: [Dialect; 2] = [
+-    Dialect {
+-        file: "src/store/sqlite.rs",
+-        insert: "INTO federation_attestations (",
+-        stamp: "sqlite_stamp_restatement_key(",
+-    },
+-    Dialect {
+-        file: "src/store/postgres.rs",
+-        insert: "INTO cirislens.federation_attestations (",
+-        stamp: "pg_stamp_restatement_key(",
+-    },
+-];
++const DIALECTS: [Dialect; 1] = [Dialect {
++    file: "src/store/sqlite.rs",
++    insert: "INTO federation_attestations (",
++    stamp: "sqlite_stamp_restatement_key(",
++}];
+ 
+ /// The fewest writers each dialect must show (store_planned_attestation, the
+ /// plane-row writer, the local-row writer).
+diff --git a/src/store/schema_parity.rs b/src/store/schema_parity.rs
+deleted file mode 100644
+index 7036dcb..0000000
+--- a/src/store/schema_parity.rs
++++ /dev/null
+@@ -1,1397 +0,0 @@
+-//! **The schema-parity gate** (v31.2.0, CIRISPersist#670).
+-//!
+-//! [`store::parity`](super::parity) compares the *Rust* write doors. It cannot
+-//! see SQL by construction, and two of the five divergences v31 found lived
+-//! there:
+-//!
+-//! - **CIRISPersist#622** — postgres typed `federation_revocations.revocation_id`
+-//!   as `UUID` while memory and sqlite took any `TEXT`. A witness was green on
+-//!   two backends and red on the one production runs. **This gate found it, and
+-//!   it is now fixed** — migration V125 relaxed the column and its
+-//!   quorum-state child, which is why neither appears in
+-//!   [`PG_NARROWED_ID_COLUMNS`]. It is kept here as the worked example because
+-//!   it is the reason the module exists, not because it is still live.
+-//! - **CIRISPersist#656** — postgres omitted `last_accessed_at` / `access_count`
+-//!   from blob inserts where sqlite binds both. Benign only because postgres
+-//!   declares `DEFAULT NOW()`; sqlite's default is a **1970 epoch sentinel**
+-//!   (SQLite's `ALTER TABLE ADD COLUMN` cannot take a function default) and the
+-//!   eviction sweeper orders on that column.
+-//!
+-//! Neither is reachable from a Rust scan, so this is a **separate mechanism**
+-//! rather than a wider net over the same one. It reads
+-//! `migrations/{postgres,sqlite}/lens/V*.sql`, replays the DDL to the shape each
+-//! dialect ends up with, and compares:
+-//!
+-//! | check | exemptions today |
+-//! |---|---|
+-//! | the two trees declare the same tables | none — 103 of 103 match |
+-//! | the two trees declare the same columns | none — zero divergences |
+-//! | every type pair is a sanctioned dialect encoding | [`DIALECT_ENCODINGS`] + [`PG_NARROWED_ID_COLUMNS`] |
+-//! | nullability agrees | [`NULLABILITY_DIVERGENCES`] (1, `federation_revocations`; the `cirisnode` entry closed in v62 when key columns compare as NOT NULL) |
+-//! | a column one dialect omits from its INSERT has a DEFAULT there | [`WRITE_COLUMN_DIVERGENCES`] (5) |
+-//!
+-//! # Why `UUID` is not just another encoding
+-//!
+-//! Most cross-dialect type pairs are *encodings* of one value: sqlite has no
+-//! `TIMESTAMPTZ` (RFC-3339 `TEXT`), no `BOOLEAN` (`INTEGER` 0/1), no `JSONB`
+-//! (`TEXT`). None of those can diverge on *which values are admitted*, because
+-//! the Rust binding is a `DateTime` / `bool` / `Value` and every one of them
+-//! round-trips.
+-//!
+-//! `UUID` is different. The Rust side of every one of these columns is a
+-//! `String`, so postgres **narrows the admitted value set of a column its
+-//! siblings leave open** — the same Rust value is stored by sqlite and memory
+-//! and refused by postgres. That is #622 exactly, and #622 needed a migration
+-//! (V121, `attestation_id_text_genesis_symbolic_ids`) to fix. The columns that
+-//! still have it are pinned in [`PG_NARROWED_ID_COLUMNS`] so a **new** one
+-//! cannot appear silently, and each pinned one must still be there — a pin that
+-//! goes stale fails.
+-
+-#![cfg(test)]
+-
+-/// A sanctioned cross-dialect encoding of one value.
+-#[derive(Debug)]
+-pub(crate) struct Encoding {
+-    /// The postgres type class.
+-    pub postgres: &'static str,
+-    /// The sqlite type class.
+-    pub sqlite: &'static str,
+-    /// Why the pair cannot diverge on which values are admitted.
+-    pub reason: &'static str,
+-}
+-
+-/// The closed set of type pairs that are the same value in two dialects.
+-///
+-/// Anything else is a divergence. `("uuid", "text")` is deliberately **absent**
+-/// — see the module docs.
+-pub(crate) const DIALECT_ENCODINGS: &[Encoding] = &[
+-    Encoding {
+-        postgres: "time",
+-        sqlite: "text",
+-        reason: "SQLite has no timestamp type; the substrate stores RFC-3339 TEXT. Both sides \
+-                 bind a `DateTime<Utc>`, so no caller value can be admitted by one and refused \
+-                 by the other.",
+-    },
+-    Encoding {
+-        postgres: "bool",
+-        sqlite: "int",
+-        reason: "SQLite has no BOOLEAN; 0/1 INTEGER is the substrate encoding. Both sides bind \
+-                 a `bool`.",
+-    },
+-    Encoding {
+-        postgres: "json",
+-        sqlite: "text",
+-        reason: "SQLite has no JSONB. Since V122 the signed-envelope columns are TEXT on BOTH \
+-                 dialects precisely so the stored bytes are the signed bytes; the remaining \
+-                 JSONB columns bind a serialized `serde_json::Value` either way.",
+-    },
+-    Encoding {
+-        postgres: "array",
+-        sqlite: "text",
+-        reason: "SQLite has no array type; the substrate stores a JSON array as TEXT. Both \
+-                 sides bind a `Vec<String>` and the storage boundary serializes it.",
+-    },
+-    Encoding {
+-        postgres: "text",
+-        sqlite: "text",
+-        reason: "Identical.",
+-    },
+-    Encoding {
+-        postgres: "int",
+-        sqlite: "int",
+-        reason: "Identical. Width differences (BIGINT vs INTEGER) do not narrow the admitted \
+-                 set for this corpus — SQLite INTEGER is 64-bit.",
+-    },
+-    Encoding {
+-        postgres: "real",
+-        sqlite: "real",
+-        reason: "Identical.",
+-    },
+-    Encoding {
+-        postgres: "real",
+-        sqlite: "int",
+-        reason: "A NUMERIC/DOUBLE column whose sqlite twin is INTEGER: SQLite's dynamic typing \
+-                 stores either, and the Rust binding is the same numeric type on both.",
+-    },
+-    Encoding {
+-        postgres: "bytes",
+-        sqlite: "bytes",
+-        reason: "BYTEA and BLOB are the same value.",
+-    },
+-    Encoding {
+-        postgres: "time",
+-        sqlite: "time",
+-        reason: "Identical (a sqlite column declared DATETIME).",
+-    },
+-];
+-
+-/// v62.0.0 (P1-fix8; CC 2.6.1.5, the lead's ruling) — **the exact-decimal
+-/// columns**: postgres `numeric`, sqlite canonical decimal `TEXT`. Not a
+-/// general `real`/`text` licence: only these columns. Both backends bind the
+-/// SAME canonical decimal `String`
+-/// ([`crate::federation::ledger_projection::decimal`]) and read the same text
+-/// back (`::text` on postgres), so no value is admitted by one and refused
+-/// by the other, and nothing is rounded through a float. Bidirectional like
+-/// [`PG_NARROWED_ID_COLUMNS`]: an entry whose pair is no longer
+-/// `numeric`/`TEXT` fails until it is deleted.
+-pub(crate) const EXACT_DECIMAL_COLUMNS: &[(&str, &str)] = &[
+-    ("cirisnode.credits_ledger", "balance"),
+-    ("cirisnode.expertise_ledger", "expertise"),
+-];
+-
+-/// **Postgres columns typed `UUID` whose sqlite twin is unvalidated `TEXT`.**
+-///
+-/// This is a *pinned inventory of a known divergence class*, not a licence.
+-/// Every entry is a column where the same `String` a caller hands persist is
+-/// stored by sqlite and memory and **refused by postgres** — CIRISPersist#622,
+-/// which needed migration V121 to fix for `attestation_id`. Filed as
+-/// CIRISPersist#674; not fixed here because altering these columns changes
+-/// `migration_set_sha256`, which is a pinned build-manifest hash and therefore
+-/// a release-shape decision.
+-///
+-/// The pin is bidirectional: a **new** `UUID` column fails until someone adds
+-/// it here deliberately, and an entry whose column stopped being `UUID` fails
+-/// until it is deleted.
+-///
+-/// **`federation_revocations.revocation_id` and its
+-/// `federation_revocation_quorum_state` child are deliberately ABSENT.** They
+-/// were the finding that motivated this list, and CIRISPersist#622 fixed them:
+-/// migration V125 relaxed both to `TEXT`, the same relaxation V121 applied to
+-/// `attestation_id`. Recorded here because their absence looks like an
+-/// oversight — the module docs above still cite them as the worked example, and
+-/// the next person to read this list should not "restore" a pin describing a
+-/// narrowing that no longer exists. If they ever reappear as `UUID`, this gate
+-/// fails, which is the correct outcome and the reason not to pre-emptively pin
+-/// them.
+-pub(crate) const PG_NARROWED_ID_COLUMNS: &[(&str, &str)] = &[
+-    ("cirisgraph.edges", "edge_id"),
+-    ("cirisgraph.telemetry_metrics", "metric_id"),
+-    ("cirislens.audit_archives", "archive_id"),
+-    ("cirislens.audit_log", "entry_id"),
+-    ("cirislens.edge_detection_events", "detection_id"),
+-    ("cirislens.edge_outbound_queue", "queue_id"),
+-    ("cirislens.federation_trust_grants", "grant_id"),
+-    ("cirislens.incident_records", "incident_id"),
+-    ("cirislens_derived.detection_events", "detection_id"),
+-    ("cirislens_secrets.access_log", "secret_uuid"),
+-    ("cirislens_secrets.secrets", "secret_uuid"),
+-    // v60.0.0 (CIRISPersist#988 item 1; V203) — the six typed cirisnode
+-    // tables and V056's two watch tables are dropped, and V203 relaxed the
+-    // kept tables' row-naming columns (`credits_ledger` /
+-    // `expertise_ledger.last_update_contribution`,
+-    // `federation_delivery_attestations.announcement_id`,
+-    // `scheduled_takedown_actions.notice_contribution_id`) to `TEXT`: they name
+-    // rows now. The promotion record's own id stays `uuid`.
+-    ("cirisnode.promotion_attestations", "attestation_id"),
+-];
+-
+-/// A column whose `NOT NULL` differs between the two trees, with the reason.
+-#[derive(Debug)]
+-pub(crate) struct NullabilityDivergence {
+-    /// Schema-qualified postgres table.
+-    pub table: &'static str,
+-    /// Column name.
+-    pub column: &'static str,
+-    /// Is the postgres side `NOT NULL`?
+-    pub postgres_not_null: bool,
+-    /// Why the difference does not change what persist admits.
+-    pub reason: &'static str,
+-}
+-
+-/// The columns whose nullability differs. One entry today. It is pinned rather
+-/// than fixed: it is on a `cirisnode` table persist does not write through a
+-/// `FederationDirectory` door, so no persist API admits a row on one backend
+-/// that the other refuses. Filed as CIRISPersist#674.
+-///
+-/// Fourteen `admitted_at` entries (V130's column, nullable on sqlite and NOT
+-/// NULL on postgres) were declared here in v43.0.0 and DELETED when sqlite
+-/// migration V141 rebuilt all fourteen tables with `admitted_at TEXT NOT NULL`
+-/// (CIRISPersist#828). The gate below is what proved the rebuild complete: an
+-/// entry that outlives its divergence fails as "the two trees now agree —
+-/// delete the entry", and a table the rebuild missed fails as an undeclared
+-/// divergence. Neither direction can be satisfied by prose.
+-///
+-/// Three `cirislens_derived.detection_events` entries were deleted in v43.0.0:
+-/// they declared postgres NOT NULL on columns V080 relaxed to nullable on BOTH
+-/// backends. The replayer could not read V080's `DROP NOT NULL`, so it believed
+-/// postgres still strict and the declarations were written to match the
+-/// replayer's fiction, not the databases. Same blindness as #828, opposite sign.
+-pub(crate) const NULLABILITY_DIVERGENCES: &[NullabilityDivergence] = &[NullabilityDivergence {
+-    table: "cirislens.federation_revocations",
+-    column: "revoked_key_sha256_ed25519_raw",
+-    postgres_not_null: true,
+-    reason: "v52.0.0 (CIRISPersist#784, V163) — postgres computes the subject digest for \
+-                 existing rows in SQL and then declares NOT NULL; sqlite has no SHA-256, so its \
+-                 migration cannot, and the column stays NULLable there. \
+-                 `SqliteBackend::backfill_revocation_subject_digests` fills every legacy row at \
+-                 open, before any read, and REFUSES the open if one stays NULL; every insert \
+-                 stamps it. So no sqlite reader can observe a NULL, which is why it is pinned \
+-                 here rather than tolerated.",
+-}];
+-
+-/// A table whose INSERT column set differs between `sqlite.rs` and
+-/// `postgres.rs`.
+-#[derive(Debug)]
+-pub(crate) struct WriteColumnDivergence {
+-    /// Unqualified table name as it appears in the SQL.
+-    pub table: &'static str,
+-    /// Columns one dialect binds and the other never does.
+-    pub columns: &'static [&'static str],
+-    /// Which dialect OMITS them; the omitting side must declare a DEFAULT.
+-    pub omitted_by: &'static str,
+-    /// Why the omission is correct.
+-    pub reason: &'static str,
+-}
+-
+-/// The six tables where one dialect's INSERT binds a column the other leaves
+-/// to its schema DEFAULT.
+-///
+-/// `a_column_one_dialect_omits_from_its_insert_has_a_default_there` does not
+-/// take these on trust: it checks that the omitting dialect really does declare
+-/// a DEFAULT for every column named here. An omission with no default is the
+-/// silent-NULL half of CIRISPersist#656 and fails.
+-pub(crate) const WRITE_COLUMN_DIVERGENCES: &[WriteColumnDivergence] = &[
+-    WriteColumnDivergence {
+-        table: "federation_blobs",
+-        columns: &["access_count", "last_accessed_at"],
+-        omitted_by: "postgres",
+-        reason: "CIRISPersist#656, and the reason this whole module exists. Postgres declares \
+-                 `last_accessed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`; SQLite's `ALTER TABLE \
+-                 ADD COLUMN` cannot take a function default, so V053 gives it the literal \
+-                 sentinel '1970-01-01T00:00:00+00:00'. The eviction sweeper orders on this \
+-                 column ASC, so a sqlite row left at its default would be swept FIRST, every \
+-                 time. sqlite must bind explicitly; postgres must not, or it would be writing a \
+-                 value its own default already computes correctly.",
+-    },
+-    WriteColumnDivergence {
+-        table: "edge_outbound_queue",
+-        columns: &["enqueued_at", "queue_id"],
+-        omitted_by: "postgres",
+-        reason: "Postgres mints `queue_id` from `DEFAULT gen_random_uuid()` and stamps \
+-                 `enqueued_at` from `DEFAULT NOW()`; sqlite has neither function available at \
+-                 the column level, so its door mints both client-side. The id is not returned \
+-                 to the caller by either door, so server-side and client-side minting are not \
+-                 distinguishable through the API.",
+-    },
+-    WriteColumnDivergence {
+-        table: "federation_stream_chunks",
+-        columns: &["created_at"],
+-        omitted_by: "postgres",
+-        reason: "The chunk's write instant (a wall clock), defaulted by postgres and supplied \
+-                 by the sqlite door because SQLite has no column-level `NOW()`. Nothing orders \
+-                 or seals on this column — the chunk DAG is addressed by hash — so the two \
+-                 instants are a diagnostic, not a fold input.",
+-    },
+-    WriteColumnDivergence {
+-        table: "federation_streams",
+-        columns: &["created_at"],
+-        omitted_by: "postgres",
+-        reason: "#837 (V143) — the stream row's first-append instant, the same shape as its \
+-                 chunk index: postgres defaults `NOW()`, the sqlite floor binds the instant it \
+-                 already computed for the chunk row. Ownership is decided by the three \
+-                 compared columns, never by this one; it is a diagnostic.",
+-    },
+-];
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::{
+-        Encoding, NullabilityDivergence, WriteColumnDivergence, DIALECT_ENCODINGS,
+-        EXACT_DECIMAL_COLUMNS, NULLABILITY_DIVERGENCES, PG_NARROWED_ID_COLUMNS,
+-        WRITE_COLUMN_DIVERGENCES,
+-    };
+-    use std::collections::{BTreeMap, BTreeSet};
+-
+-    /// `(name, type, not_null, default)` for one column, in declaration order
+-    /// of the migrations that built it.
+-    #[derive(Debug, Clone)]
+-    struct Col {
+-        ty: String,
+-        not_null: bool,
+-        default: Option<String>,
+-    }
+-
+-    type Tables = BTreeMap<String, BTreeMap<String, Col>>;
+-
+-    fn manifest_dir() -> std::path::PathBuf {
+-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+-    }
+-
+-    // ── SQL lexing ──────────────────────────────────────────────────
+-
+-    /// Blank out `--` and `/* */` comments **without touching string
+-    /// literals**.
+-    ///
+-    /// String-awareness is not a nicety. `V116__consensus_protocol_reverse_quorum.sql`
+-    /// contains the CHECK value `'quorum:*/*'`; a naive block-comment stripper
+-    /// eats from the `/*` inside that literal to the next `*/`, which swallowed
+-    /// the whole `CREATE TABLE federation_communities_new` and made the table
+-    /// vanish from the sqlite side of this comparison. It reported as one
+-    /// "postgres-only table" — a plausible-looking finding that was entirely
+-    /// the parser's. [`the_comment_stripper_respects_string_literals`] is the
+-    /// dye test for it.
+-    fn strip_sql(text: &str) -> String {
+-        let b = text.as_bytes();
+-        let mut out = String::with_capacity(text.len());
+-        let mut i = 0usize;
+-        let mut in_str = false;
+-        while i < b.len() {
+-            let c = b[i];
+-            if in_str {
+-                if c == b'\'' {
+-                    if b.get(i + 1) == Some(&b'\'') {
+-                        out.push_str("  ");
+-                        i += 2;
+-                        continue;
+-                    }
+-                    in_str = false;
+-                }
+-                out.push(c as char);
+-                i += 1;
+-                continue;
+-            }
+-            match c {
+-                b'\'' => {
+-                    in_str = true;
+-                    out.push('\'');
+-                    i += 1;
+-                }
+-                b'-' if b.get(i + 1) == Some(&b'-') => {
+-                    while i < b.len() && b[i] != b'\n' {
+-                        out.push(' ');
+-                        i += 1;
+-                    }
+-                }
+-                b'/' if b.get(i + 1) == Some(&b'*') => {
+-                    let end = text[i + 2..].find("*/").map_or(b.len(), |p| i + 2 + p + 2);
+-                    for &ch in &b[i..end] {
+-                        out.push(if ch == b'\n' { '\n' } else { ' ' });
+-                    }
+-                    i = end;
+-                }
+-                _ => {
+-                    out.push(c as char);
+-                    i += 1;
+-                }
+-            }
+-        }
+-        out
+-    }
+-
+-    /// Split on `;` at paren depth 0 and outside string literals.
+-    fn statements(text: &str) -> Vec<String> {
+-        let mut out = Vec::new();
+-        let mut buf = String::new();
+-        let mut depth = 0i32;
+-        let mut in_str = false;
+-        for c in text.chars() {
+-            if in_str {
+-                if c == '\'' {
+-                    in_str = false;
+-                }
+-                buf.push(c);
+-                continue;
+-            }
+-            match c {
+-                '\'' => {
+-                    in_str = true;
+-                    buf.push(c);
+-                }
+-                '(' => {
+-                    depth += 1;
+-                    buf.push(c);
+-                }
+-                ')' => {
+-                    depth -= 1;
+-                    buf.push(c);
+-                }
+-                ';' if depth <= 0 => {
+-                    out.push(std::mem::take(&mut buf));
+-                }
+-                _ => buf.push(c),
+-            }
+-        }
+-        out.push(buf);
+-        out.into_iter()
+-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+-            .filter(|s| !s.is_empty())
+-            .collect()
+-    }
+-
+-    /// Split a parenthesised body on top-level commas.
+-    fn split_top(body: &str) -> Vec<String> {
+-        let mut out = Vec::new();
+-        let mut buf = String::new();
+-        let mut depth = 0i32;
+-        let mut in_str = false;
+-        for c in body.chars() {
+-            if in_str {
+-                if c == '\'' {
+-                    in_str = false;
+-                }
+-                buf.push(c);
+-                continue;
+-            }
+-            match c {
+-                '\'' => {
+-                    in_str = true;
+-                    buf.push(c);
+-                }
+-                '(' => {
+-                    depth += 1;
+-                    buf.push(c);
+-                }
+-                ')' => {
+-                    depth -= 1;
+-                    buf.push(c);
+-                }
+-                ',' if depth == 0 => out.push(std::mem::take(&mut buf)),
+-                _ => buf.push(c),
+-            }
+-        }
+-        out.push(buf);
+-        out.into_iter()
+-            .map(|s| s.trim().to_owned())
+-            .filter(|s| !s.is_empty())
+-            .collect()
+-    }
+-
+-    fn norm_name(s: &str) -> String {
+-        s.trim()
+-            .trim_matches('"')
+-            .to_ascii_lowercase()
+-            .replace('"', "")
+-    }
+-
+-    const CONSTRAINT_WORDS: [&str; 7] = [
+-        "primary",
+-        "unique",
+-        "foreign",
+-        "check",
+-        "constraint",
+-        "exclude",
+-        "like",
+-    ];
+-
+-    /// Modifier keywords that terminate the type in a column definition.
+-    const MODIFIERS: [&str; 11] = [
+-        "not",
+-        "null",
+-        "default",
+-        "primary",
+-        "unique",
+-        "references",
+-        "check",
+-        "generated",
+-        "collate",
+-        "constraint",
+-        "as",
+-    ];
+-
+-    fn parse_column(part: &str) -> Option<(String, Col)> {
+-        let toks: Vec<&str> = part.split_whitespace().collect();
+-        let first = toks.first()?;
+-        let name = norm_name(first);
+-        if CONSTRAINT_WORDS.contains(&name.as_str()) {
+-            return None;
+-        }
+-        // The type runs from the second token to the first modifier keyword.
+-        let mut ty_parts: Vec<&str> = Vec::new();
+-        let mut idx = 1usize;
+-        while idx < toks.len() {
+-            let lower = toks[idx].trim_end_matches(',').to_ascii_lowercase();
+-            let bare = lower.split('(').next().unwrap_or(&lower).to_owned();
+-            if MODIFIERS.contains(&bare.as_str()) {
+-                break;
+-            }
+-            ty_parts.push(toks[idx]);
+-            idx += 1;
+-        }
+-        let ty = ty_parts.join(" ");
+-        if ty.is_empty() {
+-            return None;
+-        }
+-        let upper = part.to_ascii_uppercase();
+-        // `NOT NULL` as the column's own constraint, never inside a CHECK's
+-        // parentheses (`CHECK (edition <> 2 OR kid IS NOT NULL)`).
+-        let mut depth = 0i32;
+-        let flat: String = upper
+-            .chars()
+-            .filter(|c| {
+-                match c {
+-                    '(' => depth += 1,
+-                    ')' => depth -= 1,
+-                    _ => return depth == 0,
+-                }
+-                false
+-            })
+-            .collect();
+-        let not_null = flat.contains("NOT NULL");
+-        let default = upper.find("DEFAULT ").map(|p| {
+-            let rest = &part[p + "DEFAULT ".len()..];
+-            // Up to the next modifier keyword at depth 0.
+-            let mut depth = 0i32;
+-            let mut acc = String::new();
+-            for tok in rest.split_whitespace() {
+-                let bare = tok.trim_end_matches(',').to_ascii_lowercase();
+-                if depth == 0 && !acc.is_empty() && MODIFIERS.contains(&bare.as_str()) {
+-                    break;
+-                }
+-                depth += i32::try_from(tok.matches('(').count()).unwrap_or(0);
+-                depth -= i32::try_from(tok.matches(')').count()).unwrap_or(0);
+-                if !acc.is_empty() {
+-                    acc.push(' ');
+-                }
+-                acc.push_str(tok);
+-            }
+-            acc
+-        });
+-        Some((
+-            name,
+-            Col {
+-                ty,
+-                not_null,
+-                default,
+-            },
+-        ))
+-    }
+-
+-    fn after<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+-        (s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix))
+-            .then(|| s[prefix.len()..].trim_start())
+-    }
+-
+-    /// Replay a dialect's migrations to the table shape it ends up with.
+-    fn build(dialect: &str) -> Tables {
+-        let dir = manifest_dir().join("migrations").join(dialect).join("lens");
+-        let mut files: Vec<_> = std::fs::read_dir(&dir)
+-            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+-            .flatten()
+-            .map(|e| e.path())
+-            .filter(|p| {
+-                p.extension().is_some_and(|x| x == "sql")
+-                    && p.file_name()
+-                        .is_some_and(|n| n.to_string_lossy().starts_with('V'))
+-            })
+-            .collect();
+-        files.sort();
+-        let mut tables: Tables = BTreeMap::new();
+-        for f in files {
+-            let text = strip_sql(&super::super::tree_read::read(&f));
+-            for st in statements(&text) {
+-                apply_statement(&mut tables, &st);
+-            }
+-        }
+-        // CIRISPersist#691 — the migrations read are still the text read.
+-        super::super::tree_read::assert_unmoved();
+-        tables
+-    }
+-
+-    fn apply_statement(tables: &mut Tables, st: &str) {
+-        if let Some(rest) = after(st, "CREATE TABLE ") {
+-            let rest = after(rest, "IF NOT EXISTS ").unwrap_or(rest);
+-            let Some(open) = rest.find('(') else { return };
+-            let name = norm_name(&rest[..open]);
+-            let Some(close) = rest.rfind(')') else { return };
+-            let entry = tables.entry(name).or_default();
+-            for part in split_top(&rest[open + 1..close]) {
+-                if let Some((c, mut col)) = parse_column(&part) {
+-                    // v62.0.0 (slice E2b) — a key column is NOT NULL on
+-                    // postgres whether the DDL says so or not, and pg_dump
+-                    // (the edition-2 baseline's form) says so; every write
+-                    // binds a value on sqlite. Compare keys as NOT NULL.
+-                    if part.to_ascii_uppercase().contains("PRIMARY KEY") {
+-                        col.not_null = true;
+-                    }
+-                    entry.insert(c, col);
+-                } else {
+-                    mark_primary_key(entry, &part);
+-                }
+-            }
+-            return;
+-        }
+-        if let Some(rest) = after(st, "ALTER TABLE ") {
+-            let rest = after(rest, "IF EXISTS ").unwrap_or(rest);
+-            // pg_dump's form: `ALTER TABLE ONLY schema.table …`.
+-            let rest = after(rest, "ONLY ").unwrap_or(rest);
+-            let Some(sp) = rest.find(' ') else { return };
+-            let name = norm_name(&rest[..sp]);
+-            for act in split_top(&rest[sp..]) {
+-                apply_alter(tables, &name, act.trim());
+-            }
+-            return;
+-        }
+-        if let Some(rest) = after(st, "DROP TABLE ") {
+-            let rest = after(rest, "IF EXISTS ").unwrap_or(rest);
+-            let name = norm_name(rest.split_whitespace().next().unwrap_or(""));
+-            tables.remove(&name);
+-        }
+-    }
+-
+-    /// `[CONSTRAINT name] PRIMARY KEY (a, b)`: mark each column NOT NULL.
+-    fn mark_primary_key(cols: &mut BTreeMap<String, Col>, part: &str) {
+-        let upper = part.to_ascii_uppercase();
+-        let Some(at) = upper.find("PRIMARY KEY") else {
+-            return;
+-        };
+-        let Some(open) = part[at..].find('(') else {
+-            return;
+-        };
+-        let Some(close) = part[at + open..].find(')') else {
+-            return;
+-        };
+-        for c in part[at + open + 1..at + open + close].split(',') {
+-            if let Some(col) = cols.get_mut(&norm_name(c.trim())) {
+-                col.not_null = true;
+-            }
+-        }
+-    }
+-
+-    fn apply_alter(tables: &mut Tables, table: &str, act: &str) {
+-        if let Some(rest) = after(act, "ADD CONSTRAINT ") {
+-            if let Some(t) = tables.get_mut(table) {
+-                mark_primary_key(t, rest);
+-            }
+-            return;
+-        }
+-        if let Some(rest) = after(act, "ADD COLUMN ") {
+-            let rest = after(rest, "IF NOT EXISTS ").unwrap_or(rest);
+-            if let Some((c, col)) = parse_column(rest) {
+-                tables.entry(table.to_owned()).or_default().insert(c, col);
+-            }
+-            return;
+-        }
+-        if let Some(rest) = after(act, "DROP COLUMN ") {
+-            let rest = after(rest, "IF EXISTS ").unwrap_or(rest);
+-            let c = norm_name(rest.split_whitespace().next().unwrap_or(""));
+-            if let Some(t) = tables.get_mut(table) {
+-                t.remove(&c);
+-            }
+-            return;
+-        }
+-        if let Some(rest) = after(act, "RENAME COLUMN ") {
+-            let toks: Vec<&str> = rest.split_whitespace().collect();
+-            if toks.len() >= 3 && toks[1].eq_ignore_ascii_case("to") {
+-                let (old, new) = (norm_name(toks[0]), norm_name(toks[2]));
+-                if let Some(t) = tables.get_mut(table) {
+-                    if let Some(v) = t.remove(&old) {
+-                        t.insert(new, v);
+-                    }
+-                }
+-            }
+-            return;
+-        }
+-        if let Some(rest) = after(act, "RENAME TO ") {
+-            let new = norm_name(rest.split_whitespace().next().unwrap_or(""));
+-            if let Some(v) = tables.remove(table) {
+-                tables.insert(new, v);
+-            }
+-            return;
+-        }
+-        // `ALTER [COLUMN] c [SET DATA] TYPE t [USING ...]`
+-        if let Some(rest) = after(act, "ALTER ") {
+-            let rest = after(rest, "COLUMN ").unwrap_or(rest);
+-            let toks: Vec<&str> = rest.split_whitespace().collect();
+-            let Some(c) = toks.first().map(|s| norm_name(s)) else {
+-                return;
+-            };
+-            // v43.0.0 (V139) — `ALTER [COLUMN] c DROP NOT NULL` / `SET NOT NULL`.
+-            // Without this the replayer kept postgres at NOT NULL after V139
+-            // dropped it, and reported a nullability divergence the live
+-            // database did not have — a gate that reads DDL must understand
+-            // every DDL the migrations use, or it reports fiction.
+-            let joined = toks[1..].join(" ").to_ascii_uppercase();
+-            if joined.starts_with("DROP NOT NULL") {
+-                if let Some(col) = tables.get_mut(table).and_then(|t| t.get_mut(&c)) {
+-                    col.not_null = false;
+-                }
+-                return;
+-            }
+-            if joined.starts_with("SET NOT NULL") {
+-                if let Some(col) = tables.get_mut(table).and_then(|t| t.get_mut(&c)) {
+-                    col.not_null = true;
+-                }
+-                return;
+-            }
+-            let Some(tp) = toks
+-                .iter()
+-                .position(|t| t.eq_ignore_ascii_case("type"))
+-                .and_then(|p| toks.get(p + 1))
+-            else {
+-                return;
+-            };
+-            if let Some(col) = tables.get_mut(table).and_then(|t| t.get_mut(&c)) {
+-                col.ty = (*tp).to_owned();
+-            }
+-        }
+-    }
+-
+-    // ── type classes ────────────────────────────────────────────────
+-
+-    fn type_class(ty: &str) -> String {
+-        let t = ty.trim().to_ascii_lowercase();
+-        let t = t.split('(').next().unwrap_or(&t).trim().to_owned();
+-        if t.ends_with("[]") {
+-            return "array".to_owned();
+-        }
+-        for (class, names) in [
+-            (
+-                "time",
+-                &["timestamptz", "timestamp", "datetime", "date"][..],
+-            ),
+-            ("json", &["jsonb", "json"][..]),
+-            ("uuid", &["uuid"][..]),
+-            ("bool", &["boolean", "bool"][..]),
+-            ("bytes", &["bytea", "blob"][..]),
+-            (
+-                "int",
+-                &[
+-                    "bigserial",
+-                    "bigint",
+-                    "smallint",
+-                    "serial",
+-                    "integer",
+-                    "int8",
+-                    "int4",
+-                    "int2",
+-                    "int",
+-                ][..],
+-            ),
+-            (
+-                "real",
+-                &["double precision", "numeric", "decimal", "float", "real"][..],
+-            ),
+-            (
+-                "text",
+-                &["character varying", "varchar", "citext", "text", "char"][..],
+-            ),
+-        ] {
+-            if names
+-                .iter()
+-                .any(|n| t == *n || t.starts_with(&format!("{n} ")))
+-            {
+-                return class.to_owned();
+-            }
+-        }
+-        format!("?{t}")
+-    }
+-
+-    /// The sqlite twin of a schema-qualified postgres table is named either
+-    /// `schema_table` or bare `table` — the sqlite tree uses both conventions
+-    /// (`cirislens_secrets_secrets`, but plain `federation_keys`).
+-    fn sqlite_twin(pg_table: &str, sqlite: &Tables) -> Option<String> {
+-        let candidates = match pg_table.split_once('.') {
+-            Some((schema, name)) => vec![format!("{schema}_{name}"), name.to_owned()],
+-            None => vec![pg_table.to_owned()],
+-        };
+-        candidates.into_iter().find(|c| sqlite.contains_key(c))
+-    }
+-
+-    fn trees() -> (Tables, Tables) {
+-        (build("postgres"), build("sqlite"))
+-    }
+-
+-    // ── the gates ───────────────────────────────────────────────────
+-
+-    /// A parser that stops matching turns every comparison into a vacuous
+-    /// agreement, so its own yield is pinned first.
+-    #[test]
+-    fn the_schema_scan_is_not_vacuous() {
+-        let (pg, sq) = trees();
+-        assert!(
+-            pg.len() > 90 && sq.len() > 90,
+-            "the DDL replay collapsed (postgres {} tables, sqlite {}) — this module would pass \
+-             vacuously",
+-            pg.len(),
+-            sq.len()
+-        );
+-        let pg_cols: usize = pg.values().map(BTreeMap::len).sum();
+-        let sq_cols: usize = sq.values().map(BTreeMap::len).sum();
+-        assert!(
+-            pg_cols > 800 && sq_cols > 800,
+-            "only {pg_cols} postgres / {sq_cols} sqlite columns parsed — the column parser \
+-             stopped matching"
+-        );
+-        // Assembled so this file's own text is not what satisfies the check.
+-        let table = ["cirislens", "federation_attestations"].join(".");
+-        let cols = pg.get(&table).expect("the busiest table is parsed");
+-        for needle in [
+-            ["attestation", "envelope"].join("_"),
+-            ["original", "content", "hash"].join("_"),
+-            ["cohort", "scope"].join("_"),
+-            ["persist", "row", "hash"].join("_"),
+-        ] {
+-            assert!(
+-                cols.contains_key(&needle),
+-                "{table} lost `{needle}` — the replay is not reaching the migrations that add it"
+-            );
+-        }
+-    }
+-
+-    /// The dye test for [`strip_sql`]. The real corpus contains the CHECK value
+-    /// `'quorum:*/*'`, and a stripper that treats the `/*` inside it as a
+-    /// comment opener silently deleted an entire `CREATE TABLE`. The failure
+-    /// looked like a finding, which is the worst shape a parser bug can take.
+-    #[test]
+-    fn the_comment_stripper_respects_string_literals() {
+-        let planted = "CREATE TABLE t (a TEXT, CHECK (a GLOB 'quorum:*/*')); \
+-                       CREATE TABLE u (b TEXT);";
+-        let stripped = strip_sql(planted);
+-        let mut tables: Tables = BTreeMap::new();
+-        for st in statements(&stripped) {
+-            apply_statement(&mut tables, &st);
+-        }
+-        assert!(
+-            tables.contains_key("t") && tables.contains_key("u"),
+-            "a `/*` inside a string literal ate a table: parsed {:?}",
+-            tables.keys().collect::<Vec<_>>()
+-        );
+-        // And a REAL block comment is still removed.
+-        let mut tables2: Tables = BTreeMap::new();
+-        for st in statements(&strip_sql(
+-            "/* CREATE TABLE gone (x TEXT); */ CREATE TABLE u (b TEXT);",
+-        )) {
+-            apply_statement(&mut tables2, &st);
+-        }
+-        assert!(
+-            !tables2.contains_key("gone") && tables2.contains_key("u"),
+-            "block comments must still be stripped: parsed {:?}",
+-            tables2.keys().collect::<Vec<_>>()
+-        );
+-    }
+-
+-    /// **Every table exists in both trees.** No exemptions: 103 of 103 match
+-    /// today, so a new one-dialect table fails on the commit that adds it.
+-    #[test]
+-    fn the_two_migration_trees_declare_the_same_tables() {
+-        let (pg, sq) = trees();
+-        let mut matched: BTreeSet<String> = BTreeSet::new();
+-        let mut missing_in_sqlite: Vec<&String> = Vec::new();
+-        for t in pg.keys() {
+-            match sqlite_twin(t, &sq) {
+-                Some(twin) => {
+-                    matched.insert(twin);
+-                }
+-                None => missing_in_sqlite.push(t),
+-            }
+-        }
+-        let missing_in_pg: Vec<&String> = sq.keys().filter(|t| !matched.contains(*t)).collect();
+-        assert!(
+-            missing_in_sqlite.is_empty() && missing_in_pg.is_empty(),
+-            "the two migration trees do not declare the same tables (CIRISPersist#670).\n  \
+-             postgres-only: {missing_in_sqlite:?}\n  sqlite-only:   {missing_in_pg:?}\n  \
+-             A table on one substrate is a surface the other cannot serve. If that is \
+-             deliberate, it needs a declared reason here — there are none today, which is why \
+-             this check has no exemption list."
+-        );
+-    }
+-
+-    /// **Every column exists in both trees.** Also without exemptions — there
+-    /// are zero divergences today.
+-    #[test]
+-    fn the_two_migration_trees_declare_the_same_columns() {
+-        let (pg, sq) = trees();
+-        let mut failures = Vec::new();
+-        for (t, pcols) in &pg {
+-            let Some(twin) = sqlite_twin(t, &sq) else {
+-                continue; // reported by the table gate
+-            };
+-            let scols = &sq[&twin];
+-            for c in pcols.keys() {
+-                if !scols.contains_key(c) {
+-                    failures.push(format!("{t}.{c} — postgres only"));
+-                }
+-            }
+-            for c in scols.keys() {
+-                if !pcols.contains_key(c) {
+-                    failures.push(format!("{t}.{c} — sqlite only"));
+-                }
+-            }
+-        }
+-        assert!(
+-            failures.is_empty(),
+-            "column presence differs between the migration trees ({}):\n  {}",
+-            failures.len(),
+-            failures.join("\n  ")
+-        );
+-    }
+-
+-    /// **Every cross-dialect type pair is a sanctioned encoding of one value,
+-    /// or a pinned postgres narrowing.**
+-    #[test]
+-    fn every_column_type_pair_is_a_sanctioned_dialect_encoding() {
+-        let (pg, sq) = trees();
+-        let sanctioned: BTreeSet<(&str, &str)> = DIALECT_ENCODINGS
+-            .iter()
+-            .map(|e| (e.postgres, e.sqlite))
+-            .collect();
+-        let pinned: BTreeSet<(&str, &str)> = PG_NARROWED_ID_COLUMNS.iter().copied().collect();
+-        let mut failures = Vec::new();
+-        let mut seen_pins: BTreeSet<(&str, &str)> = BTreeSet::new();
+-        let mut seen_exact: BTreeSet<(&str, &str)> = BTreeSet::new();
+-
+-        for (t, pcols) in &pg {
+-            let Some(twin) = sqlite_twin(t, &sq) else {
+-                continue;
+-            };
+-            for (c, pcol) in pcols {
+-                let Some(scol) = sq[&twin].get(c) else {
+-                    continue;
+-                };
+-                let (kp, ks) = (type_class(&pcol.ty), type_class(&scol.ty));
+-                let pin = pinned
+-                    .iter()
+-                    .find(|(pt, pc)| *pt == t.as_str() && pc == c)
+-                    .copied();
+-                if kp == "uuid" && ks == "text" {
+-                    match pin {
+-                        Some(k) => {
+-                            seen_pins.insert(k);
+-                        }
+-                        None => failures.push(format!(
+-                            "{t}.{c} — postgres types this `{}` while sqlite takes any `{}`. The \
+-                             Rust side is a String on both, so postgres NARROWS a column its \
+-                             siblings leave open: the same value persist stores on sqlite and \
+-                             memory is REFUSED here. That is CIRISPersist#622, which needed \
+-                             migration V121 to fix for `attestation_id`. Either type it TEXT, or \
+-                             add it to PG_NARROWED_ID_COLUMNS deliberately.",
+-                            pcol.ty, scol.ty
+-                        )),
+-                    }
+-                    continue;
+-                }
+-                if let Some(k) = pin {
+-                    seen_pins.insert(k);
+-                }
+-                // v62.0.0 (P1-fix8) — an exact-decimal column: postgres
+-                // `numeric`, sqlite `TEXT`, named, never by class.
+-                let exact = EXACT_DECIMAL_COLUMNS
+-                    .iter()
+-                    .find(|(et, ec)| *et == t.as_str() && ec == c)
+-                    .copied();
+-                if let Some(k) = exact {
+-                    if pcol.ty.trim().eq_ignore_ascii_case("numeric") && ks == "text" {
+-                        seen_exact.insert(k);
+-                        continue;
+-                    }
+-                }
+-                if kp == ks || sanctioned.contains(&(kp.as_str(), ks.as_str())) {
+-                    continue;
+-                }
+-                failures.push(format!(
+-                    "{t}.{c} — postgres `{}` ({kp}) vs sqlite `{}` ({ks}) is not a sanctioned \
+-                     dialect encoding. Add an `Encoding` in src/store/schema_parity.rs saying why \
+-                     the two hold the same value, or make the declarations agree.",
+-                    pcol.ty, scol.ty
+-                ));
+-            }
+-        }
+-        // The pin is a partition, not a floor: a stale entry licenses nothing
+-        // and must go.
+-        for k in EXACT_DECIMAL_COLUMNS {
+-            if !seen_exact.contains(k) {
+-                failures.push(format!(
+-                    "{}.{} is pinned in EXACT_DECIMAL_COLUMNS but is no longer a postgres \
+-                     `numeric` / sqlite `TEXT` pair — restore it or delete the pin.",
+-                    k.0, k.1
+-                ));
+-            }
+-        }
+-        for k in pinned.difference(&seen_pins) {
+-            failures.push(format!(
+-                "{}.{} is pinned in PG_NARROWED_ID_COLUMNS but is no longer a postgres-UUID / \
+-                 sqlite-TEXT pair — delete the pin.",
+-                k.0, k.1
+-            ));
+-        }
+-        assert!(
+-            failures.is_empty(),
+-            "schema type parity (CIRISPersist#670) — {} finding(s):\n\n{}",
+-            failures.len(),
+-            failures.join("\n\n")
+-        );
+-    }
+-
+-    /// **`NOT NULL` agrees, or the difference is written down.**
+-    #[test]
+-    fn nullability_agrees_across_the_two_trees() {
+-        let (pg, sq) = trees();
+-        let declared: BTreeSet<(&str, &str)> = NULLABILITY_DIVERGENCES
+-            .iter()
+-            .map(|d| (d.table, d.column))
+-            .collect();
+-        let mut failures = Vec::new();
+-        let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+-        for (t, pcols) in &pg {
+-            let Some(twin) = sqlite_twin(t, &sq) else {
+-                continue;
+-            };
+-            for (c, pcol) in pcols {
+-                let Some(scol) = sq[&twin].get(c) else {
+-                    continue;
+-                };
+-                if pcol.not_null == scol.not_null {
+-                    continue;
+-                }
+-                match declared
+-                    .iter()
+-                    .find(|(dt, dc)| *dt == t.as_str() && dc == c)
+-                {
+-                    Some(k) => {
+-                        seen.insert(*k);
+-                        let d = NULLABILITY_DIVERGENCES
+-                            .iter()
+-                            .find(|d| d.table == t && d.column == c)
+-                            .expect("found above");
+-                        assert_eq!(
+-                            d.postgres_not_null, pcol.not_null,
+-                            "{t}.{c} — the declared divergence says postgres NOT NULL is {}, but \
+-                             the migrations say {}. The pin flipped direction; re-read it.",
+-                            d.postgres_not_null, pcol.not_null
+-                        );
+-                    }
+-                    None => failures.push(format!(
+-                        "{t}.{c} — postgres NOT NULL = {}, sqlite NOT NULL = {}. One substrate \
+-                         admits a NULL the other refuses. Make them agree, or declare it in \
+-                         NULLABILITY_DIVERGENCES with a reason.",
+-                        pcol.not_null, scol.not_null
+-                    )),
+-                }
+-            }
+-        }
+-        for k in declared.difference(&seen) {
+-            failures.push(format!(
+-                "{}.{} is declared in NULLABILITY_DIVERGENCES but the two trees now agree — \
+-                 delete the entry.",
+-                k.0, k.1
+-            ));
+-        }
+-        assert!(
+-            failures.is_empty(),
+-            "nullability parity (CIRISPersist#670) — {} finding(s):\n  {}",
+-            failures.len(),
+-            failures.join("\n  ")
+-        );
+-    }
+-
+-    // ── the write-column half ───────────────────────────────────────
+-
+-    /// Every Rust string literal in `text`, with `\` + newline continuations
+-    /// joined — the shape every multi-line SQL statement in this crate uses.
+-    fn rust_string_literals(text: &str) -> Vec<String> {
+-        let b = text.as_bytes();
+-        let mut out = Vec::new();
+-        let mut i = 0usize;
+-        while i < b.len() {
+-            if b[i] != b'"' {
+-                i += 1;
+-                continue;
+-            }
+-            let mut buf = String::new();
+-            let mut j = i + 1;
+-            while j < b.len() {
+-                match b[j] {
+-                    b'\\' => {
+-                        if b.get(j + 1) == Some(&b'\n') {
+-                            j += 2;
+-                            while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
+-                                j += 1;
+-                            }
+-                            continue;
+-                        }
+-                        if let Some(&n) = b.get(j + 1) {
+-                            buf.push(n as char);
+-                        }
+-                        j += 2;
+-                    }
+-                    b'"' => break,
+-                    c => {
+-                        buf.push(c as char);
+-                        j += 1;
+-                    }
+-                }
+-            }
+-            out.push(buf);
+-            i = j + 1;
+-        }
+-        out
+-    }
+-
+-    /// `table -> the union of every column any INSERT in this file binds`.
+-    fn insert_columns(rel: &str) -> BTreeMap<String, BTreeSet<String>> {
+-        // CIRISPersist#691 — the backend source this binary was compiled from.
+-        let p = manifest_dir().join(rel);
+-        let text = match rel {
+-            "src/store/sqlite.rs" => {
+-                super::super::tree_read::read_compiled(&p, include_str!("sqlite.rs"))
+-            }
+-            "src/store/postgres.rs" => {
+-                super::super::tree_read::read_compiled(&p, include_str!("postgres.rs"))
+-            }
+-            _ => super::super::tree_read::read(&p),
+-        };
+-        let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+-        // Assembled so this module's own doc text is not a match.
+-        let verb = ["INSERT"].join("");
+-        for blob in rust_string_literals(&text) {
+-            let upper = blob.to_ascii_uppercase();
+-            let mut from = 0usize;
+-            while let Some(p) = upper[from..].find(&verb) {
+-                let after_verb = from + p + verb.len();
+-                from = after_verb;
+-                // v38.2.0 (CIRISPersist#758) — **SQLite's conflict-clause form
+-                // counts.** This recognizer matched only the contiguous
+-                // `INSERT INTO`, so every `INSERT OR IGNORE INTO` was INVISIBLE
+-                // to the write-column parity gate — including
+-                // `federation_attestations`, the crate's most-written table,
+-                // which has used that form since long before this fix. A gate
+-                // that silently stops seeing a door is the class this repo
+-                // keeps paying for; the door has to stay in view no matter
+-                // which conflict clause it carries.
+-                let rest_after_verb = upper[after_verb..].trim_start();
+-                let skipped = upper[after_verb..].len() - rest_after_verb.len();
+-                let mut cursor = after_verb + skipped;
+-                if let Some(tail) = upper[cursor..].strip_prefix("OR ") {
+-                    // `OR IGNORE` / `OR REPLACE` / `OR ABORT` / `OR ROLLBACK` / `OR FAIL`
+-                    let tail_trimmed = tail.trim_start();
+-                    let ws = tail.len() - tail_trimmed.len();
+-                    let word_len = tail_trimmed
+-                        .find(|c: char| c.is_whitespace())
+-                        .unwrap_or(tail_trimmed.len());
+-                    cursor = cursor + "OR ".len() + ws + word_len;
+-                    let after_word = upper[cursor..].trim_start();
+-                    cursor += upper[cursor..].len() - after_word.len();
+-                }
+-                let Some(_) = upper[cursor..].strip_prefix("INTO") else {
+-                    continue;
+-                };
+-                let start = cursor + "INTO".len();
+-                from = start;
+-                let rest = blob[start..].trim_start();
+-                let Some(open) = rest.find('(') else { continue };
+-                let name = norm_name(rest[..open].trim());
+-                let name = name.rsplit('.').next().unwrap_or(&name).to_owned();
+-                if name.is_empty() || name.contains(' ') {
+-                    continue;
+-                }
+-                let Some(close) = rest[open..].find(')') else {
+-                    continue;
+-                };
+-                let cols: BTreeSet<String> = rest[open + 1..open + close]
+-                    .split(',')
+-                    .map(norm_name)
+-                    .filter(|c| {
+-                        !c.is_empty()
+-                            && c.chars().all(|ch| {
+-                                ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_'
+-                            })
+-                    })
+-                    .collect();
+-                if !cols.is_empty() {
+-                    out.entry(name).or_default().extend(cols);
+-                }
+-            }
+-        }
+-        out
+-    }
+-
+-    /// v38.2.0 (CIRISPersist#758) — **the recognizer sees SQLite's
+-    /// conflict-clause inserts.**
+-    ///
+-    /// [`insert_columns`] matched only a contiguous `INSERT` + `INTO`, so
+-    /// every `INSERT OR IGNORE INTO …` was invisible to the write-column
+-    /// parity gate above — silently, and including `federation_attestations`,
+-    /// which has carried that form for many releases. The gate went on
+-    /// reporting green about a door it could no longer see.
+-    ///
+-    /// This pins the recognizer against the two real tables that use the
+-    /// form. Reverting the recognizer to the contiguous marker drops both
+-    /// entries and reds this test by name.
+-    #[test]
+-    fn the_insert_recognizer_sees_conflict_clause_form_758() {
+-        let sq = insert_columns("src/store/sqlite.rs");
+-        for table in ["federation_attestations", "federation_communities"] {
+-            let cols = sq.get(table).unwrap_or_else(|| {
+-                panic!(
+-                    "{table} writes through `INSERT OR IGNORE INTO` and the recognizer must \
+-                     SEE it — a write-column gate blind to a door reports green about nothing"
+-                )
+-            });
+-            assert!(
+-                cols.len() >= 5,
+-                "{table}: recognizer found only {cols:?} — that is a truncated parse, \
+-                 not a column set"
+-            );
+-        }
+-    }
+-
+-    /// **CIRISPersist#656 as a gate.** Where one dialect's INSERT binds a
+-    /// column the other never does, the omitting dialect must declare a
+-    /// `DEFAULT` for it — otherwise the row lands NULL on one substrate and
+-    /// populated on the other, and nothing says so.
+-    ///
+-    /// The pinned reasons are not taken on trust: the DEFAULT is re-derived
+-    /// from the migrations every run.
+-    #[test]
+-    fn a_column_one_dialect_omits_from_its_insert_has_a_default_there() {
+-        let (pg_schema, sq_schema) = trees();
+-        let pg_ins = insert_columns("src/store/postgres.rs");
+-        let sq_ins = insert_columns("src/store/sqlite.rs");
+-        assert!(
+-            pg_ins.len() > 40 && sq_ins.len() > 40,
+-            "the INSERT scan collapsed (postgres {} tables, sqlite {}) — it would pass vacuously",
+-            pg_ins.len(),
+-            sq_ins.len()
+-        );
+-
+-        let declared: BTreeMap<&str, &WriteColumnDivergence> = WRITE_COLUMN_DIVERGENCES
+-            .iter()
+-            .map(|d| (d.table, d))
+-            .collect();
+-        let mut failures = Vec::new();
+-        let mut seen: BTreeSet<&str> = BTreeSet::new();
+-
+-        for (table, pcols) in &pg_ins {
+-            let Some(scols) = sq_ins.get(table) else {
+-                continue;
+-            };
+-            if pcols == scols {
+-                continue;
+-            }
+-            let Some(d) = declared.get(table.as_str()) else {
+-                let pg_only: Vec<&String> = pcols.difference(scols).collect();
+-                let sq_only: Vec<&String> = scols.difference(pcols).collect();
+-                failures.push(format!(
+-                    "{table} — the two dialects bind different column sets.\n    postgres only: \
+-                     {pg_only:?}\n    sqlite only:   {sq_only:?}\n    This is the shape of \
+-                     CIRISPersist#656. Either bind the same columns, or declare it in \
+-                     WRITE_COLUMN_DIVERGENCES — and the omitting dialect must have a schema \
+-                     DEFAULT, which this test then checks."
+-                ));
+-                continue;
+-            };
+-            seen.insert(d.table);
+-
+-            let (omitted, present) = match d.omitted_by {
+-                "postgres" => (pcols, scols),
+-                "sqlite" => (scols, pcols),
+-                other => {
+-                    failures.push(format!("{table} — unknown `omitted_by` {other:?}"));
+-                    continue;
+-                }
+-            };
+-            let actual: BTreeSet<&String> = present.difference(omitted).collect();
+-            let pinned: BTreeSet<String> = d.columns.iter().map(|s| (*s).to_owned()).collect();
+-            let actual_owned: BTreeSet<String> = actual.into_iter().cloned().collect();
+-            if actual_owned != pinned {
+-                failures.push(format!(
+-                    "{table} — the declared write-column divergence pins {pinned:?} but the \
+-                     sources now differ on {actual_owned:?}. An exemption pins ONE shape."
+-                ));
+-                continue;
+-            }
+-            // And the omitting side really must have a DEFAULT. This is the
+-            // half that makes the exemption a claim rather than a note.
+-            let schema = if d.omitted_by == "postgres" {
+-                &pg_schema
+-            } else {
+-                &sq_schema
+-            };
+-            for col in d.columns {
+-                let found = schema
+-                    .iter()
+-                    .find(|(t, _)| {
+-                        t.rsplit('.').next().unwrap_or(t) == table.as_str() || *t == table
+-                    })
+-                    .and_then(|(_, cols)| cols.get(*col));
+-                match found {
+-                    Some(c) if c.default.is_some() => {}
+-                    Some(_) => failures.push(format!(
+-                        "{table}.{col} — {} omits it from its INSERT and its schema declares NO \
+-                         DEFAULT. The row lands NULL on {} and populated on the other backend, \
+-                         and nothing in the type system says so. This is exactly \
+-                         CIRISPersist#656 without the default that made #656 survivable.",
+-                        d.omitted_by, d.omitted_by
+-                    )),
+-                    None => failures.push(format!(
+-                        "{table}.{col} — declared as omitted by {}, but the column is not in that \
+-                         dialect's schema at all. The pin is stale.",
+-                        d.omitted_by
+-                    )),
+-                }
+-            }
+-        }
+-        for d in WRITE_COLUMN_DIVERGENCES {
+-            if !seen.contains(d.table) {
+-                failures.push(format!(
+-                    "{} is declared in WRITE_COLUMN_DIVERGENCES but the two dialects now bind the \
+-                     same columns — delete the entry.",
+-                    d.table
+-                ));
+-            }
+-        }
+-        assert!(
+-            failures.is_empty(),
+-            "write-column parity (CIRISPersist#670) — {} finding(s):\n\n{}",
+-            failures.len(),
+-            failures.join("\n\n")
+-        );
+-    }
+-
+-    /// Reasons are prose a reviewer reads. A label is not a reason.
+-    #[test]
+-    fn every_schema_exemption_states_a_substantive_reason() {
+-        for e in DIALECT_ENCODINGS {
+-            let words = e.reason.split_whitespace().count();
+-            // "Identical." is the whole story for a same-class pair.
+-            let floor = if e.postgres == e.sqlite { 1 } else { 15 };
+-            assert!(
+-                words >= floor,
+-                "encoding {}/{} — reason is {words} words",
+-                e.postgres,
+-                e.sqlite
+-            );
+-        }
+-        for d in NULLABILITY_DIVERGENCES {
+-            assert!(
+-                d.reason.split_whitespace().count() >= 25,
+-                "{}.{} — reason is {} words; say what makes the difference unobservable",
+-                d.table,
+-                d.column,
+-                d.reason.split_whitespace().count()
+-            );
+-        }
+-        for d in WRITE_COLUMN_DIVERGENCES {
+-            assert!(
+-                d.reason.split_whitespace().count() >= 25,
+-                "{} — reason is {} words",
+-                d.table,
+-                d.reason.split_whitespace().count()
+-            );
+-            assert!(
+-                d.omitted_by == "postgres" || d.omitted_by == "sqlite",
+-                "{} — omitted_by must name a dialect",
+-                d.table
+-            );
+-            assert!(!d.columns.is_empty(), "{} — pins no columns", d.table);
+-        }
+-        assert!(
+-            !PG_NARROWED_ID_COLUMNS.is_empty(),
+-            "the narrowed-id pin is empty; if that is real, delete the mechanism"
+-        );
+-        // Sorted + unique, so a duplicate pin cannot mask a second column.
+-        let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+-        for k in PG_NARROWED_ID_COLUMNS {
+-            assert!(seen.insert(*k), "duplicate pin {k:?}");
+-        }
+-    }
+-
+-    // Silence "field never read" for the doc-bearing structs whose fields the
+-    // gates above consume by reference only.
+-    #[allow(dead_code)]
+-    fn _fields_are_read(e: &Encoding, n: &NullabilityDivergence, w: &WriteColumnDivergence) {
+-        let _ = (e.postgres, e.sqlite, e.reason);
+-        let _ = (n.table, n.column, n.postgres_not_null, n.reason);
+-        let _ = (w.table, w.columns, w.omitted_by, w.reason);
+-    }
+-}
+diff --git a/src/test_cfg.rs b/src/test_cfg.rs
+index a9ef869..dd650de 100644
+--- a/src/test_cfg.rs
++++ b/src/test_cfg.rs
+@@ -53,7 +53,7 @@ fn i693_the_test_only_cfg_vocabulary() {
+         "#[cfg(test)]",
+         "    #[cfg(test)]",
+         "#[cfg(all(test, feature = \"sqlite\"))]",
+-        "#[cfg(all(test, any(feature = \"sqlite\", feature = \"postgres\")))]",
++        "#[cfg(all(test, any(feature = \"sqlite\", feature = \"ceg\")))]",
+         "#[cfg( all( test , feature = \"x\" ) )]",
+         "#[cfg(test)] mod t { fn f() {} }",
+     ] {
+diff --git a/tools/README.md b/tools/README.md
+index 944fab2..ad18986 100644
+--- a/tools/README.md
++++ b/tools/README.md
+@@ -159,7 +159,6 @@ without its env var (one env-var lookup per Engine open).
+ |---|---|
+ | `sqlite_inmemory_cohab.py` | CIRISPersist#156 — sqlite::memory: cohab with edge `init_edge_runtime` |
+ | `engine_construction_timing.py` | Pure Engine constructor timing (no edge); useful for v3.11.0 vs v3.12.1 comparison |
+-| `concurrent_boot_advisory_lock.py` | AV-26 — N parallel postgres Engine opens; verifies the advisory lock holds (sibling of `qa_harness::av26_concurrent_boot_advisory_lock`) |
+ 
+ ## References
+ 

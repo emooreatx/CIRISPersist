@@ -58,8 +58,6 @@
 //!   `deferral_reports_conflict`, `deferral_reports_backend`,
 //!   `deferral_reports_internal`.
 
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod service;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

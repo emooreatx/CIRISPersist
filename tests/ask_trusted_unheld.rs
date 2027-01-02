@@ -602,72 +602,58 @@ async fn three_readings_agree(dsn: &str) {
 
 both!(
     sqlite_a_removal_counts_though_a_trusted_row_is_not_held,
-    postgres_a_removal_counts_though_a_trusted_row_is_not_held,
     unheld_trusted_row
 );
 both!(
     sqlite_a_removal_counts_though_a_trusted_row_has_an_unheld_past,
-    postgres_a_removal_counts_though_a_trusted_row_has_an_unheld_past,
     held_row_with_unheld_past
 );
 both!(
     sqlite_a_removal_naming_a_held_row_lands,
-    postgres_a_removal_naming_a_held_row_lands,
     held_trusted_row_only
 );
 both!(
     sqlite_an_id_a_removal_trusts_and_a_row_names_as_head_waits_by_itself,
-    postgres_an_id_a_removal_trusts_and_a_row_names_as_head_waits_by_itself,
     trusted_and_named_by_another_row
 );
 both!(
     sqlite_the_list_the_row_and_the_conclusion_agree_on_a_removal_with_an_unheld_trusted_row,
-    postgres_the_list_the_row_and_the_conclusion_agree_on_a_removal_with_an_unheld_trusted_row,
     three_readings_agree
 );
 both!(
     sqlite_a_second_row_naming_the_trusted_row_does_not_hold_up_the_removal,
-    postgres_a_second_row_naming_the_trusted_row_does_not_hold_up_the_removal,
     second_row_names_the_trusted_row
 );
 both!(
     sqlite_a_key_end_naming_an_unheld_row_stops_no_room_it_has_no_seat_in,
-    postgres_a_key_end_naming_an_unheld_row_stops_no_room_it_has_no_seat_in,
     key_revocation_names_an_unheld_row
 );
 both!(
     sqlite_a_live_key_that_ends_itself_naming_an_unheld_row_is_off_the_list,
-    postgres_a_live_key_that_ends_itself_naming_an_unheld_row_is_off_the_list,
     live_key_ends_itself_naming_an_unheld_row
 );
 both!(
     sqlite_a_live_key_that_ends_itself_is_off_the_list,
-    postgres_a_live_key_that_ends_itself_is_off_the_list,
     live_key_ends_itself
 );
 both!(
     sqlite_a_list_row_with_an_unheld_head_does_not_hold_up_the_other_changes_row_first,
-    postgres_a_list_row_with_an_unheld_head_does_not_hold_up_the_other_changes_row_first,
     unheld_head_before
 );
 both!(
     sqlite_a_list_row_with_an_unheld_head_does_not_hold_up_the_other_changes_row_last,
-    postgres_a_list_row_with_an_unheld_head_does_not_hold_up_the_other_changes_row_last,
     unheld_head_after
 );
 both!(
     sqlite_a_list_row_with_an_unheld_prev_does_not_hold_up_the_other_changes,
-    postgres_a_list_row_with_an_unheld_prev_does_not_hold_up_the_other_changes,
     unheld_prev_before
 );
 both!(
     sqlite_a_removal_with_an_unheld_head_is_left_out_by_itself,
-    postgres_a_removal_with_an_unheld_head_is_left_out_by_itself,
     unheld_head
 );
 both!(
     sqlite_an_id_a_removal_trusts_and_cites_is_waited_for_by_that_removal_only,
-    postgres_an_id_a_removal_trusts_and_cites_is_waited_for_by_that_removal_only,
     trusted_and_cited
 );
 
@@ -723,7 +709,7 @@ async fn bad_row(w: &RosterWorld, dsn: &str, kind: Bad) -> Option<Vec<u8>> {
                 &KeyRevocation {
                     revoked_key: &w.b.pen.iss,
                     revoked_after_ms: None,
-                    placement: GrantPlacement::SelfScope,
+                    placement: GrantPlacement::Federation,
                     cites: &[],
                     trusted_through: &[],
                     asserted_at_ms: later_ms(),
@@ -745,7 +731,7 @@ async fn bad_row(w: &RosterWorld, dsn: &str, kind: Bad) -> Option<Vec<u8>> {
                 &KeyRevocation {
                     revoked_key: &w.a.pen.iss,
                     revoked_after_ms: None,
-                    placement: GrantPlacement::SelfScope,
+                    placement: GrantPlacement::Federation,
                     cites: &[],
                     trusted_through: &[],
                     asserted_at_ms: later_ms(),
@@ -852,22 +838,18 @@ async fn before_key_end(dsn: &str) {
 
 both!(
     sqlite_a_lost_devices_add_with_an_unheld_head_does_not_block_its_removal,
-    postgres_a_lost_devices_add_with_an_unheld_head_does_not_block_its_removal,
     before_add_head
 );
 both!(
     sqlite_a_lost_devices_add_with_an_unheld_prev_does_not_block_its_removal,
-    postgres_a_lost_devices_add_with_an_unheld_prev_does_not_block_its_removal,
     before_add_prev
 );
 both!(
     sqlite_a_lost_devices_removal_with_an_unheld_head_does_not_block_its_removal,
-    postgres_a_lost_devices_removal_with_an_unheld_head_does_not_block_its_removal,
     before_removal_row
 );
 both!(
     sqlite_a_lost_devices_key_end_with_an_unheld_head_does_not_block_its_removal,
-    postgres_a_lost_devices_key_end_with_an_unheld_head_does_not_block_its_removal,
     before_key_end
 );
 
@@ -1027,17 +1009,14 @@ async fn the_persons_own_add_waits_for_its_record(dsn: &str) {
 
 both!(
     sqlite_a_strangers_row_does_not_make_the_list_wait,
-    postgres_a_strangers_row_does_not_make_the_list_wait,
     a_strangers_row
 );
 both!(
     sqlite_a_removed_devices_row_does_not_make_the_list_wait,
-    postgres_a_removed_devices_row_does_not_make_the_list_wait,
     a_removed_devices_row
 );
 both!(
     sqlite_the_persons_own_add_waits_for_the_record_it_cites,
-    postgres_the_persons_own_add_waits_for_the_record_it_cites,
     the_persons_own_add_waits_for_its_record
 );
 
@@ -1049,12 +1028,10 @@ async fn before_stranger_cite(dsn: &str) {
 }
 both!(
     sqlite_a_lost_devices_add_with_an_invented_key_record_does_not_block_its_removal,
-    postgres_a_lost_devices_add_with_an_invented_key_record_does_not_block_its_removal,
     before_add_cite
 );
 both!(
     sqlite_a_strangers_add_with_an_invented_key_record_does_not_block_a_removal,
-    postgres_a_strangers_add_with_an_invented_key_record_does_not_block_a_removal,
     before_stranger_cite
 );
 
@@ -1063,6 +1040,5 @@ async fn before_key_end_of_a(dsn: &str) {
 }
 both!(
     sqlite_a_lost_device_that_ends_another_key_with_an_invented_reference_does_not_block_its_removal,
-    postgres_a_lost_device_that_ends_another_key_with_an_invented_reference_does_not_block_its_removal,
     before_key_end_of_a
 );

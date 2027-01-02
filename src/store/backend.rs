@@ -20,7 +20,7 @@ use super::types::{ErasureSummary, TraceEventRow, TraceLlmCallRow};
 use super::Error;
 
 /// What keeps a blob from a delete, asked in the delete's own transaction.
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeepBlobWhere {
     /// Nothing: the caller has decided.
@@ -34,7 +34,7 @@ pub(crate) enum KeepBlobWhere {
 }
 
 /// The family id of a custody receipt (empty where the vocabulary has none).
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 pub(crate) fn custody_family() -> String {
     crate::federation::edition2::emit::family_of_dimension(
         crate::federation::custody_ack::CUSTODY_ACK_DIMENSION,

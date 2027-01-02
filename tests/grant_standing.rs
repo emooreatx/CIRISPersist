@@ -21,10 +21,10 @@
 //! and approval witnesses run, on sqlite and on postgres.
 //!
 //! On sqlite, and on postgres when `CIRIS_PERSIST_TEST_PG_URL` is set.
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#[path = "common/big_stack.rs"]
+mod big_stack;
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::accord_root::GrantRefusal;
@@ -573,8 +573,20 @@ async fn slot_build_at(
 /// into a build's verdict: a citation of a standing row stands; of an unheld
 /// row waits, naming it; of a row that fails fails, naming row and line; two
 /// levels deep; past eight levels waits.
+///
+/// v63.8.0 — one function per case, each with a frame of its own: as one, its
+/// frame was a third of the 2 MiB stack a test runs on.
 async fn a_build_that_cites_folds_its_cited_rows(w: &World) {
-    use ciris_verify_core::edition2::build_standing::{StandingRefusal, StandingWait};
+    let ok = Box::pin(a_citation_of_a_standing_or_an_unheld_row(w)).await;
+    Box::pin(a_citation_of_a_failing_row(w, &ok)).await;
+    Box::pin(a_chain_of_citations_past_the_bound(w)).await;
+    Box::pin(the_order_of_the_citations(w)).await;
+}
+
+/// Cites a standing row (returned: a row that cites one and stands), and one
+/// nobody holds.
+async fn a_citation_of_a_standing_or_an_unheld_row(w: &World) -> RowId {
+    use ciris_verify_core::edition2::build_standing::StandingWait;
     let base = cited_build(w, "c-base", &[], true).await;
     assert!(w.node.build_standing(&base).await.unwrap().standing.stands);
 
@@ -606,7 +618,12 @@ async fn a_build_that_cites_folds_its_cited_rows(w: &World) {
         e.standing.cited_verdicts,
         vec![(ghost, "not_held".to_owned())]
     );
+    ok
+}
 
+/// Cites a row that fails, at one level and at two; `ok` cites a standing row.
+async fn a_citation_of_a_failing_row(w: &World, ok: &RowId) {
+    use ciris_verify_core::edition2::build_standing::StandingRefusal;
     // Cites a row that fails (its blob is not held): refused, naming the row
     // and its line.
     let bad = cited_build(w, "c-bad", &[], false).await;
@@ -644,8 +661,11 @@ async fn a_build_that_cites_folds_its_cited_rows(w: &World) {
         e.standing.token(),
         "refused:cited_row_refused:cited_row_refused:build_manifest_descriptor_mismatch"
     );
+}
 
-    // A chain past the depth bound (8) waits where one within it stands.
+/// A chain past the depth bound (8) waits where one within it stands.
+async fn a_chain_of_citations_past_the_bound(w: &World) {
+    use ciris_verify_core::edition2::build_standing::StandingWait;
     let mut prev = cited_build(w, "c-chain-0", &[], true).await;
     let mut chain = vec![prev];
     for i in 1..=9 {
@@ -669,9 +689,11 @@ async fn a_build_that_cites_folds_its_cited_rows(w: &World) {
         "{:?}",
         past.standing.waiting
     );
+}
 
-    // The same rows within the bound stand whatever the order of the cites
-    // (R cites A and B; A -> a2 -> .. -> a6 -> B; B -> C -> D).
+/// The same rows within the bound stand whatever the order of the cites
+/// (R cites A and B; A -> a2 -> .. -> a6 -> B; B -> C -> D).
+async fn the_order_of_the_citations(w: &World) {
     let d = cited_build(w, "o-d", &[], true).await;
     let c = cited_build(w, "o-c", &[d.0], true).await;
     let b = cited_build(w, "o-b", &[c.0], true).await;
@@ -1448,31 +1470,9 @@ async fn run(dsn: impl Fn() -> String) {
 }
 
 #[cfg(feature = "sqlite")]
-#[tokio::test(flavor = "multi_thread")]
-async fn sqlite_an_acceptance_outside_the_rule_is_admitted_and_concludes_nothing() {
-    run(|| "sqlite::memory:".to_owned()).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_an_acceptance_outside_the_rule_is_admitted_and_concludes_nothing() {
-    let Some((first, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    // One database per world.
-    let mut names = vec![name];
-    let mut dsns = vec![first];
-    for _ in 0..3 {
-        let (d, _, n) = fresh_pg::fresh_pg().await.expect("db");
-        dsns.push(d);
-        names.push(n);
-    }
-    let dsns = std::sync::Mutex::new(dsns);
-    run(|| dsns.lock().unwrap().pop().expect("a database")).await;
-    for n in names {
-        fresh_pg::drop_pg(&base, &n).await;
-    }
+#[test]
+fn sqlite_an_acceptance_outside_the_rule_is_admitted_and_concludes_nothing() {
+    big_stack::big(|| run(|| "sqlite::memory:".to_owned()));
 }
 
 /// v62.8.0 — the seam in `ask::file_trees` is connected to CIRISVerify 23.16
@@ -1567,20 +1567,6 @@ async fn a_tree_row_placed_elsewhere_does_not_stand(w: &World) {
     }
 }
 
-#[cfg(feature = "postgres")]
-async fn on_postgres(
-    f: impl for<'a> Fn(&'a World) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>,
-) {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let w = world(&dsn, Case::OwnerAccepts).await;
-    f(&w).await;
-    drop(w);
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 /// A member's room key owns the granted key inside a private room (CC 3.2,
 /// "The owner of a room key"). It is no second owner outside the room: the
 /// grant still confers, a build judged before still stands, and so does one
@@ -1670,41 +1656,11 @@ async fn sqlite_a_room_keys_binding_takes_no_grant_away() {
     a_room_keys_binding_takes_no_grant_away(&w).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_room_keys_binding_takes_no_grant_away() {
-    on_postgres(|w| Box::pin(a_room_keys_binding_takes_no_grant_away(w))).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_tree_row_placed_elsewhere_does_not_stand() {
     let w = world("sqlite::memory:", Case::OwnerAccepts).await;
     a_tree_row_placed_elsewhere_does_not_stand(&w).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_tree_row_placed_elsewhere_does_not_stand() {
-    on_postgres(|w| Box::pin(a_tree_row_placed_elsewhere_does_not_stand(w))).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_file_tree_stands_once_verify_is_connected() {
-    on_postgres(|w| Box::pin(a_pipelines_file_tree_stands(w, true))).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_file_tree_row_is_admitted_and_listed_once_verify_is_connected() {
-    on_postgres(|w| Box::pin(a_pipelines_file_tree_row_is_listed(w, true))).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_an_approval_stands_once_its_blob_is_held() {
-    on_postgres(|w| Box::pin(an_approval_stands_once_its_blob_is_held(w))).await;
 }
 
 /// Import `c` through the door with no anchor supplied.
@@ -1939,18 +1895,6 @@ async fn a_file_tree_under_a_grant_naming_a_later_bundle(dsn: &str, before: Befo
     );
 }
 
-/// [`a_file_tree_under_a_grant_naming_a_later_bundle`] on a postgres database
-/// of its own.
-#[cfg(feature = "postgres")]
-async fn later_bundle_grant_on_postgres(before: Before) {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    a_file_tree_under_a_grant_naming_a_later_bundle(&dsn, before).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_file_tree_under_a_grant_naming_a_later_bundle() {
@@ -1973,24 +1917,6 @@ async fn sqlite_a_later_bundle_is_in_force_on_a_node_that_accepted_the_first() {
         Before::AcceptedTheFirstBundle,
     )
     .await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_file_tree_under_a_grant_naming_a_later_bundle() {
-    later_bundle_grant_on_postgres(Before::HoldsTheBundle).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_grant_heard_before_the_bundle_it_names() {
-    later_bundle_grant_on_postgres(Before::AcceptedNothing).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_later_bundle_is_in_force_on_a_node_that_accepted_the_first() {
-    later_bundle_grant_on_postgres(Before::AcceptedTheFirstBundle).await;
 }
 
 /// A later bundle that drops enough of the grant's signers: the manifest
@@ -2088,28 +2014,6 @@ async fn sqlite_a_later_bundle_that_drops_the_grants_signers() {
     a_later_bundle_that_drops_the_grants_signers("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_manifest_names_a_later_bundle() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    a_manifest_names_a_later_bundle(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_later_bundle_that_drops_the_grants_signers() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    a_later_bundle_that_drops_the_grants_signers(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 /// Whether the row stands read as of its own causal past (the reading the
 /// seat lane makes of an occurrence's build).
 async fn standing_as_of(w: &World, row: &RowId) -> bool {
@@ -2126,8 +2030,8 @@ async fn standing_as_of(w: &World, row: &RowId) -> bool {
             .standing
             .stands;
     }
-    #[cfg(feature = "postgres")]
-    if let Some(b) = w.node.postgres_backend() {
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(b) = w.node.backend() {
         return ciris_persist::ask::builds::build_standing_in(b.as_ref(), row, Some(&as_of))
             .await
             .expect("read")
@@ -2254,32 +2158,10 @@ async fn sqlite_a_counted_withdrawal_of_the_grant_ends_its_builds() {
     a_counted_withdrawal_of_the_grant_ends_its_builds("sqlite::memory:", false).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_counted_withdrawal_of_the_grant_ends_its_builds() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    a_counted_withdrawal_of_the_grant_ends_its_builds(&dsn, false).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_manifest_naming_an_older_bundle_than_its_grant() {
     a_manifest_naming_an_older_bundle_than_its_grant("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_manifest_naming_an_older_bundle_than_its_grant() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    a_manifest_naming_an_older_bundle_than_its_grant(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }
 
 /// CIRISPersist#1356 (Kernel 0.8.2): a grant of a sub-scope of a charter's
@@ -2324,30 +2206,8 @@ async fn sqlite_a_sub_scope_grant_confers_its_scope_only() {
     a_sub_scope_grant_confers_its_scope_only("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_sub_scope_grant_confers_its_scope_only() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    a_sub_scope_grant_confers_its_scope_only(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_two_withdrawals_of_one_grant_end_its_builds() {
     a_counted_withdrawal_of_the_grant_ends_its_builds("sqlite::memory:", true).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_two_withdrawals_of_one_grant_end_its_builds() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    a_counted_withdrawal_of_the_grant_ends_its_builds(&dsn, true).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

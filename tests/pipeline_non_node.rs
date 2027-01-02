@@ -8,11 +8,7 @@
 //! acceptance makes the grant in force. Each step answers as stated, on both
 //! backends. A postgres leg without `CIRIS_PERSIST_TEST_PG_URL` panics, so a
 //! pass means it ran.
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
-
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
 #[path = "common/seat_device.rs"]
 mod seat_device;
@@ -320,16 +316,6 @@ async fn sqlite_a_non_node_pipeline_is_seated_granted_and_accepted() {
     recipe("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_non_node_pipeline_is_seated_granted_and_accepted() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        panic!("CIRIS_PERSIST_TEST_PG_URL unset, the postgres leg did not run");
-    };
-    recipe(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 /// The pipeline's voice on its owner binding, the pipeline's `node` key record
 /// asserted at `record_at_ms` with no `valid_until`: the answer `submit_voice`
 /// gives. One question, one answer on every backend.
@@ -380,15 +366,4 @@ fn must_wait_on_key(label: &str, out: &VoiceOutcome) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_node_record_asserted_at_zero_does_not_cover_now() {
     must_wait_on_key("sqlite", &voice_with_record_at("sqlite::memory:", 0).await);
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_node_record_asserted_at_zero_does_not_cover_now() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        panic!("CIRIS_PERSIST_TEST_PG_URL unset, the postgres leg did not run");
-    };
-    let out = voice_with_record_at(&dsn, 0).await;
-    fresh_pg::drop_pg(&base, &name).await;
-    must_wait_on_key("postgres", &out);
 }

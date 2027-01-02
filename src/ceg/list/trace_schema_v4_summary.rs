@@ -338,17 +338,3 @@ async fn trace_schema_v4_rows_reach_the_summary_sqlite() {
     b.run_migrations().await.unwrap();
     body(&b, &uuid::Uuid::new_v4().simple().to_string()).await
 }
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn trace_schema_v4_rows_reach_the_summary_postgres() {
-    use crate::store::Backend as _;
-    let Some(dsn) = crate::test_pg::empty_dsn() else {
-        return;
-    };
-    let b = crate::store::postgres::PostgresBackend::connect(&dsn)
-        .await
-        .unwrap();
-    b.run_migrations().await.unwrap();
-    body(&b, &uuid::Uuid::new_v4().simple().to_string()).await
-}

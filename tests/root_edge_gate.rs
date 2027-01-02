@@ -7,10 +7,7 @@
 //! producer names the anchored head.
 //!
 //! On sqlite, and on postgres when `CIRIS_PERSIST_TEST_PG_URL` is set.
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{accept_root, BindingScope, Pen};
@@ -32,9 +29,6 @@ use std::sync::Arc;
 #[cfg(feature = "sqlite")]
 const CARRY_SQLITE: &str =
     include_str!("../migrations/sqlite/lens/V315__local_root_edges_carried.sql");
-#[cfg(feature = "postgres")]
-const CARRY_POSTGRES: &str =
-    include_str!("../migrations/postgres/lens/V315__local_root_edges_carried.sql");
 
 fn insert_of(migration: &str) -> &str {
     &migration[migration
@@ -106,9 +100,9 @@ async fn edge(node: &Engine, seed: u8, head: Option<&[u8; 32]>, at_ms: u64) -> R
 }
 
 /// The node's own key record, then its `trust:accepts:v1` edge naming `head`.
-async fn accept_naming(node: &Engine, seed: u8, head: &[u8; 32]) {
+async fn accept_naming(node: &Engine, seed: u8, head: &[u8; 32]) -> RowId {
     let at = node_record(node, seed).await;
-    edge(node, seed, Some(head), at + 300_000).await;
+    edge(node, seed, Some(head), at + 300_000).await
 }
 
 /// The heads the node's reader acknowledges (empty: it reads at its anchor).
@@ -124,28 +118,24 @@ async fn acks(node: &Engine) -> Vec<RowId> {
 enum Raw {
     #[cfg(feature = "sqlite")]
     Sqlite(String),
-    #[cfg(feature = "postgres")]
-    Postgres(String),
 }
 
 impl Raw {
-    async fn upgrade(&self) {
+    #[cfg_attr(not(feature = "ceg-under-test"), allow(unused_variables))]
+    async fn upgrade(&self, node: &Engine, edge: &RowId) {
+        // No migration runs on the CEG store. Whoever moves a store over from SQLite (step 4) carries these rows, and
+        // this is the fact it writes.
+        #[cfg(feature = "ceg-under-test")]
+        if let ciris_persist::BackendDispatch::Ceg(b) = node.backend() {
+            let below = b.for_tests();
+            let put = below.put_fact("ROOT_EDGES", &edge.0, &[]).await;
+            return put.expect("carry");
+        }
         match self {
             #[cfg(feature = "sqlite")]
             Raw::Sqlite(path) => {
                 let c = rusqlite::Connection::open(path).expect("open the file");
                 c.execute_batch(insert_of(CARRY_SQLITE)).expect("carry");
-            }
-            #[cfg(feature = "postgres")]
-            Raw::Postgres(dsn) => {
-                let (client, conn) = tokio_postgres::connect(dsn, tokio_postgres::NoTls)
-                    .await
-                    .expect("connect");
-                tokio::spawn(conn);
-                client
-                    .batch_execute(insert_of(CARRY_POSTGRES))
-                    .await
-                    .expect("carry");
             }
         }
     }
@@ -159,7 +149,7 @@ async fn off_the_line(dsn: &str, raw: Raw) {
         .await
         .expect("engine");
     let elsewhere = [0xAB; 32];
-    accept_naming(&node, 0xA1, &elsewhere).await;
+    let held = accept_naming(&node, 0xA1, &elsewhere).await;
     assert!(
         acks(&node).await.is_empty(),
         "a new edge naming a head off the anchor's line concludes nothing"
@@ -170,7 +160,7 @@ async fn off_the_line(dsn: &str, raw: Raw) {
         .await
         .unwrap());
     // The same edge, held when the node was upgraded: carried.
-    raw.upgrade().await;
+    raw.upgrade(&node, &held).await;
     assert_eq!(
         acks(&node).await,
         vec![RowId(elsewhere)],
@@ -325,50 +315,10 @@ async fn sqlite_the_producer_names_the_anchored_head() {
     producer_names_the_anchor("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_an_edge_off_the_anchors_line_concludes_nothing_unless_carried() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        return;
-    };
-    off_the_line(&dsn, Raw::Postgres(dsn.clone())).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_an_edge_naming_a_counted_later_bundle_attaches_once_it_is_held() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        return;
-    };
-    on_the_line(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_the_producer_names_the_anchored_head() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        return;
-    };
-    producer_names_the_anchor(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_an_edge_naming_a_bundle_that_does_not_count_concludes_nothing() {
     not_counted("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_an_edge_naming_a_bundle_that_does_not_count_concludes_nothing() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        return;
-    };
-    not_counted(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }
 
 #[cfg(feature = "sqlite")]
@@ -377,29 +327,8 @@ async fn sqlite_a_withdrawn_acceptance_of_the_anchor_attaches_nothing() {
     withdrawn("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_withdrawn_acceptance_of_the_anchor_attaches_nothing() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        return;
-    };
-    withdrawn(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_an_edge_that_names_no_head_is_admitted_and_attaches_no_root() {
     names_no_head("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_an_edge_that_names_no_head_is_admitted_and_attaches_no_root() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    names_no_head(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

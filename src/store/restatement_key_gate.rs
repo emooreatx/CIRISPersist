@@ -34,18 +34,11 @@ struct Dialect {
     stamp: &'static str,
 }
 
-const DIALECTS: [Dialect; 2] = [
-    Dialect {
-        file: "src/store/sqlite.rs",
-        insert: "INTO federation_attestations (",
-        stamp: "sqlite_stamp_restatement_key(",
-    },
-    Dialect {
-        file: "src/store/postgres.rs",
-        insert: "INTO cirislens.federation_attestations (",
-        stamp: "pg_stamp_restatement_key(",
-    },
-];
+const DIALECTS: [Dialect; 1] = [Dialect {
+    file: "src/store/sqlite.rs",
+    insert: "INTO federation_attestations (",
+    stamp: "sqlite_stamp_restatement_key(",
+}];
 
 /// The fewest writers each dialect must show (store_planned_attestation, the
 /// plane-row writer, the local-row writer).

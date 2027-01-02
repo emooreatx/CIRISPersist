@@ -9,10 +9,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::occurrence_plan::{
     own_route_scope, plan, read_facts, self_route, DeviceFacts, OwedScope, PlanFacts, PlannedDraft,
@@ -217,17 +213,6 @@ async fn a_nodes_own_route_follows_its_live_federation_binding_and_the_cohorts_a
     scenario("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_nodes_own_route_follows_its_live_federation_binding_and_the_cohorts_are_read_postgres() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    scenario(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 /// A withdrawn owner binding is not live through the seat lane
 /// (`seats::owner_reading`), the Kernel's `withdrawn_held` reading of it.
 async fn withdrawn_binding_is_not_live(dsn: &str) {
@@ -300,17 +285,6 @@ async fn withdrawn_binding_is_not_live(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_withdrawn_owner_binding_is_not_live_through_the_seat_lane() {
     withdrawn_binding_is_not_live("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_withdrawn_owner_binding_is_not_live_through_the_seat_lane_postgres() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    withdrawn_binding_is_not_live(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }
 
 /// A device add concludes when the fixture is the persons vectors' shape: the
@@ -477,17 +451,6 @@ async fn a_device_add_concludes_and_its_held_scope_is_read() {
     device_scope_reading("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_device_add_concludes_and_its_held_scope_is_read_postgres() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    device_scope_reading(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 /// `submit_owner_binding` admits an owner binding at every scope the ownership
 /// family lists (`manifests/family_placement.tsv`: self_collective,
 /// targeted_family, targeted_room, commons) and refuses the rest.
@@ -612,17 +575,6 @@ async fn submit_owner_binding_admits_every_listed_scope_and_refuses_an_unlisted_
     the_door_takes_every_listed_scope("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn submit_owner_binding_admits_every_listed_scope_and_refuses_an_unlisted_one_postgres() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    the_door_takes_every_listed_scope(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 /// Every scope an occurrence may sit at, the occurrence and its revocation
 /// state it (`manifests/family_placement.tsv`: both rows list every class).
 #[tokio::test(flavor = "multi_thread")]
@@ -724,6 +676,10 @@ async fn an_occurrence_and_its_revocation_state_every_listed_scope() {
 /// `rows_authored_*` runs is planned through `ceg_statements_family_author`
 /// (V303), a covering index, not a scan of the family.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    feature = "ceg-under-test",
+    ignore = "it asks SQLite itself, its tables or its plans (#1389)"
+)]
 async fn the_owner_read_uses_the_author_index_on_sqlite() {
     use ciris_persist::federation::edition2::store::ROWS_AUTHORED_SQLITE;
     let dir = tempfile::tempdir().expect("tempdir");
@@ -751,66 +707,6 @@ async fn the_owner_read_uses_the_author_index_on_sqlite() {
         !plan.iter().any(|d| d.starts_with("SCAN")),
         "and no table scan: {plan:?}"
     );
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn the_owner_read_uses_the_author_index_on_postgres() {
-    use ciris_persist::federation::edition2::store::ROWS_AUTHORED_POSTGRES;
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let _store = person(0x58, &dsn).await; // runs the migrations
-    let (client, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-        .await
-        .expect("connect");
-    tokio::spawn(conn);
-    // A table this small is read by a seq scan whatever the indexes are; the
-    // question is whether the index CAN answer it, so seq scans are off.
-    client
-        .batch_execute("SET enable_seqscan = off")
-        .await
-        .expect("set");
-    // V304 adds `(author, row_id)` beside `(family, author, row_id)`: on an
-    // EMPTY table the planner picks either at random, so the table is given
-    // the shape the read is for (20 families, 5 authors) and analyzed, and
-    // the question stays "does the composite index answer THIS read".
-    client
-        .batch_execute(
-            "INSERT INTO cirislens.ceg_statements (statement_id, row_id, typ, row_type, family, \
-                 kid, iss, sub, author, asserted_at_ms, bytes, admitted_us, first_held_us) \
-             SELECT decode(md5(i::text) || md5(i::text || 'x'), 'hex'), \
-                    decode(md5(i::text) || md5(i::text || 'y'), 'hex'), \
-                    'ceg-row/2', 'scores', 'f' || (i % 20), \
-                    decode(md5(i::text) || md5(i::text || 'k'), 'hex'), 'iss', 's' || i, \
-                    'a' || (i % 5), 1, '\\x00'::bytea, i, i \
-             FROM generate_series(1, 4000) AS i; \
-             ANALYZE cirislens.ceg_statements",
-        )
-        .await
-        .expect("fill and analyze");
-    let rows = client
-        .query(
-            &format!(
-                "EXPLAIN {}",
-                ROWS_AUTHORED_POSTGRES
-                    .replace("$1", "'f0'")
-                    .replace("$2", "'a0'")
-            ),
-            &[],
-        )
-        .await
-        .expect("explain");
-    let plan: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
-    println!("PG PLAN {plan:?}");
-    assert!(
-        plan.iter()
-            .any(|l| l.contains("ceg_statements_family_author")),
-        "the owner read goes through the author index: {plan:?}"
-    );
-    drop(client);
-    fresh_pg::drop_pg(&base, &name).await;
 }
 
 /// CC 5.4.6, 6.1.9: an addressed row (`self` plus a signed `for_key_id`) is held
@@ -945,23 +841,6 @@ async fn an_addressed_row_reaches_the_owners_self_and_the_contact_and_no_other_n
         "sqlite::memory:",
     ])
     .await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn an_addressed_row_reaches_the_owners_self_and_the_contact_and_no_other_node_postgres() {
-    let (Some(x), Some(y), Some(z)) = (
-        fresh_pg::fresh_pg().await,
-        fresh_pg::fresh_pg().await,
-        fresh_pg::fresh_pg().await,
-    ) else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    an_addressed_binding_reaches_the_owner_and_the_contact_only([&x.0, &y.0, &z.0]).await;
-    for (_, base, name) in [x, y, z] {
-        fresh_pg::drop_pg(&base, &name).await;
-    }
 }
 
 /// `Engine::owner_binding_draft` takes the scope and the addressed form and is
@@ -1203,23 +1082,6 @@ async fn an_addressed_occurrence_and_revocation_reach_two_readers_and_a_third_re
         "sqlite::memory:",
     ])
     .await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn an_addressed_occurrence_and_revocation_reach_two_readers_and_a_third_refuses_postgres() {
-    let (Some(x), Some(y), Some(z)) = (
-        fresh_pg::fresh_pg().await,
-        fresh_pg::fresh_pg().await,
-        fresh_pg::fresh_pg().await,
-    ) else {
-        eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    an_addressed_occurrence_and_its_revocation_reach_two_readers([&x.0, &y.0, &z.0]).await;
-    for (_, base, name) in [x, y, z] {
-        fresh_pg::drop_pg(&base, &name).await;
-    }
 }
 
 // ---- the planner's decision ---------------------------------------------------
@@ -1632,17 +1494,6 @@ mod person_reads {
         audience("sqlite::memory:").await;
     }
 
-    #[cfg(feature = "postgres")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn person_rows_are_filtered_by_the_one_audience_postgres() {
-        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-            eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        audience(&dsn).await;
-        fresh_pg::drop_pg(&base, &name).await;
-    }
-
     /// Bind `node` to `owner` at federation, both voices, into `store`.
     async fn bind_in(store: &Engine, node: &Person, owner: &Person, ts: u64) -> Vec<u8> {
         let draft = owner_binding(
@@ -1750,17 +1601,6 @@ mod person_reads {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_directory_omits_a_withdrawn_binding_and_an_evicted_device_sqlite() {
         directory("sqlite::memory:").await;
-    }
-
-    #[cfg(feature = "postgres")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_directory_omits_a_withdrawn_binding_and_an_evicted_device_postgres() {
-        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-            eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        directory(&dsn).await;
-        fresh_pg::drop_pg(&base, &name).await;
     }
 
     // ---- constant work: a stranger cannot tell an unknown identity from one
@@ -1973,17 +1813,6 @@ mod person_reads {
         equal_work("sqlite::memory:").await;
     }
 
-    #[cfg(feature = "postgres")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn person_rows_does_equal_work_for_unknown_and_self_only_postgres() {
-        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-            eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        equal_work(&dsn).await;
-        fresh_pg::drop_pg(&base, &name).await;
-    }
-
     /// The person's OWN node and device are served everything, self rows
     /// included; an announced person (a federation owner binding) is served to
     /// a stranger, devices and all.
@@ -2030,17 +1859,6 @@ mod person_reads {
     #[tokio::test(flavor = "multi_thread")]
     async fn person_rows_own_path_and_announced_identity_sqlite() {
         own_and_announced("sqlite::memory:").await;
-    }
-
-    #[cfg(feature = "postgres")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn person_rows_own_path_and_announced_identity_postgres() {
-        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-            eprintln!("the postgres leg skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        own_and_announced(&dsn).await;
-        fresh_pg::drop_pg(&base, &name).await;
     }
 }
 

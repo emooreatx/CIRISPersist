@@ -174,12 +174,3 @@ async fn body(dsn: &str) {
 async fn the_accord_roster_sqlite() {
     Box::pin(body("sqlite::memory:")).await;
 }
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn the_accord_roster_postgres() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        return;
-    };
-    Box::pin(body(&dsn)).await;
-}

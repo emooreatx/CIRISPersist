@@ -5,10 +5,6 @@
 #![cfg(feature = "sqlite")]
 #![allow(clippy::too_many_arguments)]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::moderation::{roster_vote, VoteState};
 use ciris_persist::ask::occurrence_plan::{plan_evictions, plan_occurrences, PlannedDraft};
@@ -397,20 +393,6 @@ fn sqlite_the_plan_names_the_answers() {
     });
 }
 
-#[cfg(feature = "postgres")]
-#[test]
-fn postgres_the_plan_names_the_answers() {
-    big(|| async {
-        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        let mut fails = run(&dsn, "postgres", false).await;
-        fails.extend(run(&dsn, "postgres", true).await);
-        fresh_pg::drop_pg(&base, &name).await;
-        assert!(fails.is_empty(), "{}", fails.join("\n"));
-    });
-}
 fn big<F, Fut>(f: F)
 where
     F: FnOnce() -> Fut + Send + 'static,

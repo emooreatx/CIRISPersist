@@ -8,10 +8,6 @@
 //! selectors and heads then equal the scan's own answer.
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_persist::ask::rows::{decode_statement, Scan};
 use ciris_persist::federation::edition2::index_reads::{RowSelector, ATTACHED_ROLE};
 use ciris_persist::federation::edition2::names::RowId;
@@ -140,6 +136,10 @@ async fn verify(d: &dyn FederationDirectory, root: RowId, occurrence: RowId, att
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    feature = "ceg-under-test",
+    ignore = "it asks SQLite itself, its tables or its plans (#1389)"
+)]
 async fn rows_held_before_the_columns_are_read_at_the_open() {
     let home = tempfile::tempdir().expect("tempdir");
     let path = home.path().join("backfill.db");
@@ -184,78 +184,4 @@ async fn rows_held_before_the_columns_are_read_at_the_open() {
         assert_eq!(left, 0, "the open read every statement");
     }
     verify(dir.as_ref(), root, occurrence, attached).await;
-}
-
-/// v62.7.0 (review) — the same on postgres: the open reads every statement
-/// held before for its columns and its attached name, in one transaction per
-/// batch (a statement is never marked read without its name).
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn rows_held_before_the_columns_are_read_at_the_open_postgres() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let signer = || {
-        Arc::new(LocalSigner::from_parts(
-            SigningKey::from_bytes(&[0x62; 32]),
-            "scan-backfill-pg".into(),
-            None,
-            None,
-        ))
-    };
-    let (root, occurrence, attached) = {
-        let engine = Engine::with_signer(signer(), &dsn).await.expect("engine");
-        let dir = engine.federation_directory();
-        seed(dir.as_ref()).await
-    };
-    let (client, conn) = tokio_postgres::connect(&dsn, tokio_postgres::NoTls)
-        .await
-        .expect("connect");
-    tokio::spawn(conn);
-    let pending = || async {
-        client
-            .query_one(
-                "SELECT count(*) FROM cirislens.ceg_statements WHERE index_v = 0",
-                &[],
-            )
-            .await
-            .expect("count")
-            .get::<_, i64>(0)
-    };
-    assert_eq!(
-        pending().await,
-        0,
-        "every row written by V309 code is indexed at insert"
-    );
-    client
-        .batch_execute(&format!(
-            "UPDATE cirislens.ceg_statements SET identity_key_id = NULL, \
-             occurrence_key_id = NULL, index_v = 0; \
-             DELETE FROM cirislens.ceg_row_names WHERE role = '{ATTACHED_ROLE}';"
-        ))
-        .await
-        .expect("strip");
-    assert!(pending().await > 0, "stripped");
-
-    let engine = Engine::with_signer(signer(), &dsn).await.expect("engine");
-    assert_eq!(pending().await, 0, "the open read every statement");
-    let named: i64 = client
-        .query_one(
-            "SELECT count(*) FROM cirislens.ceg_row_names WHERE role = $1",
-            &[&ATTACHED_ROLE],
-        )
-        .await
-        .expect("count")
-        .get(0);
-    assert_eq!(named, 1, "the attached head is stored as one name");
-    verify(
-        engine.federation_directory().as_ref(),
-        root,
-        occurrence,
-        attached,
-    )
-    .await;
-    drop(engine);
-    fresh_pg::drop_pg(&base, &name).await;
 }

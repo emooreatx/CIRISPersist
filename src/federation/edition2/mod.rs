@@ -108,7 +108,7 @@ pub mod typed_fixtures;
 pub mod verdict;
 pub mod voices;
 
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 mod accord_roster_invariants;
 #[cfg(test)]
 mod ceremony_halt_invariants;
@@ -120,13 +120,13 @@ mod fixture_genesis_invariants;
 mod halt_fixture;
 #[cfg(test)]
 mod halt_invariants;
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 mod halt_lifecycle_invariants;
 #[cfg(test)]
 mod open_legacy_invariants;
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 mod recovery_halt_invariants;
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 mod standing_halt_invariants;
 
 pub use ciris_verify_core::edition2::Digest32;
