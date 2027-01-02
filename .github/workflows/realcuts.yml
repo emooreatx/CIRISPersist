@@ -1,0 +1,39 @@
+# Put this into .github/workflows to run it: README.md.
+name: power cuts under real file systems
+permissions: {contents: read, actions: read}
+concurrency: {group: 'real-cuts-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  cuts:
+    name: ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: {group: [store, store-b, sqlite]}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - name: what it needs
+      run: ./prepare.sh
+    - name: cut, open, look
+      run: |
+        set +e
+        case ${{ matrix.group }} in sqlite) w="work=sqlite-full";; *) w="work=store";; esac
+        sudo ./real-cuts run volume=f2fs seeds=${{ matrix.group == 'store-b' && 5001 || 1 }}..99999 cuts=400 second=1 minutes=50 $w keep=$PWD/kept 2>&1 | cut -c1-600 > result-${{ matrix.group }}.txt
+        grep -E "astray|did not lead|does not lead|^==|second|together|^   [A-Z][A-Za-z]+: " result-${{ matrix.group }}.txt | tail -60
+        cat result-${{ matrix.group }}.txt | grep -E '^ +(All|Flushed|Some|Blocks|Torn) '
+        [ ${{ matrix.group }} != store-b ] || sudo ./price.sh /mnt
+    - name: make what is kept readable
+      if: always()
+      run: sudo chown -R "$USER" kept 2>/dev/null; ls -la kept || true
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: ${{ matrix.group }}
+        path: |
+          ceg-store/real-cuts/result-*.txt
+          ceg-store/real-cuts/kept
