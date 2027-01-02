@@ -1,0 +1,30 @@
+name: the lock
+on:
+  push:
+    branches: ['try/lock**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+jobs:
+  crate:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    defaults:
+      run: { shell: bash, working-directory: ceg-store }
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - run: cargo +1.97.0 test --lib
+      - run: cargo +1.97.0 test --test sim_lock --test sim_system -- --nocapture
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo +1.97.0 clippy --all-targets -- -D warnings
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo +1.97.0 test --no-fail-fast
