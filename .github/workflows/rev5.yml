@@ -1,0 +1,27 @@
+name: rev5
+on:
+  push:
+    branches: ['try/rev-copy-5']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+    working-directory: ceg-store
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+jobs:
+  last:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - run: |
+          for n in none lock reserve mend; do
+            git checkout -q -- src; python3 ../.github/last.py $n
+            for t in "store_rev2 r7_" "store_rev2 r9_" "store_rev2 r11_" "store_copied"; do
+              set -- $t; cargo test --release --test $1 ${2:-} > out.txt 2>&1; echo "WITH $n, $t: $(grep 'test result' out.txt)"; grep "FAILED$" out.txt || true
+            done
+          done
