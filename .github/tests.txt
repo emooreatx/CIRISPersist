@@ -1,0 +1,2 @@
+--lib --success-output=final
+test(/^store::ceg::/)
