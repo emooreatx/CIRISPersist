@@ -1157,7 +1157,9 @@ fn open(
     };
     let (id, known) = find(store, &names, mark.map(|m| m.store))?;
     // the host has ordered its end, by another path
-    if let Some(e) = left.of(|d| id.is_some() && d.store() == id) {
+    if let Some(e) =
+        left.of(|d| !crate::encrypted_kv::bad("open_by_store") && id.is_some() && d.store() == id)
+    {
         return Err(e.into());
     }
     let is_here = matches!(known, Known::InUse(_) | Known::Unread);
