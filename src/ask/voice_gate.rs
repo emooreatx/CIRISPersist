@@ -24,11 +24,16 @@
 //! - An UNPROVEN answer is kept for the generation it was read at only: any
 //!   statement stored (here or by another process) is a new generation, and
 //!   the proof is asked again.
+//! - So is, since v63.11.0, the proof of a statement that a second device signed
+//!   for its person in a room, as long as a row that comes can still say that
+//!   the key speaks there for itself ([`Proof::HoldsForNow`]). The row is kept
+//!   in no memory until then, and no reading that read it is.
 //!
 //! A read outside a read door's kept state uses the store's own at its
 //! generation now (one generation read); a directory that keeps no generation
 //! runs the proof each time.
 
+use crate::ask::admit::Proof;
 use crate::federation::edition2::door::AdmittedRow;
 use crate::federation::FederationDirectory;
 
@@ -47,11 +52,16 @@ pub async fn fixture_voices_as_stored<F: std::future::Future>(f: F) -> F::Output
     AS_STORED.scope((), f).await
 }
 
+/// Whether this task reads every statement as stored ([`fixture_voices_as_stored`]).
+pub(crate) fn as_stored() -> bool {
+    AS_STORED.try_with(|()| ()).is_ok()
+}
+
 /// v63.4.0 — the rules a kept proof was run under (`local_voice_proofs`): the
 /// CIRISVerify release whose reader proved it, and the revision of this
 /// module's own reading ([`crate::ask::admit::voice_reading`]). Change it with
 /// either, and every proof is run once more.
-pub const PROOF_RULES: &str = "verify-27.0.0/1";
+pub const PROOF_RULES: &str = "verify-27.6.0/2";
 
 /// **Is this held statement a voice?** `kept` is where the answer is
 /// remembered ([`crate::ask::rows::proof_state`]).
@@ -66,23 +76,42 @@ pub async fn is_proven<D>(
 where
     D: FederationDirectory + ?Sized,
 {
-    if AS_STORED.try_with(|()| ()).is_ok() {
-        return Ok(true);
+    Ok(proof_of(dir, kept, voice).await? != Proof::No)
+}
+
+/// [`is_proven`], and whether the answer is good beyond this state of the store.
+pub(crate) async fn proof_of<D>(
+    dir: &D,
+    kept: Option<&crate::ask::rows::Kept>,
+    voice: &AdmittedRow,
+) -> Result<Proof, crate::federation::Error>
+where
+    D: FederationDirectory + ?Sized,
+{
+    if as_stored() {
+        return Ok(Proof::Holds);
     }
     if let Some(known) = kept.and_then(|k| k.proof_known(&voice.statement_id)) {
         crate::ask::counters::bump(&crate::ask::counters::PROOF_MEMO_HITS);
         return Ok(known);
     }
     crate::ask::counters::bump(&crate::ask::counters::PROOFS_RUN);
-    let ok = crate::ask::admit::voice_is_proven(dir, &voice.bytes).await?;
-    if !ok {
+    // A proof that holds holds for good, and the row says so where one does not yet
+    // ([`crate::ask::rows::Reads`]).
+    let proof = crate::ask::rows::apart(|| crate::ask::admit::voice_proof(dir, &voice.bytes));
+    let proof = crate::ask::rows::unnoted(proof).await?;
+    if proof == Proof::No {
         crate::ask::counters::bump(&crate::ask::counters::PROOFS_UNPROVEN);
     }
     if let Some(k) = kept {
-        k.proof_note(voice.statement_id, ok);
+        match proof {
+            Proof::Holds => k.proof_note(voice.statement_id, true),
+            Proof::HoldsForNow => k.proof_note_for_now(voice.statement_id),
+            Proof::No => k.proof_note(voice.statement_id, false),
+        }
         k.proofs_write(dir, crate::ask::rows::PROOFS_BATCH).await;
     }
-    Ok(ok)
+    Ok(proof)
 }
 
 /// **Why a row reads or does not**: each held statement of `row_id` with

@@ -1,0 +1,2 @@
+--test tables_tasks --test tables_thoughts
+test(/not_there|cannot_be_read/)
