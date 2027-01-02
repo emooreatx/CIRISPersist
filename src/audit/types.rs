@@ -132,6 +132,9 @@ pub enum ChainBreakReason {
     SignatureFailure,
     /// Genesis entry (`sequence_number=1`) had non-zero `prev_hash`.
     GenesisPrevHashNotZero,
+    /// The entry is a bridge that a host wrote over a loss it judged (the new store only). It stays a break for ever; what is behind
+    /// it is checked all the same. A walk that begins behind the bridge does not meet it, and judges that range alone.
+    BridgeOverLoss,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
