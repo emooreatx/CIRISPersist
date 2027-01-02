@@ -1,0 +1,26 @@
+name: the times
+on:
+  push:
+    branches: ['try/stimes**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+jobs:
+  times:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - name: the times, product build, optimised
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ ceg-under-test/}"; echo "$F"
+          nproc; free -m | head -2
+          cargo test --release --features "$F" --test move_times -- --ignored --nocapture 2>&1 | grep -E "TIMES|test result|panicked|error"
