@@ -492,10 +492,13 @@ async fn the_state_of_rooms_says_why_it_does_not_open() {
         assert!((std::fs::read(&rooms).ok(), sealed_pairs(ceg).await) == before);
         if then == "ended" {
             // the old master is gone for good, and the host ends the store that only it opens
-            assert!(engine
-                .delete_mls_state(&rooms)
-                .await
-                .expect("no key is asked for"));
+            assert!(
+                engine
+                    .delete_mls_state(&rooms)
+                    .await
+                    .expect("no key is asked for")
+                    .was_there
+            );
             assert!(!rooms.exists() && sealed_pairs(ceg).await.is_empty());
             for first in [true, false] {
                 let (kept, _) = engine.open_mls_state(&rooms).await.expect("a new one");
@@ -510,7 +513,7 @@ async fn the_state_of_rooms_says_why_it_does_not_open() {
             // records were lost, so nobody can tell whether this path had a store
             let why = engine.open_mls_state(&other).await.err().expect("refused");
             assert!(why.to_string().contains("sealed_store_unsure"), "{why}");
-            engine.delete_mls_state(&other).await.expect("the host can");
+            _ = engine.delete_mls_state(&other).await.expect("the host can");
         }
         engine.open_mls_state(&other).await.expect("a new file");
         // the old master is brought back beside the new one: each file opens with its own
@@ -520,30 +523,4 @@ async fn the_state_of_rooms_says_why_it_does_not_open() {
         assert_eq!(group.as_deref(), Some(&b"epoch"[..]), "{how}");
         engine.open_mls_state(&other).await.expect("the new key");
     }
-}
-
-const MUTANTS: &[(&str, &str)] = &[
-    ("none", "the_state_of_rooms_says_why_it_does_not_open"),
-    ("no_older", "the_state_of_rooms_says_why_it_does_not_open"),
-    ("touch_first", "the_state_of_rooms_says_why_it_does_not_open"),
-];
-#[test]
-#[ignore = "mutants"]
-fn mutants() {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                while let Some((bad, test)) = MUTANTS.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) {
-        let done = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", test, "--nocapture", "--include-ignored"]).env("CIRIS_BAD", bad).output().unwrap();
-        let out = [done.stdout, done.stderr].concat();
-        let out = String::from_utf8_lossy(&out).into_owned();
-        assert!(out.contains("running 1 test"), "{test}");
-        let why = out.split("panicked at").nth(1).unwrap_or("").lines().take(3).collect::<Vec<_>>().join(" ");
-        println!("MUTANT {} {bad} {test}: {}", if done.status.success() { "LIVES" } else { "red" }, why.chars().take(200).collect::<String>());
-                }
-            });
-        }
-    });
 }

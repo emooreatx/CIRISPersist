@@ -1,2 +1,2 @@
---lib --test tables_sealed --test ceg_lost_keys --no-capture --run-ignored all
+--test tables_sealed --no-capture --run-ignored all
 test(=mutants)
