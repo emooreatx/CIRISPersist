@@ -25,7 +25,7 @@
 //!   self-isolating via a uuid agent_id_hash.
 //! - SQLite uses an in-memory database.
 
-#![cfg(all(feature = "postgres", feature = "sqlite"))]
+#![cfg(feature = "sqlite")]
 
 use chrono::{DateTime, Utc};
 
@@ -191,84 +191,6 @@ async fn sqlite_legacy_backfill_and_reingest_dedup() {
     assert_eq!(rep.inserted, 0, "re-ingest of backfilled legacy row dedups");
 }
 
-#[tokio::test]
-async fn postgres_dedup_preserved_under_sharding() {
-    let Some(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok() else {
-        eprintln!(
-            "postgres_dedup_preserved_under_sharding skipped: CIRIS_PERSIST_TEST_PG_URL unset"
-        );
-        return;
-    };
-    let backend = ciris_persist::store::PostgresBackend::connect(&dsn)
-        .await
-        .expect("connect postgres");
-    backend.run_migrations().await.expect("pg migrations");
-    let agent_hash = format!("ah-pg-{}", uuid::Uuid::new_v4().simple());
-    dedup_body(&backend, &agent_hash).await;
-}
-
-#[tokio::test]
-async fn postgres_legacy_backfill_and_reingest_dedup() {
-    let Some(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok() else {
-        eprintln!(
-            "postgres_legacy_backfill_and_reingest_dedup skipped: CIRIS_PERSIST_TEST_PG_URL unset"
-        );
-        return;
-    };
-    let backend = ciris_persist::store::PostgresBackend::connect(&dsn)
-        .await
-        .expect("connect postgres");
-    backend.run_migrations().await.expect("pg migrations");
-
-    let agent_hash = format!("ah-pg-legacy-{}", uuid::Uuid::new_v4().simple());
-    let trace_id = format!("t-legacy-{}", uuid::Uuid::new_v4().simple());
-    let ts: DateTime<Utc> = "2026-04-30T00:16:00Z".parse().unwrap();
-    let r = row(&agent_hash, &trace_id, "th-legacy", ts);
-    backend
-        .insert_trace_events_batch(std::slice::from_ref(&r))
-        .await
-        .unwrap();
-
-    // Simulate a pre-V094 legacy row: null out its shard_key via raw SQL on
-    // a pooled connection.
-    let pool = backend.pool();
-    {
-        let client = pool.get().await.unwrap();
-        let n = client
-            .execute(
-                "UPDATE cirislens.trace_events SET shard_key = NULL WHERE trace_id = $1",
-                &[&trace_id],
-            )
-            .await
-            .unwrap();
-        assert_eq!(n, 1, "one legacy row nulled");
-    }
-
-    // Re-run migrations → the Rust backfill fills the NULL shard.
-    backend
-        .run_migrations()
-        .await
-        .expect("re-run runs backfill");
-
-    let want = expected_shard(&agent_hash, &trace_id, "th-legacy");
-    {
-        let client = pool.get().await.unwrap();
-        let got: i16 = client
-            .query_one(
-                "SELECT shard_key FROM cirislens.trace_events WHERE trace_id = $1",
-                &[&trace_id],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        assert_eq!(got, want, "backfill computed the insert-path shard");
-    }
-
-    // Post-migration re-ingest of the legacy trace dedups against the row.
-    let rep = backend.insert_trace_events_batch(&[r]).await.unwrap();
-    assert_eq!(rep.inserted, 0, "re-ingest of backfilled legacy row dedups");
-}
-
 /// v62.0.0 (CC 2.4.1.1 rule 5; DSAR): erasing one agent's traces deletes
 /// every trace event of that agent and none of another agent's.
 async fn erasure_body<B: Backend>(backend: &B, erased: &str, kept: &str) {
@@ -305,18 +227,4 @@ async fn sqlite_erasure_deletes_one_agents_traces_only() {
         .expect("open sqlite");
     backend.run_migrations().await.expect("sqlite migrations");
     erasure_body(&backend, "ah-erase", "ah-keep").await;
-}
-
-#[tokio::test]
-async fn postgres_erasure_deletes_one_agents_traces_only() {
-    let Some(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok() else {
-        eprintln!("postgres_erasure skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let backend = ciris_persist::store::PostgresBackend::connect(&dsn)
-        .await
-        .expect("connect postgres");
-    backend.run_migrations().await.expect("pg migrations");
-    let u = uuid::Uuid::new_v4().simple().to_string();
-    erasure_body(&backend, &format!("ah-erase-{u}"), &format!("ah-keep-{u}")).await;
 }

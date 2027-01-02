@@ -125,11 +125,9 @@ async fn a_stranger_holds_up_no_node(dsn: &str) {
 
 both!(
     sqlite_the_owner_and_the_node_make_the_reading_wait,
-    postgres_the_owner_and_the_node_make_the_reading_wait,
     the_owner_and_the_node_make_the_reading_wait
 );
 both!(
     sqlite_a_stranger_holds_up_no_node,
-    postgres_a_stranger_holds_up_no_node,
     a_stranger_holds_up_no_node
 );

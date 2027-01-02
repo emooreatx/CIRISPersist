@@ -13,6 +13,6 @@
 //! test covers the futures persist hands OUT, which the lint cannot see.
 
 /// `clippy::large_futures`' default `future-size-threshold`, the one Edge hit.
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 #[cfg(feature = "sqlite")]
 pub(crate) const LARGE_FUTURE_BYTES: usize = 16 * 1024;

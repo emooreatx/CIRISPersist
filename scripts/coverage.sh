@@ -26,8 +26,7 @@
 # A REPORT: exit 0 when a report was written, whatever the percentage — even
 # when tests failed (the failures are in the log; certify is the test gate).
 # Exit 1 when no report could be produced (tool missing, build broken); exit 2
-# on usage. A postgres set runs through scripts/pg_test_db.sh (a fresh,
-# single-use database), so the postgres witnesses run rather than skip.
+# on usage.
 #
 # COST. A full leg under instrumentation is a full certify leg plus ~30-50%.
 # Run it on CI (reports.yml, weekly) or on a machine with nothing else
@@ -64,11 +63,7 @@ echo "coverage: set '$name' = --features $csv${*:+  nextest: $*}"
 # Its own target dir (target/llvm-cov-target, cargo-llvm-cov's default):
 # instrumented objects never mix with certify's.
 run=(cargo llvm-cov nextest --no-report --no-default-features --features "$csv" --no-fail-fast "$@")
-if grep -qw postgres <<<"$feats"; then
-    scripts/pg_test_db.sh -- "${run[@]}" 2>&1 | tee "$out/run.log"
-else
-    "${run[@]}" 2>&1 | tee "$out/run.log"
-fi
+"${run[@]}" 2>&1 | tee "$out/run.log"
 test_rc=${PIPESTATUS[0]}
 
 cargo llvm-cov report --lcov --output-path "$out/lcov.info" >/dev/null 2>"$out/report.err" \

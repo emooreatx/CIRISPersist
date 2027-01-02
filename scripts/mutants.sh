@@ -33,9 +33,7 @@
 #                         is interrupted and the matrix is written from what
 #                         finished, marked "complete": false.
 #   MUTANTS_FEATURES      cargo features (default: the scope's `features:` line,
-#                         else postgres,sqlite). The
-#                         postgres witnesses need a DSN: the run goes through
-#                         scripts/pg_test_db.sh when the feature is on.
+#                         else sqlite).
 #   MUTANTS_JOBS          parallel mutants (cargo-mutants -j; default 1). Each
 #                         job is a full build of the crate; mind the RAM.
 #   MUTANTS_SHARD         k/n (0-based k): run only cargo-mutants' k-th slice
@@ -66,7 +64,7 @@ BUDGET="${MUTANTS_BUDGET_SECS:-7200}"
 # v60.0.0 — a scope may name its own features (`features:`); MUTANTS_FEATURES
 # still wins.
 scope_features="$(python3 scripts/mutants_matrix.py features "$scope")" || exit 2
-FEATURES="${MUTANTS_FEATURES:-${scope_features:-postgres,sqlite}}"
+FEATURES="${MUTANTS_FEATURES:-${scope_features:-sqlite}}"
 JOBS="${MUTANTS_JOBS:-1}"
 SHARD="${MUTANTS_SHARD:-}"
 ALLOW="${MUTANTS_ALLOW:-scripts/mutants/allowed_survivors.txt}"
@@ -89,14 +87,6 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 ABS_OUT="$(cd "$OUT" && pwd)"
 
 filter="$(python3 scripts/mutants_matrix.py tests "$scope")" || exit 2
-
-# A postgres witness without a DSN returns before its first assertion and
-# passes in 0.00s: it would kill nothing and be reported "unvalidated" for a
-# reason that is not the witness's. Give it a database.
-pg=()
-case ",$FEATURES," in
-    *,postgres,*) pg=(scripts/pg_test_db.sh --) ;;
-esac
 
 start=$(date +%s)
 case "$tool" in
@@ -134,7 +124,7 @@ case "$tool" in
         # nightly run's 16 s baseline), so its floor is pinned here, not left
         # to the tool's default.
         CARGO_INCREMENTAL=1 timeout --signal=INT --kill-after=120 "$BUDGET" \
-            "${pg[@]}" cargo mutants --test-tool nextest --features "$FEATURES" \
+            cargo mutants --test-tool nextest --features "$FEATURES" \
             --minimum-test-timeout 300 \
             --cargo-arg=--lib \
             --jobs "$JOBS" --no-shuffle --output "$ABS_OUT" "${sel[@]}" "${shard_args[@]}" \
@@ -151,7 +141,7 @@ case "$tool" in
         # filter); the scope's `tests:` line is applied when the matrix is
         # read. -d 10: its reachability depth from each test.
         timeout --signal=INT --kill-after=120 "$BUDGET" \
-            "${pg[@]}" cargo mutest run --lib --features "$FEATURES" -d 10 \
+            cargo mutest run --lib --features "$FEATURES" -d 10 \
             --filter-mutations "$sel" --exhaustive \
             --metadata-out-root-dir "$ABS_OUT/json" \
             </dev/null >"$OUT/tool.log" 2>&1

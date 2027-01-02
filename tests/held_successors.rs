@@ -15,10 +15,7 @@
 //! adds.
 //!
 //! On sqlite, and on postgres when `CIRIS_PERSIST_TEST_PG_URL` is set.
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::accord::{accord_set, AccordSet};
@@ -561,34 +558,10 @@ async fn sqlite_a_short_successor_is_listed_until_its_count_is_met() {
     world("sqlite::memory:", "sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_short_successor_is_listed_until_its_count_is_met() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let (dsn_peer, base_peer, name_peer) = fresh_pg::fresh_pg().await.expect("a second database");
-    world(&dsn, &dsn_peer).await;
-    fresh_pg::drop_pg(&base, &name).await;
-    fresh_pg::drop_pg(&base_peer, &name_peer).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_four_short_voices_per_key_and_the_set_bounds_what_is_pending() {
     bounds("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_four_short_voices_per_key_and_the_set_bounds_what_is_pending() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    bounds(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }
 
 #[cfg(feature = "sqlite")]
@@ -597,30 +570,8 @@ async fn sqlite_a_pending_bundle_that_does_not_fit_is_skipped() {
     skipped("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_pending_bundle_that_does_not_fit_is_skipped() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    skipped(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_voice_that_cannot_count_is_not_kept_short() {
     voices_not_kept("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_voice_that_cannot_count_is_not_kept_short() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    voices_not_kept(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

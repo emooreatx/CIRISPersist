@@ -7,4 +7,4 @@
 //! why the bug shipped. The ladder here is the product shape: a row
 //! attested by A's OWNER (a person), sealed by A's NODE, carried to B.
 
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]

@@ -7,10 +7,6 @@
 //! times are printed. `MLS_CALLS` sets the number of calls. Both backends.
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::counters::counters;
 use ciris_persist::ask::mls::{MlsState, Trees};
@@ -469,45 +465,12 @@ async fn sqlite_let_in_anew_by_another_call() {
     let_in_anew_elsewhere("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_let_in_anew_by_another_call() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let_in_anew_elsewhere(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_call_reads_alike_beside_an_earlier_one() {
     beside_an_earlier_call("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_call_reads_alike_beside_an_earlier_one() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    beside_an_earlier_call(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_many_calls_in_one_chat() {
     many_calls("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_many_calls_in_one_chat() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    many_calls(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

@@ -17,4 +17,3 @@ rule:
       regex: '^(store_planned_supersede)$'
 files:
   - src/store/sqlite.rs
-  - src/store/postgres.rs

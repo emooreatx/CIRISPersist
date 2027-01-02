@@ -18,10 +18,6 @@
 //! One test: the counters are the process's.
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_persist::ask::counters;
 use ciris_persist::ask::rows::{
     decode_statement, key_lane_of, over_object, rows_about, rows_by_family, rows_by_signer,
@@ -454,15 +450,4 @@ async fn a_lookup_reads_what_it_needs_and_answers_as_the_walk_did() {
         "and few: {:?}",
         costs[1]
     );
-    #[cfg(feature = "postgres")]
-    {
-        match fresh_pg::fresh_pg().await {
-            Some((dsn, base, name)) => {
-                let pg = run(&dsn, 20).await;
-                assert_eq!(pg, costs[0], "postgres reads what sqlite reads");
-                fresh_pg::drop_pg(&base, &name).await;
-            }
-            None => eprintln!("postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset"),
-        }
-    }
 }

@@ -1,0 +1,661 @@
+# Why the tool cannot do this: the CI files: PostgreSQL service containers, legs and CIRIS_PERSIST_TEST_PG_URL are YAML, not Rust.
+diff --git a/.github/workflows/bench.yml b/.github/workflows/bench.yml
+index ce423d5..4c30fb6 100644
+--- a/.github/workflows/bench.yml
++++ b/.github/workflows/bench.yml
+@@ -188,7 +188,7 @@ jobs:
+           # included — is one cargo fingerprint and therefore one release
+           # build. Running calibration on default features while the rest ran
+           # on five other sets made it a seventh distinct build.
+-          BENCH_FEATURES="postgres,sqlite,secrets"
++          BENCH_FEATURES="sqlite,secrets"
+           echo "::group::build all benches once (features: ${BENCH_FEATURES})"
+           cargo bench --features "$BENCH_FEATURES" --no-run
+           echo "::endgroup::"
+diff --git a/.github/workflows/ci-hygiene.yml b/.github/workflows/ci-hygiene.yml
+index e220db7..413b4e7 100644
+--- a/.github/workflows/ci-hygiene.yml
++++ b/.github/workflows/ci-hygiene.yml
+@@ -1,32 +1,4 @@
+-# CI hygiene — remove the Docker Hub rate-limit class, and keep the run list
+-# readable.
+-#
+-# ── WHY THE MIRROR ───────────────────────────────────────────────────────
+-# `ci.yml`'s test matrix declares `services: postgres`, and a service image is
+-# pulled ONCE PER MATRIX LEG. From Docker Hub that is one anonymous pull per
+-# leg per CI run, from GitHub's SHARED runner IPs — where Docker Hub's
+-# anonymous allowance (100 per 6h per IP) is spent by every other customer on
+-# that address too.
+-#
+-# The failure mode is self-feeding, which is what makes it worth engineering
+-# away rather than retrying harder:
+-#
+-#   N pulls/run -> a 429 at "Initialize containers" -> the job dies before it
+-#   runs a line of our code -> auto-retry.yml reruns the failed jobs -> N
+-#   MORE PULLS against the limit that just rejected us.
+-#
+-# The retry is aimed at the thing the retry is causing. `auto-retry.yml`'s own
+-# header documents this exact flake as its reason for existing; this workflow
+-# removes the cause so that reaction stops firing for it.
+-#
+-# GHCR is the fix rather than Docker Hub authentication because it removes the
+-# ceiling instead of raising it: pulls from ghcr.io inside Actions are not rate
+-# limited, authenticate with the built-in GITHUB_TOKEN (no new secret to rotate
+-# or leak), and come from the same datacenter, so they are also faster.
+-#
+-# The mirror is DIGEST-CHECKED and idempotent: if upstream has not moved, it
+-# pushes nothing. `postgres:16` is a moving tag, so this also keeps us current
+-# with its patch releases rather than pinning a stale copy forever.
++# CI hygiene — keep the run list readable.
+ #
+ # ── WHY THE PRUNE ────────────────────────────────────────────────────────
+ # `auto-retry.yml` listens on `workflow_run: [completed]`, which fires on EVERY
+@@ -58,39 +30,6 @@ permissions:
+   contents: read
+ 
+ jobs:
+-  mirror-postgres-to-ghcr:
+-    runs-on: ubuntu-latest
+-    permissions:
+-      contents: read
+-      packages: write
+-    steps:
+-      - name: Log in to GHCR
+-        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+-
+-      - name: Mirror postgres:16 iff upstream moved
+-        env:
+-          SRC: postgres:16
+-          DST: ghcr.io/${{ github.repository_owner }}/postgres:16
+-        run: |
+-          set -euo pipefail
+-          # Compare by DIGEST, not by tag: `postgres:16` is a moving tag, and a
+-          # tag comparison would either never update or push every day.
+-          src_digest="$(docker manifest inspect "$SRC" | sha256sum | cut -d' ' -f1)"
+-          if dst_manifest="$(docker manifest inspect "${DST,,}" 2>/dev/null)"; then
+-              dst_digest="$(printf '%s' "$dst_manifest" | sha256sum | cut -d' ' -f1)"
+-          else
+-              dst_digest="absent"
+-          fi
+-          echo "src=$src_digest dst=$dst_digest"
+-          if [ "$src_digest" = "$dst_digest" ]; then
+-              echo "::notice::GHCR mirror already current — nothing pushed."
+-              exit 0
+-          fi
+-          docker pull "$SRC"
+-          docker tag "$SRC" "${DST,,}"
+-          docker push "${DST,,}"
+-          echo "::notice::Mirrored $SRC -> ${DST,,}"
+-
+   prune-uninformative-auto-retry-runs:
+     runs-on: ubuntu-latest
+     permissions:
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 9061d18..9a61140 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -102,7 +102,7 @@ jobs:
+   #     advisory can publish between the PR run and the tag (v61.1.0's
+   #     RUSTSEC-2026-0459 did).
+   # Skipped on a receipt: the other nine `linux-x86_64` rows (matrix `exclude`
+-  # from `linux_exclude`), `darwin-aarch64 (no postgres)` and the sqlite
++  # from `linux_exclude`), `darwin-aarch64 (sqlite)` and the sqlite
+   # portability leg.
+   tree:
+     name: tree equality (main merges and tags)
+@@ -174,7 +174,7 @@ jobs:
+                 # built them and every job succeeded. A gated-out PR run
+                 # leaves them `skipped`, and main builds them at merge.
+                 dw="$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100" --paginate \
+-                       --jq '.jobs[] | select(.name | startswith("darwin-aarch64 (no postgres)")) | .conclusion' 2>/dev/null || true)"
++                       --jq '.jobs[] | select(.name | startswith("darwin-aarch64 (sqlite)")) | .conclusion' 2>/dev/null || true)"
+                 if [ -n "$dw" ] && ! grep -qv '^success$' <<<"$dw"; then skip_darwin=true; fi
+                 an="$(gh api "repos/$REPO/actions/runs/$run_id/jobs?per_page=100" --paginate \
+                        --jq '.jobs[] | select(.name | startswith("android ")) | .conclusion' 2>/dev/null || true)"
+@@ -236,7 +236,7 @@ jobs:
+   # one thing a Linux leg cannot see. Fails OPEN: any error builds iOS.
+   #
+   # v62.12 — the SAME decision now also gates, on a PR only, the two other
+-  # platform jobs that queued on every PR: `darwin-aarch64 (no postgres)` (a
++  # platform jobs that queued on every PR: `darwin-aarch64 (sqlite)` (a
+   # macos-15 runner; the macOS pool is ~5 runners for the whole org) and the
+   # three `android` builds (a platform break is what they exist to catch; a
+   # cfg/FFI/manifest/toolchain change is the only thing that moves it). The
+@@ -313,8 +313,7 @@ jobs:
+           [ "$ios" = true ] || echo "::notice title=iOS build skipped on this PR::$why. main and tag runs still build iOS."
+ 
+   # Mission category §4 (PLATFORM_ARCHITECTURE.md §4):
+-  # the linux-x86_64 path that runs the full feature set with a
+-  # real Postgres backing the integration tests.
++  # the linux-x86_64 path that runs the full feature set.
+   linux-x86_64-test:
+     # Substrate-axis matrix (CIRISPersist#95). With every substrate on
+     # (audit/secrets/nodecore/graph/telemetry) a single test job is slow.
+@@ -350,11 +349,8 @@ jobs:
+         # roughly six times the runner cost — a local optimization that is a
+         # global pessimization on a limited runner pool.
+         #
+-        # It stays on `core`, which carries `postgres sqlite` and gets
+-        # CIRIS_PERSIST_TEST_PG_URL, so BOTH arms run: sqlite AND the parity
+-        # check against real postgres. That matters — a differential oracle
+-        # cannot see a bug that sits identically in every backend it compares,
+-        # so the postgres arm is needed.
++        # It stays on `core` (and runs on the `ceg` and `test-anchor` rows
++        # too, which carry `gauntlet: true`).
+         #
+         # If a future feature ever gates substrate write-path code, flip
+         # `gauntlet: true` on that entry. That is a real reason; "more is
+@@ -427,7 +423,7 @@ jobs:
+           # run; as a row it pays the ~8 min fixed cost (disk free + CIRISCache
+           # restore) on a runner of its own, in parallel.
+           #
+-          # Not moved to `darwin-aarch64 (no postgres)`, the cheaper-looking
++          # Not moved to `darwin-aarch64 (sqlite)`, the cheaper-looking
+           # host: macOS runners are the SCARCE pool. A tag run's darwin wheel
+           # and iOS simulator build can each wait 40+ min for a macOS runner;
+           # adding ~20 min to a mac job lengthens exactly the queue the tag
+@@ -438,17 +434,15 @@ jobs:
+           # isolation): RIDERS in scripts/ci_feature_matrix.py.
+           #
+           # `gauntlet: true` means no `substrate_machine` exclusion
+-          # (sqlite-only, so the sqlite arms). The row's postgres service
+-          # serves its second step (`test-anchor-pg`, CIRISPersist#1322).
++          # (sqlite-only, so the sqlite arms). The row carries `scrub`, so the
++          # test files gated on `sqlite`, `scrub` and `test-anchor` run here too.
+           - { name: test-anchor, leg: test-anchor, gauntlet: true }
+           # CIRISPersist#1389 — the whole suite once more on the CEG store: with
+           # `ceg-under-test` an SQLite address opens that one. It has a row of its
+           # own because it is another store and not a feature more, and because it
+           # is never built with the Python surface. The tests that ask for SQLite
+           # itself are marked with `ignore` for this feature, each with its reason.
+-          # Postgres is compiled in for the files that need both, and its halves are
+-          # left out here: the other rows run them. The gauntlet does run here: it
+-          # drives the write path, which is new.
++          # The gauntlet does run here: it drives the write path, which is new.
+           - { name: ceg,        leg: ceg,        gauntlet: true }
+           # CIRISPersist#1310 — the BENCH targets run in a row of their own.
+           #
+@@ -474,61 +468,6 @@ jobs:
+           # here without a word, so `ci_feature_matrix.py check` fails the
+           # lint job when that happens.
+           - { name: benches,    leg: rest,       gauntlet: true,  benches: true }
+-    services:
+-      postgres:
+-        # CIRISPersist#222 — PLAIN postgres:16, NOT timescaledb. The
+-        # substrate is fully backend-agnostic (plain PostgreSQL + SQLite,
+-        # zero TimescaleDB); the agnostic path is what CI must verify. The
+-        # scoring rollup is a plain table refreshed by an idempotent upsert,
+-        # so the rollup tests run (not skip) here against the plain table.
+-        #
+-        # Pulled from GHCR, not Docker Hub. A service image is pulled ONCE PER
+-        # MATRIX LEG; from Docker Hub that is several anonymous pulls per CI run
+-        # from GitHub's SHARED runner IPs, where the anonymous allowance
+-        # (100/6h/IP) is spent by every other customer on that address. A 429
+-        # there kills the job at "Initialize containers" — before a line of our
+-        # code runs — and an `auto-retry.yml` rerun only issues more pulls
+-        # against the same limit.
+-        #
+-        # GHCR pulls inside Actions are not rate limited, need no secret beyond
+-        # the built-in token, and are same-datacenter. `ci-hygiene.yml` mirrors
+-        # the upstream tag daily and only pushes when the digest moves, so this
+-        # tracks `postgres:16`'s patch releases rather than pinning a stale copy.
+-        #
+-        # If the mirror is ever empty (a fresh fork, or the hygiene workflow
+-        # disabled), this pull fails LOUDLY at container init rather than
+-        # silently testing against something else — run `ci-hygiene.yml` by
+-        # hand (`workflow_dispatch`) to populate it.
+-        image: ghcr.io/cirisai/postgres:16
+-        # A service image is pulled by the runner BEFORE any step executes, so
+-        # it cannot reuse a `docker/login-action` step — the credentials must be
+-        # declared here. Harmless if the package is public (it just
+-        # authenticates anyway).
+-        #
+-        # FORK PRs: VERIFIED WORKING. `ghcr.io/cirisai/postgres` is public — an
+-        # anonymous manifest fetch (`ghcr.io/token` + `/v2/.../manifests/16`,
+-        # no credentials) returns HTTP 200, which is the exact request a fork
+-        # runner makes. So fork parity with Docker Hub's anonymous pull is
+-        # intact and nothing needs configuring.
+-        #
+-        # The credentials above are kept anyway, as cheap insurance: if the
+-        # package's visibility is ever flipped to private, same-repo CI keeps
+-        # working instead of failing at container init across all eight legs.
+-        # They are inert while it stays public.
+-        credentials:
+-          username: ${{ github.actor }}
+-          password: ${{ secrets.GITHUB_TOKEN }}
+-        env:
+-          POSTGRES_USER: ciris
+-          POSTGRES_PASSWORD: ciris
+-          POSTGRES_DB: ciris_persist_test
+-        ports:
+-          - 5432:5432
+-        options: >-
+-          --health-cmd "pg_isready -U ciris"
+-          --health-interval 5s
+-          --health-timeout 5s
+-          --health-retries 10
+     steps:
+       - uses: actions/checkout@v6
+       # Reclaim runner disk BEFORE the cache restore + full-feature build.
+@@ -584,32 +523,10 @@ jobs:
+         # varies by up to 2x between runs of one tree on shared runners.
+         timeout-minutes: 75
+         env:
+-          CIRIS_PERSIST_TEST_PG_URL: postgres://ciris:ciris@localhost:5432/ciris_persist_test
+           # CIRISPersist#1310 — `yes` on the one row that runs the bench targets.
+           BENCH_ROW: ${{ matrix.substrate.benches && 'yes' || 'no' }}
+-        # Tests run in parallel, not `--test-threads=1` (CIRISPersist#17).
+-        #
+-        # nextest spawns each test in its own PROCESS. Substrate PG tests that
+-        # shared schema state (cirislens_secrets / cirislens.federation_* /
+-        # cirislens.audit_log) plus process-local caches (SOFTWARE_KEYS) would
+-        # race TRUNCATEs and leave caches and rows mismatched.
+-        # `#[serial_test::serial(postgres)]` cannot help — its lock is
+-        # process-local, so under nextest it does nothing at all.
+-        #
+-        # `src/test_pg.rs` removes the shared state instead of serializing
+-        # around it: one postgres database PER TEST PROCESS, copied from an
+-        # already-migrated template. Tests cannot race over state they do not
+-        # share. Measured on one leg, 2326/2326 passing:
+-        #
+-        #     serial, shared DB      436.5 s
+-        #     parallel, no template 1134.8 s   (isolation alone is a REGRESSION —
+-        #                                       116 migrations per test)
+-        #     parallel, templated     246.0 s  (+ ~23 s once per cold runner to
+-        #                                       build the template)
+-        #
+-        # The template is what makes it pay; isolation without it is 2.6x worse
+-        # than serial. Per-test databases are reaped by PID at provision time,
+-        # so a killed process cannot leak them.
++        # Tests run in parallel, not `--test-threads=1` (CIRISPersist#17):
++        # nextest spawns each test in its own PROCESS.
+         #
+         # CIRISPersist#585 — the feature list is DERIVED from
+         # `Cargo.toml [features]`, never spelled here. It is echoed first so a
+@@ -641,22 +558,7 @@ jobs:
+           cargo nextest run --all-targets --no-fail-fast \
+             --features "${FEATURES}" \
+             ${{ matrix.substrate.parts && format('--partition count:{0}/{1}', matrix.substrate.part, matrix.substrate.parts) || ' ' }} \
+-            -E '${{ matrix.substrate.leg == 'ceg' && 'not kind(bench) and not test(/postgres/)' || matrix.substrate.gauntlet && 'not kind(bench)' || 'not kind(bench) and not test(/substrate_machine/)' }}'
+-      # CIRISPersist#1322 — the test files that need `postgres` AND
+-      # `test-anchor`. No leg enables both, so they (and the postgres half of
+-      # each file gated on the anchor) were compiled by clippy and run nowhere.
+-      - name: cargo nextest (test-anchor files on postgres)
+-        if: matrix.substrate.leg == 'test-anchor'
+-        timeout-minutes: 45
+-        env:
+-          CIRIS_PERSIST_TEST_PG_URL: postgres://ciris:ciris@localhost:5432/ciris_persist_test
+-        run: |
+-          set -euo pipefail
+-          FEATURES="$(python3 scripts/ci_feature_matrix.py set test-anchor-pg)"
+-          TESTS="$(python3 scripts/ci_feature_matrix.py anchor-tests)"
+-          echo "--features \"${FEATURES}\" ${TESTS}"
+-          # shellcheck disable=SC2086 — one word per flag, on purpose
+-          cargo nextest run --no-fail-fast --features "${FEATURES}" ${TESTS}
++            -E '${{ matrix.substrate.gauntlet && 'not kind(bench)' || 'not kind(bench) and not test(/substrate_machine/)' }}'
+       # CIRISPersist#1389 — the CEG store as a host builds it: an address opens
+       # it only where it says `ceg://`. So `beside` compares it with SQLite here.
+       - name: cargo nextest (the CEG store, without its switch for tests)
+@@ -666,7 +568,7 @@ jobs:
+           set -euo pipefail
+           FEATURES="$(python3 scripts/ci_feature_matrix.py set ceg-shipped)"
+           cargo nextest run --no-fail-fast --features "${FEATURES}" \
+-            --test ceg_shell --test ceg_traces --test beside -E 'not test(/postgres/)'
++            --test ceg_shell --test ceg_traces --test beside
+       # CIRISPersist#658 — the BUILD and the RUN are SEPARATE steps
+       # with separate budgets, because they fail for different reasons and only
+       # one of them is a defect.
+@@ -854,7 +756,7 @@ jobs:
+ 
+   # Mission alignment: macOS dev path (PLATFORM_ARCHITECTURE.md §1).
+   darwin-aarch64-test:
+-    name: darwin-aarch64 (no postgres)
++    name: darwin-aarch64 (sqlite)
+     needs: [tree, ios-paths]
+     # v62.12 — on a PR, only when the diff is Apple-relevant (`ios-paths`);
+     # `ios-paths` is skipped on push/tag, so its empty output reads as "run".
+@@ -923,7 +825,7 @@ jobs:
+       # thread in the deep `ask` reads (red on this job since v63.2.0, the
+       # first run to reach them). The Linux legs keep the 2 MiB default.
+       # `--no-fail-fast`: one failing binary no longer hides the rest.
+-      - name: cargo test (no postgres feature)
++      - name: cargo test
+         env:
+           RUST_MIN_STACK: "67108864"
+         run: cargo test --features sqlite --no-fail-fast
+@@ -1198,7 +1100,7 @@ jobs:
+       # pyo3 implies postgres (which pulls openssl; vendored via Cargo.toml
+       # cfg(target_os = "ios") entry).
+       IOS_PYO3_FEATURES: >-
+-        pyo3 extension-module
++        pyo3-sqlite extension-module
+         sqlite secrets cirisgraph cirisaudit telemetry
+         cirisincident classify scrub
+         cirislens_tasks cirislens_thoughts cirislens_correlations
+@@ -1605,7 +1507,7 @@ jobs:
+           RUSTFLAGS: "-L ${{ runner.temp }}/python-stub -C link-arg=-Wl,--no-as-needed -C link-arg=-lpython3.10"
+         run: >-
+           cargo ndk -t ${{ matrix.abi }} build --release --lib
+-          --features "pyo3 extension-module $MOBILE_FEATURES"
++          --features "pyo3-sqlite extension-module $MOBILE_FEATURES"
+ 
+       - name: verify DT_NEEDED includes libpython3.10.so
+         run: |
+diff --git a/.github/workflows/lib-lane.yml b/.github/workflows/lib-lane.yml
+index 574bc4e..c5e797f 100644
+--- a/.github/workflows/lib-lane.yml
++++ b/.github/workflows/lib-lane.yml
+@@ -1,6 +1,6 @@
+ name: lib lane (partitioned lib suite on runners)
+ 
+-# v62 — the full `--features postgres,sqlite --lib` suite, built ONCE into a
++# v62 — the full `--features sqlite --lib` suite, built ONCE into a
+ # nextest archive and run as N hash partitions on GitHub runners, so the shared
+ # build box is not the bottleneck for an integration branch's red list.
+ #
+@@ -28,7 +28,7 @@ on:
+ 
+ permissions:
+   contents: read
+-  packages: read   # ghcr.io/cirisai/postgres:16 + the CIRISCache restore; this lane never saves
++  packages: read   # the CIRISCache restore; this lane never saves
+ 
+ # A new push on the same ref supersedes the running one.
+ concurrency:
+@@ -68,7 +68,7 @@ jobs:
+           EOF
+ 
+   build:
+-    name: build (nextest archive, postgres+sqlite --lib)
++    name: build (nextest archive, sqlite --lib)
+     runs-on: ubuntu-latest
+     timeout-minutes: 90
+     steps:
+@@ -91,7 +91,7 @@ jobs:
+         run: |
+           set -uo pipefail
+           archive() {
+-            cargo nextest archive --features postgres,sqlite --lib \
++            cargo nextest archive --features sqlite --lib \
+               --archive-file lib.tar.zst
+           }
+           if ! archive; then
+@@ -121,23 +121,6 @@ jobs:
+       # once, every partition still runs.
+       max-parallel: 5
+       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+-    services:
+-      postgres:
+-        image: ghcr.io/cirisai/postgres:16
+-        credentials:
+-          username: ${{ github.actor }}
+-          password: ${{ secrets.GITHUB_TOKEN }}
+-        env:
+-          POSTGRES_USER: ciris
+-          POSTGRES_PASSWORD: ciris
+-          POSTGRES_DB: ciris_persist_test
+-        ports:
+-          - 5432:5432
+-        options: >-
+-          --health-cmd "pg_isready -U ciris"
+-          --health-interval 5s
+-          --health-timeout 5s
+-          --health-retries 10
+     steps:
+       # The source tree is needed at RUN time: the lib carries from-disk gates
+       # that read src/, scripts/, .github/ and migrations through
+@@ -156,9 +139,6 @@ jobs:
+       - name: cargo nextest run (partition hash:${{ matrix.p }}/${{ needs.plan.outputs.n }})
+         timeout-minutes: 60
+         env:
+-          # Same single variable ci.yml sets. `src/test_pg.rs` treats it as the
+-          # BASE DSN and provisions one templated database per test process.
+-          CIRIS_PERSIST_TEST_PG_URL: postgres://ciris:ciris@localhost:5432/ciris_persist_test
+           CARGO_TERM_COLOR: never   # the log is an artifact; keep it greppable
+         run: |
+           set -uo pipefail
+@@ -262,7 +242,7 @@ jobs:
+           out.append(f"## lib lane: {tot_run} run, {tot_fail} failed"
+                      + (f", {len(missing)} of {n} partitions WITHOUT results" if missing else ""))
+           out.append("")
+-          out.append(f"`--features postgres,sqlite --lib`, {n} hash partitions. "
++          out.append(f"`--features sqlite --lib`, {n} hash partitions. "
+                      f"test jobs: `{os.environ.get('TEST_RESULT', '?')}`. "
+                      "Counts are tests that RAN; a partition without junit ran an unknown number.")
+           out.append("")
+diff --git a/.github/workflows/mutants.yml b/.github/workflows/mutants.yml
+index 77d78be..63df49d 100644
+--- a/.github/workflows/mutants.yml
++++ b/.github/workflows/mutants.yml
+@@ -77,29 +77,9 @@ jobs:
+           # narrowing several granting minters to the author's sealer.
+           # 14 mutants, one shard (600 s + 168 s x 14 = 2952 s), nightly.
+           - {scope: scope-5911-principals, shard: '', id: 5911-principals, weekly: false}
+-          # The Postgres pool (v59.1.2): `pool_config`'s size floor and
+-          # `checkout`'s typed starvation. 2 mutants, one shard, nightly.
+-          - {scope: scope-5912-pool, shard: '', id: 5912-pool, weekly: false}
+           # The S1 retirements (KeyGrant, the member listing, the group
+           # record's withdraws): 10 mutants, one shard
+           # (600 s + 168 s x 10 = 2280 s), nightly.
+-    services:
+-      postgres:
+-        image: ghcr.io/cirisai/postgres:16
+-        credentials:
+-          username: ${{ github.actor }}
+-          password: ${{ secrets.GITHUB_TOKEN }}
+-        env:
+-          POSTGRES_USER: ciris
+-          POSTGRES_PASSWORD: ciris
+-          POSTGRES_DB: ciris_persist_test
+-        ports:
+-          - 5432:5432
+-        options: >-
+-          --health-cmd "pg_isready -U ciris"
+-          --health-interval 5s
+-          --health-timeout 5s
+-          --health-retries 10
+     steps:
+       - uses: actions/checkout@v6
+       - uses: dtolnay/rust-toolchain@1.97.0
+@@ -109,8 +89,6 @@ jobs:
+       - uses: taiki-e/install-action@v2
+         with:
+           tool: cargo-nextest,cargo-mutants@27.1.0
+-      - name: psql client for pg_test_db.sh
+-        run: command -v psql || (sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client)
+       # The matrix scripts' own witnesses (fixture outputs, no cargo), before
+       # two hours of mutants are read by them (CIRISPersist#1045 item 4).
+       - name: mutants_matrix self-test
+@@ -127,7 +105,6 @@ jobs:
+         run: python3 scripts/mutants_scopes_check.py --self-test && python3 scripts/mutants_scopes_check.py
+       - name: mutation matrix and verdict
+         env:
+-          CIRIS_PERSIST_PG_ADMIN_URL: postgres://ciris:ciris@localhost:5432/ciris_persist_test
+           MUTANTS_BUDGET_SECS: '7200'
+           MUTANTS_JOBS: '1'
+           MUTANTS_SHARD: ${{ matrix.shard }}
+@@ -242,23 +219,6 @@ jobs:
+           - {scope: scope-s2-rooms, shard: '3/6', id: s2-rooms-3-of-6, weekly: true}
+           - {scope: scope-s2-rooms, shard: '4/6', id: s2-rooms-4-of-6, weekly: true}
+           - {scope: scope-s2-rooms, shard: '5/6', id: s2-rooms-5-of-6, weekly: true}
+-    services:
+-      postgres:
+-        image: ghcr.io/cirisai/postgres:16
+-        credentials:
+-          username: ${{ github.actor }}
+-          password: ${{ secrets.GITHUB_TOKEN }}
+-        env:
+-          POSTGRES_USER: ciris
+-          POSTGRES_PASSWORD: ciris
+-          POSTGRES_DB: ciris_persist_test
+-        ports:
+-          - 5432:5432
+-        options: >-
+-          --health-cmd "pg_isready -U ciris"
+-          --health-interval 5s
+-          --health-timeout 5s
+-          --health-retries 10
+     steps:
+       - uses: actions/checkout@v6
+       - uses: dtolnay/rust-toolchain@1.97.0
+@@ -268,8 +228,6 @@ jobs:
+       - uses: taiki-e/install-action@v2
+         with:
+           tool: cargo-nextest,cargo-mutants@27.1.0
+-      - name: psql client for pg_test_db.sh
+-        run: command -v psql || (sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client)
+       # The matrix scripts' own witnesses (fixture outputs, no cargo), before
+       # two hours of mutants are read by them (CIRISPersist#1045 item 4).
+       - name: mutants_matrix self-test
+@@ -286,7 +244,6 @@ jobs:
+         run: python3 scripts/mutants_scopes_check.py --self-test && python3 scripts/mutants_scopes_check.py
+       - name: mutation matrix and verdict
+         env:
+-          CIRIS_PERSIST_PG_ADMIN_URL: postgres://ciris:ciris@localhost:5432/ciris_persist_test
+           MUTANTS_BUDGET_SECS: '7200'
+           MUTANTS_JOBS: '1'
+           MUTANTS_SHARD: ${{ matrix.shard }}
+@@ -305,9 +262,8 @@ jobs:
+     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '43 3 * * 0'
+     runs-on: ubuntu-latest
+     timeout-minutes: 90
+-    # Blocking. Every feature implies its prerequisites, so sets such as `tls`
+-    # without `postgres` or `pyo3-sqlite` without `pyo3` compile
+-    # (CIRISPersist#1030).
++    # Blocking. Every feature implies its prerequisites, so sets such as
++    # `pyo3-sqlite` alone compile (CIRISPersist#1030).
+     strategy:
+       fail-fast: false
+       max-parallel: 2   # v62.12 — see `mutants-weekly`: every part still runs, 2 at a time
+diff --git a/.github/workflows/probe.yml b/.github/workflows/probe.yml
+index 58d7d5d..0839b3b 100644
+--- a/.github/workflows/probe.yml
++++ b/.github/workflows/probe.yml
+@@ -24,7 +24,7 @@ on:
+       features:
+         description: "Cargo features"
+         required: false
+-        default: "sqlite,postgres,test-anchor"
++        default: "sqlite,test-anchor"
+       expect:
+         description: "pass, or fail (a mutation / unfixed tree: green when a file fails)"
+         required: false
+@@ -58,20 +58,7 @@ jobs:
+     name: probe (${{ inputs.expect }})
+     runs-on: ubuntu-latest
+     timeout-minutes: 120
+-    services:
+-      postgres:
+-        image: postgres:16
+-        env:
+-          POSTGRES_USER: ciris
+-          POSTGRES_PASSWORD: ciris
+-          POSTGRES_DB: ciris_persist_test
+-        ports:
+-          - 5432:5432
+-        options: >-
+-          --health-cmd "pg_isready -U ciris" --health-interval 5s --health-timeout 5s
+-          --health-retries 10
+     env:
+-      CIRIS_PERSIST_TEST_PG_URL: postgres://ciris:ciris@localhost:5432/ciris_persist_test
+       RUST_MIN_STACK: "67108864"
+     steps:
+       - uses: actions/checkout@v6
+diff --git a/.github/workflows/reports.yml b/.github/workflows/reports.yml
+index a031b59..4fe0985 100644
+--- a/.github/workflows/reports.yml
++++ b/.github/workflows/reports.yml
+@@ -152,23 +152,6 @@ jobs:
+       max-parallel: 5
+       matrix:
+         leg: ${{ fromJSON(needs.coverage-legs.outputs.legs) }}
+-    services:
+-      postgres:
+-        image: ghcr.io/cirisai/postgres:16
+-        credentials:
+-          username: ${{ github.actor }}
+-          password: ${{ secrets.GITHUB_TOKEN }}
+-        env:
+-          POSTGRES_USER: ciris
+-          POSTGRES_PASSWORD: ciris
+-          POSTGRES_DB: ciris_persist_test
+-        ports:
+-          - 5432:5432
+-        options: >-
+-          --health-cmd "pg_isready -U ciris"
+-          --health-interval 5s
+-          --health-timeout 5s
+-          --health-retries 10
+     steps:
+       - uses: actions/checkout@v6
+       - name: Free runner disk (instrumented objects are large)
+@@ -182,11 +165,8 @@ jobs:
+       - uses: taiki-e/install-action@v2
+         with:
+           tool: cargo-nextest,cargo-llvm-cov
+-      - name: psql client for pg_test_db.sh
+-        run: command -v psql || (sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client)
+       - name: coverage, leg ${{ matrix.leg }} (report)
+         env:
+-          CIRIS_PERSIST_PG_ADMIN_URL: postgres://ciris:ciris@localhost:5432/ciris_persist_test
+           LEG: ${{ matrix.leg }}
+         run: |
+           scripts/coverage.sh "$LEG"
+diff --git a/.github/workflows/slice-gate.yml b/.github/workflows/slice-gate.yml
+index ed3842d..a8991da 100644
+--- a/.github/workflows/slice-gate.yml
++++ b/.github/workflows/slice-gate.yml
+@@ -66,23 +66,6 @@ jobs:
+       # cap. Every row still runs, later.
+       max-parallel: 5
+       matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+-    services:
+-      postgres:
+-        image: ghcr.io/cirisai/postgres:16
+-        credentials:
+-          username: ${{ github.actor }}
+-          password: ${{ secrets.GITHUB_TOKEN }}
+-        env:
+-          POSTGRES_USER: ciris
+-          POSTGRES_PASSWORD: ciris
+-          POSTGRES_DB: ciris_persist_test
+-        ports:
+-          - 5432:5432
+-        options: >-
+-          --health-cmd "pg_isready -U ciris"
+-          --health-interval 5s
+-          --health-timeout 5s
+-          --health-retries 10
+     steps:
+       - uses: actions/checkout@v6
+       - uses: dtolnay/rust-toolchain@1.97.0
+@@ -92,8 +75,6 @@ jobs:
+       - uses: taiki-e/install-action@v2
+         with:
+           tool: cargo-nextest,cargo-mutants@27.1.0
+-      - name: psql client for pg_test_db.sh
+-        run: command -v psql || (sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client)
+       # The runner ran out of disk mid-scope (slice-gate run 41502607791:
+       # "Free space left: 0 MB" → cargo-mutants stopped, mutants "not run").
+       - name: Free runner disk (mutated builds of the crate and its graph)
+@@ -105,7 +86,6 @@ jobs:
+         run: python3 scripts/mutants_scopes_check.py --self-test && python3 scripts/mutants_scopes_check.py
+       - name: mutation matrix and verdict
+         env:
+-          CIRIS_PERSIST_PG_ADMIN_URL: postgres://ciris:ciris@localhost:5432/ciris_persist_test
+           MUTANTS_BUDGET_SECS: '7200'
+           MUTANTS_JOBS: '1'
+           MUTANTS_SHARD: ${{ matrix.shard }}
+diff --git a/pyproject.toml b/pyproject.toml
+index 8a2216a..b74127d 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -84,7 +84,7 @@ Issues = "https://github.com/CIRISAI/CIRISPersist/issues"
+ # list. Add a feature here and the wheel pytest suite tests it with nothing
+ # to remember; that is the point.
+ features = [
+-    "pyo3",
++    "pyo3-sqlite",
+     # v1.13.0 (CIRISPersist#92) — `extension-module` is its own crate
+     # feature (not folded into `pyo3`) so `cargo test --features pyo3`
+     # links libpython normally. The WHEEL still needs it: it tells PyO3

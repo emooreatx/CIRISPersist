@@ -2,7 +2,7 @@
 //! once: the words are gone without waiting for the daily sweep. SQLite and
 //! PostgreSQL.
 
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
 #[path = "common/erase_scene.rs"]
 mod erase_scene;
@@ -56,26 +56,4 @@ async fn a_failed_first_deletion_is_asked_again_on_sqlite() {
         Scan::Disk(home.path().to_path_buf()),
     )
     .await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_first_deletion_is_asked_again_on_postgres() {
-    let Some((admin, names, d)) = pg_dbs(1).await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let out = tokio::task::LocalSet::new()
-        .run_until({
-            let d = d.clone();
-            async move {
-                tokio::task::spawn_local(async move {
-                    body(&d[0], Scan::Tables(d[0].clone(), d[0].clone())).await
-                })
-                .await
-            }
-        })
-        .await;
-    drop_dbs(&admin, names).await;
-    out.expect("the postgres leg ran");
 }

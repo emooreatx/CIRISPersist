@@ -84,7 +84,7 @@ fn i2347_no_source_names_a_legacy_open_step() {
     );
 }
 
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 async fn opens_clean(d: &dyn crate::federation::FederationDirectory, what: &str) {
     assert_eq!(
         d.edition2_statements_since(None, 10).await.unwrap(),
@@ -110,22 +110,4 @@ async fn i2347_a_fresh_v300_open_sqlite() {
         .unwrap();
     b.run_migrations().await.expect("I2347: the re-open");
     opens_clean(&b, "re-open").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn i2347_a_fresh_v300_open_postgres() {
-    use crate::store::Backend as _;
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        return;
-    };
-    for what in ["first", "re-open"] {
-        let b = crate::store::postgres::PostgresBackend::connect(&dsn)
-            .await
-            .unwrap();
-        b.run_migrations()
-            .await
-            .unwrap_or_else(|e| panic!("I2347 {what}: {e:?}"));
-        opens_clean(&b, what).await;
-    }
 }

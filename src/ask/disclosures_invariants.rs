@@ -36,6 +36,17 @@ use crate::federation::erasable::{self, split};
 use crate::signing::LocalSigner;
 use crate::Engine;
 
+/// The backend of an engine by its address, whichever store that is.
+macro_rules! on_backend {
+    ($engine:expr, $b:ident => $do:expr) => {
+        match $engine.backend() {
+            crate::BackendDispatch::Sqlite($b) => $do,
+            #[cfg(feature = "ceg")]
+            crate::BackendDispatch::Ceg($b) => $do,
+        }
+    };
+}
+
 struct Person {
     signer: Arc<LocalSigner>,
     engine: Engine,
@@ -379,34 +390,6 @@ async fn i2610_sqlite_a_blind_note_is_held_fetched_by_audience_and_erased() {
     run(&b.engine, &a, &b, &x, false).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn i2610_postgres_a_blind_note_is_held_fetched_by_audience_and_erased() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let (a, b, x) = (person(0x91).await, person(0x92).await, person(0x93).await);
-    let node = Engine::with_signer_pre_genesis(a.signer.clone(), &dsn)
-        .await
-        .expect("pg engine");
-    node.set_local_device_keys(Default::default())
-        .await
-        .expect("the sweep the keys start");
-    run(&node, &a, &b, &x, true).await;
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        return;
-    };
-    let (a, b, x) = (person(0x94).await, person(0x95).await, person(0x96).await);
-    let node = Engine::with_signer_pre_genesis(b.signer.clone(), &dsn)
-        .await
-        .expect("pg engine");
-    node.set_local_device_keys(Default::default())
-        .await
-        .expect("the sweep the keys start");
-    run(&node, &a, &b, &x, false).await;
-}
-
 /// A chat message's words are minted blind (`content_row`'s `blind`): a
 /// public room's text message and a private room's sealed one pass Verify
 /// and are kept at the door without their disclosures. The public one's set
@@ -573,8 +556,8 @@ async fn chat_body(node: &Engine, a: &Person, b: &Person, x: &Person) {
     // An erased set never arrives: once a tombstone stands for its digest,
     // the row leaves the feed although its bytes are gone.
     let notice_id = "cd".repeat(32);
-    let cut = crate::ask::disclosures::cut_disclosures_for(
-        b.engine.sqlite_backend().expect("sqlite").as_ref(),
+    let cut = on_backend!(b.engine, on => crate::ask::disclosures::cut_disclosures_for(
+        on.as_ref(),
         &row,
         &crate::ask::disclosures::CutAct::Notice {
             notice_id: &notice_id,
@@ -584,7 +567,7 @@ async fn chat_body(node: &Engine, a: &Person, b: &Person, x: &Person) {
         "node",
         chrono::Utc::now(),
     )
-    .await
+    .await)
     .unwrap();
     assert!(
         matches!(cut, crate::ask::disclosures::Cut::Tombstoned { .. }),
@@ -815,23 +798,6 @@ async fn i2610_sqlite_a_chat_messages_words_are_minted_blind_and_travel_to_membe
     chat_body(&a.engine, &a, &b, &x).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn i2610_postgres_a_chat_messages_words_are_minted_blind_and_travel_to_members() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let (a, b, x) = (person(0x81).await, person(0x82).await, person(0x83).await);
-    let node = Engine::with_signer_pre_genesis(a.signer.clone(), &dsn)
-        .await
-        .expect("pg engine");
-    node.set_local_device_keys(Default::default())
-        .await
-        .expect("the sweep the keys start");
-    chat_body(&node, &a, &b, &x).await;
-}
-
 /// The producers that take a note mint it blind: a revocation's note and a
 /// removal's free-text reason ride as a disclosure Verify opens; a code
 /// stays in clear and mints nothing.
@@ -950,7 +916,7 @@ where
         !env.windows(note.len()).any(|w| w == note.as_bytes()),
         "the envelope carries no plain note"
     );
-    let held = held_disclosures(d, &sealed).await.unwrap();
+    let held = held_disclosures(d, &row, &sealed).await.unwrap();
     assert_eq!(held, set, "it opens to its digest");
 
     // C27: served to no peer, the row's own self included, even one the
@@ -1012,7 +978,7 @@ where
         matches!(cut, Cut::Tombstoned { ref by, deleted: 1, .. } if *by == notice_id),
         "{cut:?}"
     );
-    assert!(held_disclosures(d, &c_sealed).await.unwrap().is_empty());
+    assert!(held_disclosures(d, &c_row, &c_sealed).await.unwrap().is_empty());
     assert!(d
         .purge_tombstoned("blob", &hex::encode(c_set.digests()[0]))
         .await
@@ -1039,7 +1005,7 @@ where
         matches!(cut, Cut::Tombstoned { deleted: 1, ref digests, .. } if digests == &vec![digest]),
         "{cut:?}"
     );
-    assert!(held_disclosures(d, &sealed).await.unwrap().is_empty());
+    assert!(held_disclosures(d, &row, &sealed).await.unwrap().is_empty());
     assert!(d.get_blob(&address).await.unwrap().is_none());
     for x in [digest, address] {
         assert!(d
@@ -1059,23 +1025,7 @@ where
 #[tokio::test(flavor = "multi_thread")]
 async fn i2610_sqlite_a_self_rows_disclosure_is_sealed_at_rest() {
     let p = person(0x94).await;
-    sealed_body(p.engine.sqlite_backend().expect("sqlite").as_ref()).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn i2610_postgres_a_self_rows_disclosure_is_sealed_at_rest() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let node = Engine::with_signer_pre_genesis(signer_of(0x95), &dsn)
-        .await
-        .expect("pg engine");
-    node.set_local_device_keys(Default::default())
-        .await
-        .expect("the sweep the keys start");
-    sealed_body(node.postgres_backend().expect("postgres").as_ref()).await;
+    on_backend!(p.engine, b => sealed_body(b.as_ref()).await);
 }
 
 /// A withdrawal held at the store, with no cut run at its admission, is cut
@@ -1141,7 +1091,7 @@ where
         .await
         .unwrap();
     assert_eq!(
-        held_disclosures(d, &sealed).await.unwrap(),
+        held_disclosures(d, &row, &sealed).await.unwrap(),
         set,
         "withdrawal sweep: nothing is cut before the sweep runs"
     );
@@ -1149,7 +1099,7 @@ where
     let read = swept.read;
     assert!(read >= 1, "withdrawal sweep: the withdrawal is read");
     assert!(
-        held_disclosures(d, &sealed).await.unwrap().is_empty(),
+        held_disclosures(d, &row, &sealed).await.unwrap().is_empty(),
         "withdrawal sweep: the sweep cuts what the withdrawal takes"
     );
 }
@@ -1157,27 +1107,7 @@ where
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_the_withdrawal_sweep_cuts_a_held_withdrawal() {
     let p = person(0x96).await;
-    withdrawal_sweep_body(
-        p.engine.sqlite_backend().expect("sqlite").as_ref(),
-        &p.engine,
-    )
-    .await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_the_withdrawal_sweep_cuts_a_held_withdrawal() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let node = Engine::with_signer_pre_genesis(signer_of(0x97), &dsn)
-        .await
-        .expect("pg engine");
-    node.set_local_device_keys(Default::default())
-        .await
-        .expect("the sweep the keys start");
-    withdrawal_sweep_body(node.postgres_backend().expect("postgres").as_ref(), &node).await;
+    on_backend!(p.engine, b => withdrawal_sweep_body(b.as_ref(), &p.engine).await);
 }
 
 /// CC 6.1.5: what an admitted withdrawal drops here is the target family's
@@ -1278,7 +1208,7 @@ where
         if want == WithdrawalDescent::Nothing {
             assert_eq!(cut, Cut::Stands, "{dimension}");
             assert_eq!(
-                held_disclosures(d, &sealed).await.unwrap(),
+                held_disclosures(d, &row, &sealed).await.unwrap(),
                 set,
                 "{dimension}: nothing is dropped"
             );
@@ -1308,7 +1238,7 @@ where
                 matches!(cut, Cut::Tombstoned { deleted: 1, .. }),
                 "{dimension}: {cut:?}"
             );
-            assert!(held_disclosures(d, &sealed).await.unwrap().is_empty());
+            assert!(held_disclosures(d, &row, &sealed).await.unwrap().is_empty());
         } else if want == WithdrawalDescent::Row {
             // The whole row goes with its disclosures; the withdrawal stays
             // as the record, and a re-offer is refused under the tombstone.
@@ -1323,7 +1253,7 @@ where
                 ),
                 "{dimension}: {cut:?}"
             );
-            assert!(held_disclosures(d, &sealed).await.unwrap().is_empty());
+            assert!(held_disclosures(d, &row, &sealed).await.unwrap().is_empty());
             assert!(
                 matches!(
                     crate::ask::rows::load_row(d, &row).await.unwrap(),
@@ -1366,7 +1296,7 @@ where
                 matches!(cut, Cut::Tombstoned { deleted: 1, .. }),
                 "{dimension}: {cut:?}"
             );
-            assert!(held_disclosures(d, &sealed).await.unwrap().is_empty());
+            assert!(held_disclosures(d, &row, &sealed).await.unwrap().is_empty());
             assert_eq!(
                 keep_set(d, &row, &set, Presenter::Local).await.unwrap(),
                 KeepOutcome::Withdrawn,
@@ -1424,29 +1354,7 @@ fn the_families_a_later_row_reads_through_keep_their_statement() {
 #[tokio::test(flavor = "multi_thread")]
 async fn i2610_sqlite_a_withdrawal_drops_what_its_familys_descent_names() {
     let p = person(0x96).await;
-    Box::pin(descent_body(
-        p.engine.sqlite_backend().expect("sqlite").as_ref(),
-    ))
-    .await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn i2610_postgres_a_withdrawal_drops_what_its_familys_descent_names() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let node = Engine::with_signer_pre_genesis(signer_of(0x97), &dsn)
-        .await
-        .expect("pg engine");
-    node.set_local_device_keys(Default::default())
-        .await
-        .expect("the sweep the keys start");
-    Box::pin(descent_body(
-        node.postgres_backend().expect("postgres").as_ref(),
-    ))
-    .await;
+    on_backend!(p.engine, b => Box::pin(descent_body(b.as_ref())).await);
 }
 
 /// Found a public room (two founders: a two-signer row) on `node` and `b`'s
@@ -1656,23 +1564,6 @@ async fn i2610_sqlite_edge_asks_statements_by_id_and_a_large_set() {
     edge_asks_body(&a.engine, &a.pen.iss, &a, &b, &x).await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn i2610_postgres_edge_asks_statements_by_id_and_a_large_set() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let (a, b, x) = (person(0xA1).await, person(0xA2).await, person(0xA3).await);
-    let node = Engine::with_signer_pre_genesis(a.signer.clone(), &dsn)
-        .await
-        .expect("pg engine");
-    node.set_local_device_keys(Default::default())
-        .await
-        .expect("the sweep the keys start");
-    edge_asks_body(&node, &a.pen.iss, &a, &b, &x).await;
-}
-
 /// A key record is federation-readable: it comes back by its statement id to
 /// a stranger, as stored; an id not held is still `None`.
 async fn key_record_by_id_body(node: &Engine, a: &Person, x: &Person) {
@@ -1730,23 +1621,6 @@ async fn key_record_by_id_body(node: &Engine, a: &Person, x: &Person) {
 async fn i2610_sqlite_edge_asks_a_key_record_by_statement_id() {
     let (a, x) = (person(0xA4).await, person(0xA5).await);
     key_record_by_id_body(&a.engine, &a, &x).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn i2610_postgres_edge_asks_a_key_record_by_statement_id() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let (a, x) = (person(0xA4).await, person(0xA5).await);
-    let node = Engine::with_signer_pre_genesis(a.signer.clone(), &dsn)
-        .await
-        .expect("pg engine");
-    node.set_local_device_keys(Default::default())
-        .await
-        .expect("the sweep the keys start");
-    key_record_by_id_body(&node, &a, &x).await;
 }
 
 /// v63.5.0 — wait until `node` holds the statement `id`.
@@ -1874,23 +1748,6 @@ async fn arriving_body(node: &Engine, a: &Person, b: &Person, x: &Person) {
 async fn a_set_being_kept_is_waited_for_sqlite() {
     let (a, b, x) = (person(0xB1).await, person(0xB2).await, person(0xB3).await);
     Box::pin(arriving_body(&a.engine, &a, &b, &x)).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_set_being_kept_is_waited_for_postgres() {
-    let Some(dsn) = crate::test_pg::isolated_dsn() else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let (a, b, x) = (person(0xB1).await, person(0xB2).await, person(0xB3).await);
-    let node = Engine::with_signer_pre_genesis(a.signer.clone(), &dsn)
-        .await
-        .expect("pg engine");
-    node.set_local_device_keys(Default::default())
-        .await
-        .expect("the sweep the keys start");
-    Box::pin(arriving_body(&node, &a, &b, &x)).await;
 }
 
 /// v63.5.0 — a message held before its signer's key record keeps its set when

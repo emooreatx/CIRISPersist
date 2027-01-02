@@ -21,10 +21,6 @@
 #![cfg(feature = "sqlite")]
 #![allow(clippy::too_many_lines, clippy::too_many_arguments)]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::audience::{may_receive, MayReceive};
 use ciris_persist::ask::moderation::{roster_vote, VoteState};
@@ -843,31 +839,6 @@ where
 fn sqlite_contacts_and_devices() {
     big(|| async {
         let fails = run(std::array::from_fn(|_| "sqlite::memory:".to_owned())).await;
-        assert!(fails.is_empty(), "{}", fails.join("\n"));
-    });
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-#[ignore = "63.1.0: addressed copies of list rows never conclude at a contact; contacts read the list itself (list_owed_contact)"]
-fn postgres_contacts_and_devices() {
-    big(|| async {
-        let mut dbs: Vec<(String, String, String)> = Vec::new();
-        for _ in 0..4 {
-            let Some(d) = fresh_pg::fresh_pg().await else {
-                eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                for (_, base, name) in dbs {
-                    fresh_pg::drop_pg(&base, &name).await;
-                }
-                return;
-            };
-            dbs.push(d);
-        }
-        let dsns: [String; 4] = std::array::from_fn(|i| dbs[i].0.clone());
-        let fails = run(dsns).await;
-        for (_, base, name) in dbs {
-            fresh_pg::drop_pg(&base, &name).await;
-        }
         assert!(fails.is_empty(), "{}", fails.join("\n"));
     });
 }

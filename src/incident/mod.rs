@@ -26,8 +26,6 @@
 //!   max 256 bytes per key. Enforced at the trait surface BEFORE
 //!   binding to SQL.
 
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod service;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
