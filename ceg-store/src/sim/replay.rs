@@ -1,5 +1,5 @@
 //! From a record to the disks a power cut can leave.
-use super::{folder_of, put, Disk, Op};
+use super::{folder_of, put, Disk, F2fs, Op};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Numbers that look random and are the same in every run (splitmix64).
@@ -30,6 +30,7 @@ pub struct Record {
     pub(super) ops: Vec<Op>,
     /// A name is safe when its file was synced.
     pub(super) by_file: bool,
+    pub(super) f2fs: Option<F2fs>,
 }
 
 impl Record {
@@ -48,13 +49,14 @@ impl Record {
         let mut r = Replay {
             ops: &self.ops,
             by_file: self.by_file,
+            f2fs: self.f2fs.is_some(),
             done: 0,
             files: BTreeMap::new(),
             folders: BTreeMap::new(),
             rng: Rng(seed),
         };
         for (i, (name, content)) in self.start.0.iter().enumerate() {
-            r.files.insert(i, Content { safe: content.clone(), waiting: vec![] });
+            r.files.insert(i, Content::new(content.clone()));
             let folder = r.folders.entry(folder_of(name).to_owned()).or_default();
             folder.safe.insert(name.as_str().into(), i);
         }
@@ -74,7 +76,7 @@ impl Record {
         match self.ops.get(at) {
             Some(Op::Write { .. }) => fault != Sync,
             Some(Op::Make { .. }) => fault == Full,
-            Some(Op::Sync { .. } | Op::SyncFolder { .. }) => fault == Sync,
+            Some(Op::Sync { .. } | Op::SyncFolder { .. } | Op::Checkpoint) => fault == Sync,
             _ => false,
         }
     }
@@ -84,6 +86,60 @@ struct Content {
     safe: Arc<Vec<u8>>,
     /// Operations a power cut can take, by their place in the record.
     waiting: Vec<usize>,
+    /// On f2fs: what an fsync has written and no checkpoint has made safe.
+    fsynced: Option<Arc<Vec<u8>>>,
+    /// Its time was set since the last fsync.
+    touched: bool,
+    /// A checkpoint says that it lies in blocks, and no longer in its inode.
+    in_blocks: bool,
+}
+
+/// A block of f2fs. A shorter file is in its inode here, which is a little more than is so.
+const BLOCK: usize = 4096;
+
+impl Content {
+    fn new(safe: Arc<Vec<u8>>) -> Self {
+        let in_blocks = safe.len() >= BLOCK;
+        Content { safe, waiting: vec![], fsynced: None, touched: false, in_blocks }
+    }
+
+    /// As the process sees it.
+    fn now(&self, ops: &[Op]) -> Vec<u8> {
+        let mut image = self.fsynced.as_ref().unwrap_or(&self.safe).to_vec();
+        self.waiting.iter().for_each(|i| apply(&mut image, &ops[*i]));
+        image
+    }
+
+    /// An fsync on f2fs: see [`super::SimFiles::f2fs`].
+    fn fsync(&mut self, ops: &[Op]) {
+        let (before, now) = (self.fsynced.as_ref().unwrap_or(&self.safe).len(), self.now(ops));
+        let in_its_block = now.len() > before && now.len().div_ceil(BLOCK) == before.div_ceil(BLOCK);
+        if std::mem::take(&mut self.touched) || !in_its_block || now.len() % BLOCK != 0 {
+            self.waiting.clear();
+            self.fsynced = Some(Arc::new(now));
+        }
+    }
+
+    fn checkpoint(&mut self, ops: &[Op]) {
+        self.in_blocks |= self.now(ops).len() >= BLOCK;
+        if let Some(image) = self.fsynced.take() {
+            self.safe = image;
+        }
+    }
+
+    /// What a cut leaves of it where an fsync is not enough. `is_synced`: the fsync is under way.
+    fn on_f2fs(&self, variant: u64, is_synced: bool, ops: &[Op], rng: &mut Rng) -> Arc<Vec<u8>> {
+        let mut image = match &self.fsynced {
+            Some(image) if variant == 1 || variant > 1 && rng.below(2) == 0 => image.clone(),
+            // what was written over stays so, and what was added is gone
+            Some(image) if image.len() >= self.safe.len() => Arc::new(image[..self.safe.len()].to_vec()),
+            _ => self.safe.clone(),
+        };
+        if variant > 1 && is_synced && !self.in_blocks && self.now(ops).len() >= BLOCK && rng.below(2) == 0 {
+            Arc::make_mut(&mut image).fill(0);
+        }
+        image
+    }
 }
 
 #[derive(Default)]
@@ -97,6 +153,7 @@ struct Folder {
 pub struct Replay<'a> {
     ops: &'a [Op],
     by_file: bool,
+    f2fs: bool,
     done: usize,
     files: BTreeMap<usize, Content>,
     folders: BTreeMap<String, Folder>,
@@ -180,7 +237,7 @@ impl Replay<'_> {
         let Some(op) = self.ops.get(self.done) else { return false };
         match op {
             Op::Make { name, file } => {
-                self.files.insert(*file, Content { safe: Default::default(), waiting: vec![] });
+                self.files.insert(*file, Content::new(Default::default()));
                 let folder = self.folders.entry(folder_of(name).to_owned()).or_default();
                 folder.waiting.push((name.clone(), Some(*file)));
             }
@@ -196,6 +253,26 @@ impl Replay<'_> {
             Op::Write { file, .. } | Op::Truncate { file, .. } => {
                 if let Some(c) = self.files.get_mut(file) {
                     c.waiting.push(self.done);
+                }
+            }
+            Op::Sync { file } if self.f2fs => {
+                if let Some(c) = self.files.get_mut(file) {
+                    c.fsync(self.ops);
+                }
+            }
+            Op::Touch { file } => {
+                if let Some(c) = self.files.get_mut(file) {
+                    c.touched = true;
+                }
+            }
+            Op::Checkpoint => self.files.values_mut().for_each(|c| c.checkpoint(self.ops)),
+            Op::SyncFailed { file } if self.f2fs => {
+                if let Some(c) = self.files.get_mut(file).filter(|c| !c.waiting.is_empty()) {
+                    let waiting = std::mem::take(&mut c.waiting);
+                    if self.rng.below(2) > 0 {
+                        let image = c.fsynced.get_or_insert_with(|| c.safe.clone());
+                        some(Arc::make_mut(image), self.ops, &waiting, &mut self.rng);
+                    }
                 }
             }
             Op::Sync { file } | Op::SyncFailed { file } => {
@@ -233,7 +310,11 @@ impl Replay<'_> {
             }
             for (name, file) in names {
                 let Some(c) = self.files.get(&file) else { continue };
-                let mut image = c.safe.clone();
+                let is_synced = matches!(self.ops.get(self.done), Some(Op::Sync { file: f }) if *f == file);
+                let mut image = match self.f2fs {
+                    true => c.on_f2fs(variant, is_synced, self.ops, rng),
+                    false => c.safe.clone(),
+                };
                 if variant > 0 && !c.waiting.is_empty() {
                     let image = Arc::make_mut(&mut image);
                     match variant {
