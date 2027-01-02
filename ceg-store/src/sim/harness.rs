@@ -89,6 +89,11 @@ struct Book {
 }
 
 impl Ledger {
+    /// One for work that is done without the harness.
+    pub fn of(files: &SimFiles) -> Self {
+        Self::new(files)
+    }
+
     fn new(files: &SimFiles) -> Self {
         Ledger { files: files.clone(), book: Default::default() }
     }
@@ -107,6 +112,15 @@ impl Ledger {
     pub fn confirm(&self) {
         let at = self.files.operations();
         self.book().confirmed.push(at);
+    }
+
+    /// The store has refused the commit that was begun last, as on a full disk, and goes on: nothing of it may ever be there, at
+    /// no moment since it began. What it would have done is a name or a value that was never put.
+    pub fn refused(&self) {
+        let mut book = self.book();
+        if book.begun.len() > book.confirmed.len() {
+            book.begun.pop();
+        }
     }
 
     /// Commit `n`, counted from 1, can be seen by a reader, or was confirmed: whichever comes first counts. For work
@@ -133,7 +147,8 @@ impl Ledger {
 /// How much to try.
 #[derive(Clone, Copy, Debug)]
 pub struct Plan {
-    /// At least this many disks. Every operation gets the same number, and never fewer than two.
+    /// At least this many disks. Every operation gets the same number, and never fewer than four: the first
+    /// two are the disk that lost all that it may and the one that lost nothing, and mistakes hide on both.
     pub disks: u64,
     /// Another seed, other disks.
     pub seed: u64,
@@ -153,6 +168,9 @@ impl Plan {
 pub struct Report {
     /// Disks looked at.
     pub disks: u64,
+    /// Of these, where what they are about has happened: the cut lost something that was written, the fault came to an operation, the
+    /// work was not at its end when the process was killed, the flipped bit was read. After a fault or a kill and then a cut: both.
+    pub damaged: u64,
     /// How many different ones: with few operations and many disks for each, some are made twice.
     pub different: u64,
     /// Disks made by a second cut while the store was opening.
@@ -193,14 +211,26 @@ pub struct Report {
 }
 
 impl Report {
-    /// Is nothing wrong? A report that looked at nothing is not clean.
+    /// Is nothing wrong? A report that looked at nothing is not clean, and neither is one with (almost) no damage: it says nothing.
     pub fn clean(&self) -> bool {
-        self.disks > 0 && self.first.is_empty()
+        self.met_its_damage() && self.first.is_empty()
+    }
+
+    /// Was the damage there on at least one disk in ten? With power cuts, faults and flipped bits that do nothing no report passes.
+    pub fn met_its_damage(&self) -> bool {
+        self.damaged > 0 && self.damaged * 10 >= self.disks
+    }
+
+    /// Do this, and count its disks as damaged if they are.
+    fn damaged_if(&mut self, is: bool, looks: impl FnOnce(&mut Self)) {
+        let had = self.disks;
+        looks(self);
+        self.damaged += if is { self.disks - had } else { 0 };
     }
 
     /// Nothing wrong was served, no panic. All that can be asked where a bit was flipped: what is damaged is lost.
     pub fn served_nothing_wrong(&self) -> bool {
-        self.disks > 0 && self.wrong_bytes + self.panics + self.erased_readable == 0
+        self.met_its_damage() && self.wrong_bytes + self.panics + self.erased_readable == 0
     }
 
     fn count(&mut self, wrong: &[Wrong], lost: u64, place: impl Fn() -> String) {
@@ -229,6 +259,7 @@ impl Report {
 
     fn add(&mut self, o: Report) {
         self.disks += o.disks;
+        self.damaged += o.damaged;
         self.second_cuts += o.second_cuts;
         self.most_lost = self.most_lost.max(o.most_lost);
         for (n, more) in [
@@ -256,12 +287,13 @@ impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} disks ({} different, {} of a second cut) from {} operations | does not open {} | a call fails {} (a panic {}) | false damage {} | wrong bytes {} | \
+            "{} disks ({} different, {} of a second cut, on {} the damage is there) from {} operations | does not open {} | a call fails {} (a panic {}) | false damage {} | wrong bytes {} | \
              missing before a later one {} | half a commit {} | index wrong {} | takes no new row {} | \
              confirmed lost {} (most at once {}) | erased readable {} | erased text in a file {}",
             self.disks,
             self.different,
             self.second_cuts,
+            self.damaged,
             self.operations,
             self.does_not_open,
             self.a_call_fails,
@@ -340,10 +372,11 @@ struct Judge {
 
 const GRAM: usize = 8;
 
-/// All runs of eight bytes that say something: not zeros, nor one letter again and again.
+/// All runs of eight bytes that say something: six of them differ. With five zeros among them the other three are met by chance, in a check
+/// sum behind a small number: a statement that begins `2, 0, 0, 0, 0, 0, 5, 70, 222` was called left in the log for that.
 fn grams(bytes: &[u8]) -> impl Iterator<Item = [u8; GRAM]> + '_ {
     let all = bytes.windows(GRAM).filter_map(|w| <[u8; GRAM]>::try_from(w).ok());
-    all.filter(|g| g.iter().collect::<HashSet<_>>().len() >= 4)
+    all.filter(|g| g.iter().collect::<HashSet<_>>().len() >= 6)
 }
 
 fn two(gram: &[u8]) -> usize {
@@ -496,6 +529,8 @@ struct Try<'a, S: Subject> {
     judge: &'a Judge,
     /// The disk is one of [`SimFiles::names_by_file`].
     by_file: bool,
+    /// It is one of [`SimFiles::f2fs`].
+    f2fs: Option<super::F2fs>,
 }
 
 impl<S: Subject> Try<'_, S> {
@@ -537,6 +572,7 @@ impl<S: Subject> Try<'_, S> {
     fn cut_the_opening(&self, disk: Disk, commits: (usize, usize), rng: &mut Rng, report: &mut Report, place: &str) {
         let files = SimFiles::from_disk(disk, true);
         let files = if self.by_file { files.names_by_file() } else { files };
+        let files = self.f2fs.map_or(files.clone(), |how| files.f2fs(how));
         // one that does not open is counted where it was cut first
         let opened = catch_unwind(AssertUnwindSafe(|| self.subject.open(&files).map(drop)));
         let record = files.record();
@@ -557,10 +593,11 @@ impl<S: Subject> Try<'_, S> {
     /// is opened there; then the power goes, while it opens or later; then it is opened again. **What the first
     /// open has shown must stay**, also if it was never confirmed, for somebody may have acted on it.
     fn open_then_cut(&self, files: &SimFiles, commits: (usize, usize), cuts: u64, seed: u64, on: On) {
-        let On { report, place } = on;
+        let On { report, place, came } = on;
         // what it shows is seen on a copy, for looking writes too
         let copy = SimFiles::from_disk(files.disk(), false);
-        let shown = self.look(&copy, commits, report, || format!("{place}, opened"));
+        let mut shown = None;
+        report.damaged_if(came, |report| shown = self.look(&copy, commits, report, || format!("{place}, opened")));
         let before = files.record().len();
         let opened = catch_unwind(AssertUnwindSafe(|| {
             let store = self.subject.open(files)?;
@@ -582,9 +619,12 @@ impl<S: Subject> Try<'_, S> {
             // every kind of disk at every one of the three moments
             let disk = record.disk(after, variant / 3, &mut rng);
             report.second_cuts += 1;
-            self.look(&SimFiles::from_disk(disk, false), now, report, || {
-                let what = if after < opened { "a cut while it is opened" } else { "opened, then a cut" };
-                format!("{place}, {what} after operation {after}, disk {}", variant / 3)
+            let lost = disk != record.disk(after, 1, &mut Rng(0));
+            report.damaged_if(came && lost, |report| {
+                self.look(&SimFiles::from_disk(disk, false), now, report, || {
+                    let what = if after < opened { "a cut while it is opened" } else { "opened, then a cut" };
+                    format!("{place}, {what} after operation {after}, disk {}", variant / 3)
+                });
             });
         }
     }
@@ -593,6 +633,8 @@ impl<S: Subject> Try<'_, S> {
 struct On<'a> {
     report: &'a mut Report,
     place: &'a str,
+    /// The fault or the kill was there.
+    came: bool,
 }
 
 fn hash(disk: &Disk) -> u64 {
@@ -681,8 +723,8 @@ fn cut<S: Subject>(
     if points.is_empty() {
         return Err(Error::Invalid("the work has no such part"));
     }
-    let variants = plan.disks.div_ceil(points.len() as u64).max(2);
-    let on = Try { subject, judge: &judge, by_file: record.by_file };
+    let variants = plan.disks.div_ceil(points.len() as u64).max(4);
+    let on = Try { subject, judge: &judge, by_file: record.by_file, f2fs: record.f2fs };
     // each part is a stretch of the record, so that it is not replayed from the start for each point
     let stretches: Vec<&[u64]> = points.chunks(points.len().div_ceil(64)).collect();
     let mut report = on_all(stretches.len() as u64, |n, report| {
@@ -690,14 +732,17 @@ fn cut<S: Subject>(
         for &point in stretches[n as usize] {
             while (replay.done() as u64) < point && replay.step() {}
             let commits = judge.commits(point);
+            let nothing_lost = replay.disk(1, &mut Rng(0));
             for variant in 0..variants {
                 let mut rng = Rng(plan.seed ^ Rng(point << 32 | variant).next());
                 let disk = replay.disk(variant, &mut rng);
                 let place = || format!("after operation {point}, disk {variant}, {} commits confirmed", commits.0);
-                on.look(&SimFiles::from_disk(disk.clone(), false), commits, report, place);
-                if plan.cut_the_opening && variant % 4 == 3 {
-                    on.cut_the_opening(disk, commits, &mut rng, report, &place());
-                }
+                report.damaged_if(disk != nothing_lost, |report| {
+                    on.look(&SimFiles::from_disk(disk.clone(), false), commits, report, place);
+                    if plan.cut_the_opening && variant % 4 == 3 {
+                        on.cut_the_opening(disk, commits, &mut rng, report, &place());
+                    }
+                });
             }
         }
     });
@@ -710,38 +755,49 @@ fn cut<S: Subject>(
 ///
 /// The disk has room again when the store is opened. What is asked is the same as after a power cut.
 pub fn faults<S: Subject>(subject: &S, cuts: u64) -> Result<Report> {
-    fail(subject, cuts, false)
+    fail(subject, cuts, false, &SimFiles::new)
+}
+
+/// [`faults`] on another kind of disk.
+pub fn faults_on<S: Subject>(subject: &S, cuts: u64, disk: &(dyn Fn() -> SimFiles + Sync)) -> Result<Report> {
+    fail(subject, cuts, false, disk)
 }
 
 /// [`faults`], but the store is opened after the fault **before** the power goes: what a failed sync left can be
 /// read then and is not on the disk. A fault, an open, a power cut, an open, at `cuts` disks for each fault, a
 /// third of them in what the first open does. What that open has shown must stay.
 pub fn faults_then_an_opening<S: Subject>(subject: &S, cuts: u64) -> Result<Report> {
-    fail(subject, cuts, true)
+    fail(subject, cuts, true, &SimFiles::new)
 }
 
 /// The process is killed after each operation of the work, and nothing else is wrong. The store is opened again,
 /// the power goes, and it is opened again: as in [`faults_then_an_opening`].
 pub fn deaths_then_an_opening<S: Subject>(subject: &S, cuts: u64) -> Result<Report> {
-    let (record, judge) = once(subject, &SimFiles::new)?;
-    let on = Try { subject, judge: &judge, by_file: record.by_file };
+    deaths_on(subject, cuts, &SimFiles::new)
+}
+
+/// [`deaths_then_an_opening`] on another kind of disk.
+pub fn deaths_on<S: Subject>(subject: &S, cuts: u64, disk: &(dyn Fn() -> SimFiles + Sync)) -> Result<Report> {
+    let (record, judge) = once(subject, disk)?;
+    let on = Try { subject, judge: &judge, by_file: record.by_file, f2fs: record.f2fs };
     let mut report = on_all(record.len() as u64 + 1, |point, report| {
         let place = format!("killed after operation {point}");
         let files = record.killed(point as usize);
-        on.open_then_cut(&files, judge.commits(point), cuts, point, On { report, place: &place });
+        let came = (point as usize) < record.len();
+        on.open_then_cut(&files, judge.commits(point), cuts, point, On { report, place: &place, came });
     });
     report.operations = record.len() as u64;
     Ok(report)
 }
 
-fn fail<S: Subject>(subject: &S, cuts: u64, open_first: bool) -> Result<Report> {
-    let (record, _) = once(subject, &SimFiles::new)?;
+fn fail<S: Subject>(subject: &S, cuts: u64, open_first: bool, disk: &(dyn Fn() -> SimFiles + Sync)) -> Result<Report> {
+    let (record, _) = once(subject, disk)?;
     let every = [Fault::Full, Fault::ShortWrite, Fault::Sync];
     let all: Vec<(usize, Fault)> =
         (0..record.len()).flat_map(|at| every.map(|f| (at, f))).filter(|(at, f)| record.can(*at, *f)).collect();
     let mut report = on_all(all.len() as u64, |part, report| {
         let (at, fault) = all[part as usize];
-        let files = SimFiles::new();
+        let files = disk();
         files.fail_at(at as u64, fault);
         let ledger = Ledger::new(&files);
         let done = catch_unwind(AssertUnwindSafe(|| subject.work(&files, &ledger)));
@@ -749,20 +805,28 @@ fn fail<S: Subject>(subject: &S, cuts: u64, open_first: bool) -> Result<Report> 
         if done.is_err() {
             report.count(&[Wrong::Panic], 0, || format!("{place}, in the work"));
         }
+        let came = files.struck() > 0;
         files.heal();
         let judge = Judge::new(&ledger);
-        let on = Try { subject, judge: &judge, by_file: record.by_file };
+        let on = Try { subject, judge: &judge, by_file: record.by_file, f2fs: record.f2fs };
         let commits = judge.commits(files.operations());
         if open_first {
-            return on.open_then_cut(&files, commits, cuts, part, On { report, place: &place });
+            return on.open_then_cut(&files, commits, cuts, part, On { report, place: &place, came });
         }
-        on.look(&SimFiles::from_disk(files.disk(), false), commits, report, || format!("{place}, the process ends"));
+        report.damaged_if(came, |report| {
+            on.look(&SimFiles::from_disk(files.disk(), false), commits, report, || {
+                format!("{place}, the process ends")
+            });
+        });
         let record = files.record();
         for variant in 0..cuts {
             let mut rng = Rng((at as u64) << 32 | variant);
             let disk = record.disk(record.len(), variant, &mut rng);
-            on.look(&SimFiles::from_disk(disk, false), commits, report, || {
-                format!("{place}, then a cut, disk {variant}")
+            let lost = disk != files.disk();
+            report.damaged_if(came && lost, |report| {
+                on.look(&SimFiles::from_disk(disk, false), commits, report, || {
+                    format!("{place}, then a cut, disk {variant}")
+                });
             });
         }
     });
@@ -777,7 +841,7 @@ fn fail<S: Subject>(subject: &S, cuts: u64, open_first: bool) -> Result<Report> 
 /// [`Report::served_nothing_wrong`] of this, not [`Report::clean`].
 pub fn flipped_bits<S: Subject>(subject: &S, times: u64, seed: u64) -> Result<Report> {
     let (record, judge) = once(subject, &SimFiles::new)?;
-    let on = Try { subject, judge: &judge, by_file: record.by_file };
+    let on = Try { subject, judge: &judge, by_file: record.by_file, f2fs: record.f2fs };
     let mut report = on_all(times, |part, report| {
         let mut rng = Rng(seed ^ Rng(part).next());
         // the end of the work half the time: that is where the most is on the disk
@@ -801,8 +865,23 @@ pub fn flipped_bits<S: Subject>(subject: &S, times: u64, seed: u64) -> Result<Re
             files.damage(name, at, rng.next() as u8);
             format!("one bit of byte {at} of {name} flipped")
         };
-        on.look(&files, judge.commits(point), report, || format!("after operation {point}, {place}"));
+        report.damaged_if(true, |report| {
+            on.look(&files, judge.commits(point), report, || format!("after operation {point}, {place}"));
+        });
+        report.damaged -= u64::from(files.struck() == 0);
     });
     report.operations = record.len() as u64;
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_few_bytes_among_zeros_are_no_text() {
+        let begins = [2, 0, 0, 0, 0, 0, 5, 70, 222, 164, 212, 213, 237, 40];
+        let all: Vec<_> = grams(&begins).collect();
+        assert_eq!(all, begins.windows(GRAM).skip(3).collect::<Vec<_>>());
+    }
 }

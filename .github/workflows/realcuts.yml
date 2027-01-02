@@ -1,0 +1,40 @@
+# Put this into .github/workflows to run it: README.md.
+name: power cuts under real file systems
+permissions: {contents: read, actions: read}
+concurrency: {group: 'real-cuts-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  cuts:
+    name: ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: {group: [store, files, control]}
+    runs-on: ubuntu-latest
+    timeout-minutes: 118
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - name: what it needs
+      run: ./prepare.sh
+    - name: cut, open, look
+      run: |
+        set +e
+        one() { sudo ./real-cuts run beside=1 busy=2 cuts=400 second=0 keep=$PWD/kept "$@" 2>&1 | cut -c1-600 | tee -a result-${{ matrix.group }}.txt | grep -A30 '^== '; }
+        case ${{ matrix.group }} in
+        store) one volume=f2fs-nobarrier work=store seeds=1..9999 minutes=40;;
+        files) one volume=f2fs-nobarrier work=files seeds=1..9999 minutes=40;;
+        control) one volume=f2fs work=store seeds=1..9999 minutes=20; one volume=f2fs work=files seeds=1..9999 minutes=20;;
+        esac
+    - name: make what is kept readable
+      if: always()
+      run: '[ ! -d kept ] || { sudo chown -R "$USER" kept; ls -la kept | head -50; }'
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: ${{ matrix.group }}
+        path: |
+          ceg-store/real-cuts/result-*.txt
+          ceg-store/real-cuts/kept
