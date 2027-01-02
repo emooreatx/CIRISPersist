@@ -1,0 +1,43 @@
+name: records of a host
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  files:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    env:
+      BESIDE_B: "ceg://{}/store"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "files 1", what: "--test ceg_agent_cuts --test ceg_damaged_and_said --test ceg_erase --test ceg_last_cuts --test ceg_more_cuts --test ceg_rows_clock --test tables_secrets" }
+          - { name: "files 2", what: "--test ceg_agent_damage --test ceg_damaged_row --test ceg_erase_clock --test ceg_lost_after --test ceg_peers --test ceg_rows_genesis --test tables_tasks" }
+          - { name: "files 3", what: "--test ceg_agent_probe --test ceg_dial --test ceg_halt_arrives --test ceg_lost_key --test ceg_proofs --test ceg_rows_probe --test tables_thoughts" }
+          - { name: "files 4", what: "--test ceg_bytes_left --test ceg_door_cuts --test ceg_hurt_again --test ceg_lost_keys --test ceg_read_cuts --test ceg_shell --test tables_tickets" }
+          - { name: "files 5", what: "--test ceg_damaged_and_deleted --test ceg_doors_2 --test ceg_keys --test ceg_lost_start --test ceg_room_traces --test ceg_traces" }
+          - { name: "side by side", what: "--test beside --test beside_open_close --test beside_traces" }
+          - { name: "lib", what: "--lib" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          df -h / | tail -1
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; echo "$F"
+          cargo nextest run --no-fail-fast --features "$F" ${{ matrix.what }}
