@@ -1,0 +1,20 @@
+name: f2fs, questions of a review
+permissions: {contents: read}
+concurrency: {group: 'rev-f2fs-kinds-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/rev-f2fs-kinds**']
+jobs:
+  cuts:
+    name: ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix: {group: [kinds-stock-default, kinds-stock-nobarrier, kinds-mended-default, kinds-mended-nobarrier, cold-stock, cold-mended]}
+    runs-on: ubuntu-latest
+    timeout-minutes: 130
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - run: ./prepare.sh
+    - run: ./rev.sh ${{ matrix.group }} | tee out.txt; grep -q "^== " out.txt
