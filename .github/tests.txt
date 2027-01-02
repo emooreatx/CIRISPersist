@@ -1,0 +1,2 @@
+--test rev_traces3 --run-ignored all --success-output immediate --failure-output immediate
+test(rz_8b) | test(sz_2) | test(rz_1c) | test(rz_1a) | test(rz_1b) | test(rz_7a)
