@@ -1,0 +1,65 @@
+name: records of a host
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  named:
+    name: ${{ matrix.on }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: "the new store", without: " none" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: build
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/ none/}"; echo "F=$F" >> "$GITHUB_ENV"
+          cargo nextest run --no-run --features "$F" --test tables_tasks --test tables_thoughts --test tables_tickets --test answers_module
+      - name: as committed (files and SQLite both)
+        run: |
+          cargo nextest run --no-fail-fast --features "$F" --test tables_tasks --test tables_thoughts --test tables_tickets --test answers_module -E 'test(/by_chance/) | binary(/answers_module/)' 2>&1 | tail -30
+      - name: plant 1, one answer changed in a file (tasks, seed 1, step 5)
+        run: |
+          python3 - <<'PY'
+          import gzip,re
+          p="tests/answers/tasks/9e3779b97f4a7c15.gz"
+          t=gzip.decompress(open(p,"rb").read()).decode().split("\n")
+          print("before:",t[6][:200])
+          parts=t[6].split(" ",2)
+          t[6]=parts[0]+" "+parts[1]+" "+parts[2].replace("Stored","Lost",1) if "Stored" in parts[2] else parts[0]+" "+parts[1]+" "+parts[2][:-1]+",1]"
+          print("after:",t[6][:200])
+          open(p,"wb").write(gzip.compress("\n".join(t).encode()))
+          PY
+          cargo nextest run --no-fail-fast --features "$F" --test tables_tasks -E 'test(/by_chance_1/)' > /tmp/p1.txt 2>&1 || true
+          grep -E "PASS|FAIL|seed|file says|store says|Summary" /tmp/p1.txt | cut -c1-300 | head -12
+          git checkout -q -- tests/answers || true
+      - name: plant 2, the generator changed (tickets test, a_time one_in 5 to 4)
+        run: |
+          sed -i 's/if c.one_in(5) {/if c.one_in(4) {/' tests/tables_tickets.rs
+          git diff --stat | tail -2
+          cargo nextest run --no-fail-fast --features "$F" --test tables_tickets -E 'test(/by_chance_1/)' > /tmp/p2.txt 2>&1 || true
+          grep -E "PASS|FAIL|seed|generator|Summary" /tmp/p2.txt | cut -c1-300 | head -12
+          git checkout -q -- tests/tables_tickets.rs
+      - name: plant 3, a file deleted (thoughts seed 2)
+        run: |
+          rm tests/answers/thoughts/2545f4914f6cdd1d.gz
+          cargo nextest run --no-fail-fast --features "$F" --test tables_thoughts -E 'test(/by_chance_3/)' > /tmp/p3.txt 2>&1 || true
+          grep -E "PASS|FAIL|no answers|Summary" /tmp/p3.txt | cut -c1-300 | head -12
