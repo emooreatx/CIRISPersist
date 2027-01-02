@@ -1866,6 +1866,135 @@ mod in_the_store {
         }
     }
 
+    /// A copy of a database of somebody whose process was killed in the middle of a write: a part of that write is in the file, and SQLite would take it back with the journal.
+    fn in_the_middle_of_a_write(from: &Path, to: &Path) {
+        let c = Connection::open(from.join("rooms.db")).unwrap();
+        c.execute_batch(
+            "PRAGMA journal_mode = DELETE; CREATE TABLE IF NOT EXISTS filler (a); \
+             WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000) \
+             INSERT INTO filler SELECT hex(randomblob(200)) FROM n; \
+             PRAGMA cache_size = 1; BEGIN; UPDATE filler SET a = hex(randomblob(200))",
+        )
+        .unwrap();
+        copy_folder(from, to);
+    }
+
+    /// Somebody's database with a journal that was not played back: no look and no refused deletion changes a byte of either.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_journal_of_somebody_is_not_played_back() {
+        let home = tempfile::tempdir().unwrap();
+        let engine = on_ceg(home.path().join("store")).await;
+        let old = on_sqlite(&master(&engine).await).await;
+        // one that has nothing of ours, and one that has our table beside its own
+        for has_ours in [false, true] {
+            let live = home.path().join(format!("live {has_ours}"));
+            std::fs::create_dir(&live).unwrap();
+            if has_ours {
+                drop(open(&old, &live.join("rooms.db")).await);
+            }
+            // SQLite reads an address here: each of these signs says something in one
+            let left = home.path().join(format!("left {has_ours} 50%25 a#b?c=d&e"));
+            in_the_middle_of_a_write(&live, &left);
+            let before = bytes_in(&left);
+            assert_eq!(before.len(), 2, "{:?}", before.keys());
+            let path = left.join("rooms.db");
+            for (name, engine, is_known) in [
+                ("old", &old, false),
+                ("new", &engine, false),
+                ("new", &engine, true),
+            ] {
+                if is_known {
+                    for file in before.keys() {
+                        std::fs::remove_file(left.join(file)).unwrap();
+                    }
+                    drop(open(engine, &path).await);
+                    for (file, bytes) in &before {
+                        std::fs::write(left.join(file), bytes).unwrap();
+                    }
+                }
+                let said = engine.delete_mls_state(&path).await;
+                let said = said.expect_err("it is somebody's").to_string();
+                assert!(said.contains("sealed_file_shared"), "{name}: {said}");
+                assert!(bytes_in(&left) == before, "{name}, known: {is_known}");
+            }
+            // and it was one that is played back
+            let c = Connection::open(&path).unwrap();
+            c.query_row("SELECT count(*) FROM filler", [], |r| r.get::<_, i64>(0))
+                .unwrap();
+            drop(c);
+            assert!(bytes_in(&left) != before && !left.join("rooms.db-journal").exists());
+        }
+    }
+
+    /// The look that changes nothing sees no write-ahead file. Where a store is known for the path that is not enough, and the file is looked at once more.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_is_only_in_a_write_ahead_file_is_seen() {
+        let home = tempfile::tempdir().unwrap();
+        let (live, left) = (home.path().join("live"), home.path().join("left"));
+        std::fs::create_dir(&live).unwrap();
+        let c = Connection::open(live.join("rooms.db")).unwrap();
+        c.execute_batch("PRAGMA journal_mode = WAL; CREATE TABLE somebodys (a)")
+            .unwrap();
+        copy_folder(&live, &left);
+        drop(c);
+        _ = std::fs::remove_file(left.join("rooms.db-shm"));
+        let (before, path) = (bytes_in(&left), left.join("rooms.db"));
+        assert_eq!(before.len(), 2);
+        let engine = on_ceg(left.join("store")).await;
+        let said = engine.delete_mls_state(&path).await;
+        let said = said.expect_err("no store is known").to_string();
+        assert!(said.contains("sealed_file_unread"), "{said}");
+        assert!(bytes_in(&left) == before);
+        for file in before.keys() {
+            std::fs::remove_file(left.join(file)).unwrap();
+        }
+        drop(open(&engine, &path).await);
+        for (file, bytes) in &before {
+            std::fs::write(left.join(file), bytes).unwrap();
+        }
+        let said = engine.delete_mls_state(&path).await;
+        let said = said.expect_err("it is somebody's").to_string();
+        assert!(said.contains("sealed_file_shared"), "{said}");
+        assert!(bytes_in(&left) == before);
+    }
+
+    /// A file of ours with a journal: who writes it is not disturbed, and behind a killed process the deletion takes both.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_of_ours_goes_with_its_journal() {
+        let home = tempfile::tempdir().unwrap();
+        let engine = on_ceg(home.path().join("store")).await;
+        let old = on_sqlite(&master(&engine).await).await;
+        for (name, engine) in [("old", &old), ("new", &engine)] {
+            let (live, left) = (
+                home.path().join(format!("live {name}")),
+                home.path().join(format!("left {name}")),
+            );
+            std::fs::create_dir(&live).unwrap();
+            fill(&open(&old, &live.join("rooms.db")).await, 300).await;
+            let c = Connection::open(live.join("rooms.db")).unwrap();
+            // the first one has its pages in memory only, and the second one has written some
+            for cache in [2_000, 1] {
+                c.execute_batch(&format!(
+                    "PRAGMA cache_size = {cache}; BEGIN IMMEDIATE; UPDATE encrypted_kv SET value_ct = randomblob(length(value_ct))"
+                ))
+                .unwrap();
+                let before = bytes_in(&live);
+                assert_eq!(before.len(), 2, "{:?}", before.keys());
+                let said = engine.delete_mls_state(live.join("rooms.db")).await;
+                let said = said.expect_err("it is written").to_string();
+                assert!(said.contains("sealed_file_in_use"), "{name}: {said}");
+                assert!(bytes_in(&live) == before, "{name}");
+                if cache == 1 {
+                    copy_folder(&live, &left);
+                }
+                c.execute_batch("ROLLBACK").unwrap();
+            }
+            let done = engine.delete_mls_state(left.join("rooms.db")).await;
+            assert!(done.unwrap().was_there, "{name}");
+            assert!(bytes_in(&left).is_empty(), "{name}");
+        }
+    }
+
     /// Behind a link, and cut off at either place: the same call goes on, and the link is the last that goes.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
