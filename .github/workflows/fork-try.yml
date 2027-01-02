@@ -1,0 +1,45 @@
+name: records of a host, and the build of a host
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  named:
+    name: record and compare
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: record
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; echo "F=$F" >> "$GITHUB_ENV"
+          W='test(the_same_answers_as_sqlite) or test(every_read_answers) or test(a_genesis_) or test(receipts_are_merged) or test(a_writer_that_panicked)'; echo "W=$W" >> "$GITHUB_ENV"
+          CIRIS_PERSIST_WRITE_ANSWERS=1 cargo nextest run --no-fail-fast --features "$F" --lib -E "$W"
+      - name: compare with what was recorded
+        if: always()
+        run: |
+          find tests/answers -name '*.gz' | sort | xargs ls -l
+          cargo nextest run --no-fail-fast --features "$F" --lib -E "$W"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: answers, path: tests/answers }
+      - name: the scene in the code
+        if: always()
+        run: cargo nextest run --no-fail-fast --features "$F" --test ceg_rows_clock
+      - name: Clippy
+        if: always()
+        run: cargo clippy --features "$F" --lib --tests -- -D warnings
