@@ -221,10 +221,7 @@ pub mod orchestrate {
 ///
 /// Compiled only under `test` or the `test-anchor` feature (never in a
 /// published wheel; Edge's dev-dependency enables `ciris-persist/test-anchor`).
-#[cfg(all(
-    any(test, feature = "test-anchor"),
-    any(feature = "postgres", feature = "sqlite")
-))]
+#[cfg(all(any(test, feature = "test-anchor"), feature = "sqlite"))]
 pub mod test_support {
     use crate::federation::blobs::{BlobBody, BlobError, BlobStorage};
     use crate::federation::types::cohort_scope::CryptoTier;

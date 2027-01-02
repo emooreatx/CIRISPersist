@@ -29,7 +29,7 @@
 //! I1564 and I1565 run on sqlite and postgres; I1566 is backend-free.
 //! `audit_chain_proof`'s own leg is `ffi::pyo3`'s I1567.
 
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 pub(crate) mod bodies {
     use crate::audit::merkle_leaf::AuditLeaf;
     use crate::audit::merkle_store::{
@@ -141,32 +141,6 @@ pub(crate) mod bodies {
                 rusqlite::params![tenant, tree_size, vec![0x5Au8; 32], "i1565", blob],
             )
             .expect("inject sth row (sqlite)");
-    }
-
-    /// Insert a `merkle_sth_log` row on postgres, bypassing `store_sth`.
-    #[cfg(feature = "postgres")]
-    pub(crate) async fn inject_sth_row_pg(
-        backend: &crate::store::postgres::PostgresBackend,
-        tenant: &str,
-        tree_size: i64,
-        blob: &[u8],
-    ) {
-        let client = backend.checkout().await.expect("checkout");
-        client
-            .execute(
-                "INSERT INTO cirislens.merkle_sth_log \
-                 (tenant_id, tree_size, root_hash, signer_key_id, signature_blob) \
-                 VALUES ($1, $2, $3, $4, $5)",
-                &[
-                    &tenant,
-                    &tree_size,
-                    &vec![0x5Au8; 32],
-                    &"i1565",
-                    &blob.to_vec(),
-                ],
-            )
-            .await
-            .expect("inject sth row (postgres)");
     }
 
     /// I1564 — `store_sth` refuses a head without its ML-DSA-65 half and
@@ -418,7 +392,7 @@ pub(crate) mod bodies {
     }
 }
 
-#[cfg(all(test, any(feature = "sqlite", feature = "postgres")))]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::bodies as b;
     use crate::audit::merkle_leaf::AuditLeaf;
@@ -531,180 +505,6 @@ mod tests {
             })
             .await
             .expect("I1565 sqlite (malformed)");
-        }
-    }
-
-    #[cfg(feature = "postgres")]
-    mod postgres {
-        use super::*;
-        use crate::audit::merkle_store::{log_id_for_tenant, PgMerkleStore};
-        use crate::store::postgres::PostgresBackend;
-        use crate::store::Backend as _;
-
-        /// v62.0.0 (P8) — `PgMerkleStore` is async end to end and no longer
-        /// a `TransparencyStore`. The shared `b::` witnesses take the sync
-        /// trait, so the TEST bridges back: each call blocks a blocking-pool
-        /// thread on the store's own future. Test-only; production awaits.
-        struct PgSync {
-            store: PgMerkleStore,
-            rt: tokio::runtime::Handle,
-        }
-
-        impl TransparencyStore<AuditLeaf> for PgSync {
-            fn append(
-                &self,
-                e: AuditLeaf,
-            ) -> Result<u64, ciris_verify_core::transparency::TransparencyError> {
-                self.rt.block_on(self.store.append(e))
-            }
-            fn get(
-                &self,
-                i: u64,
-            ) -> Result<Option<AuditLeaf>, ciris_verify_core::transparency::TransparencyError>
-            {
-                self.rt.block_on(self.store.get(i))
-            }
-            fn leaf_hash(
-                &self,
-                i: u64,
-            ) -> Result<Option<[u8; 32]>, ciris_verify_core::transparency::TransparencyError>
-            {
-                self.rt.block_on(self.store.leaf_hash(i))
-            }
-            fn tree_size(&self) -> Result<u64, ciris_verify_core::transparency::TransparencyError> {
-                self.rt.block_on(self.store.tree_size())
-            }
-            fn latest_sth(
-                &self,
-            ) -> Result<
-                Option<ciris_verify_core::transparency::SignedTreeHead>,
-                ciris_verify_core::transparency::TransparencyError,
-            > {
-                self.rt.block_on(self.store.latest_sth())
-            }
-            fn store_sth(
-                &self,
-                sth: &ciris_verify_core::transparency::SignedTreeHead,
-            ) -> Result<(), ciris_verify_core::transparency::TransparencyError> {
-                self.rt.block_on(self.store.store_sth(sth))
-            }
-            fn all_leaf_hashes(
-                &self,
-            ) -> Result<Vec<[u8; 32]>, ciris_verify_core::transparency::TransparencyError>
-            {
-                self.rt.block_on(self.store.all_leaf_hashes())
-            }
-        }
-
-        fn pg_sync(
-            backend: &Arc<PostgresBackend>,
-            t: String,
-        ) -> Arc<dyn TransparencyStore<AuditLeaf>> {
-            Arc::new(PgSync {
-                store: PgMerkleStore::new(backend.clone(), t),
-                rt: tokio::runtime::Handle::current(),
-            })
-        }
-
-        async fn open() -> Option<Arc<PostgresBackend>> {
-            let Some(dsn) = crate::test_pg::dsn() else {
-                eprintln!("1233 postgres: no CIRIS_PERSIST_TEST_PG base DSN — SKIPPED");
-                return None;
-            };
-            let backend = Arc::new(PostgresBackend::connect(&dsn).await.unwrap());
-            backend.run_migrations().await.unwrap();
-            Some(backend)
-        }
-
-        #[tokio::test(flavor = "multi_thread")]
-        async fn i1564() {
-            let Some(backend) = open().await else { return };
-            let t = tenant("1564p");
-            let (genuine, _, _) = b::genuine_head(&log_id_for_tenant(&t), 1).await;
-            let store = pg_sync(&backend, t);
-            tokio::task::spawn_blocking(move || {
-                b::i1564_store_refuses_a_head_without_its_pqc_half(
-                    store.as_ref(),
-                    &genuine,
-                    "postgres",
-                );
-            })
-            .await
-            .expect("I1564 postgres");
-            eprintln!("i1564 postgres: RAN");
-        }
-
-        #[tokio::test(flavor = "multi_thread")]
-        async fn i1568() {
-            let Some(backend) = open().await else { return };
-            let t = tenant("1568p");
-            let log_id = log_id_for_tenant(&t);
-            let (sth, ed_pk, pqc_pk) = b::i1568_produced_head(&log_id).await;
-            let fine = b::i1568_fine_head(&log_id).await;
-            let store = pg_sync(&backend, t);
-            tokio::task::spawn_blocking(move || {
-                b::i1568_served_head_is_the_signed_one(
-                    store.as_ref(),
-                    &sth,
-                    &ed_pk,
-                    &pqc_pk,
-                    "postgres",
-                );
-                b::i1568_store_refuses_a_fine_instant(store.as_ref(), &fine, "postgres");
-            })
-            .await
-            .expect("I1568 postgres");
-            eprintln!("i1568 postgres: RAN");
-        }
-
-        #[tokio::test(flavor = "multi_thread")]
-        async fn i1565() {
-            use crate::audit::AuditService as _;
-            let Some(backend) = open().await else { return };
-            let t = tenant("1565p");
-            let (genuine, ed_pk, pqc_pk) = b::genuine_head(&log_id_for_tenant(&t), 1).await;
-            let store = pg_sync(&backend, t.clone());
-            // Called from a blocking thread, so it may block on the runtime.
-            let inject: Arc<dyn Fn(i64, Vec<u8>) + Send + Sync> = {
-                let handle = tokio::runtime::Handle::current();
-                let backend_inject = backend.clone();
-                let t_inject = t.clone();
-                Arc::new(move |size: i64, blob: Vec<u8>| {
-                    handle.block_on(b::inject_sth_row_pg(
-                        &backend_inject,
-                        &t_inject,
-                        size,
-                        &blob,
-                    ));
-                })
-            };
-            {
-                let (store, inject, genuine) = (store.clone(), inject.clone(), genuine.clone());
-                tokio::task::spawn_blocking(move || {
-                    b::i1565_a_stored_head_without_its_pqc_half_is_served_and_refused_by_verify(
-                        store.as_ref(),
-                        inject.as_ref(),
-                        &genuine,
-                        &ed_pk,
-                        &pqc_pk,
-                        "postgres",
-                    );
-                })
-                .await
-                .expect("I1565 postgres");
-            }
-            b::assert_current_sth_serves_the_stored_head(backend.current_sth(&t).await, "postgres");
-            tokio::task::spawn_blocking(move || {
-                b::i1565_a_stored_head_that_does_not_decode_is_refused(
-                    store.as_ref(),
-                    inject.as_ref(),
-                    &genuine,
-                    "postgres",
-                );
-            })
-            .await
-            .expect("I1565 postgres (malformed)");
-            eprintln!("i1565 postgres: RAN");
         }
     }
 }

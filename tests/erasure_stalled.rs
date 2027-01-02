@@ -62,8 +62,8 @@ async fn holds(e: &Engine, sha: &[u8; 32]) -> bool {
     if let Some(b) = e.sqlite_backend() {
         return has(b.as_ref(), &[*sha]).await.unwrap()[0];
     }
-    #[cfg(feature = "postgres")]
-    if let Some(b) = e.postgres_backend() {
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(b) = e.backend() {
         return has(b.as_ref(), &[*sha]).await.unwrap()[0];
     }
     panic!("no backend")
@@ -347,6 +347,7 @@ async fn body(node_dsn: &str, which: Signer) {
                 group: &founded.group,
                 member,
                 head: over,
+                further_heads: &[],
                 effective_at_ms: at,
                 asserted_at_ms: at,
                 voice: RoomVoice::Public,
@@ -470,47 +471,4 @@ async fn a_notice_by_a_key_with_no_standing_deletes_nothing_on_sqlite() {
 async fn a_stalled_row_about_the_voice_of_the_signers_room_key_refuses_the_delete_on_sqlite() {
     let _g = SERIAL.lock().await;
     body("sqlite::memory:", Signer::RoomKey).await;
-}
-
-#[cfg(feature = "postgres")]
-async fn on_postgres(which: Signer) {
-    let _g = SERIAL.lock().await;
-    let Some((admin, names, d)) = pg_dbs(1).await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let out = tokio::task::LocalSet::new()
-        .run_until({
-            let dsn = d[0].clone();
-            async move { tokio::task::spawn_local(async move { body(&dsn, which).await }).await }
-        })
-        .await;
-    drop_dbs(&admin, names).await;
-    if let Err(e) = out {
-        std::panic::resume_unwind(e.into_panic());
-    }
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stalled_row_holds_the_delete_on_postgres() {
-    on_postgres(Signer::FirstDevice).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_second_devices_notice_is_the_holders_on_postgres() {
-    on_postgres(Signer::SecondDevice).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_notice_by_a_key_with_no_standing_deletes_nothing_on_postgres() {
-    on_postgres(Signer::Unknown).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn a_stalled_row_about_the_voice_of_the_signers_room_key_refuses_the_delete_on_postgres() {
-    on_postgres(Signer::RoomKey).await;
 }

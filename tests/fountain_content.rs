@@ -19,7 +19,7 @@
 //!   `postgres:16`), self-isolating via uuid-suffixed content_ids.
 //! - SQLite uses an in-memory database.
 
-#![cfg(all(feature = "postgres", feature = "sqlite"))]
+#![cfg(feature = "sqlite")]
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -597,26 +597,6 @@ async fn sqlite_fountain_content() {
     run_fountain_assertions(&backend, "sqlite").await;
 }
 
-#[tokio::test]
-async fn postgres_fountain_content() {
-    let Some(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok() else {
-        eprintln!("postgres_fountain_content skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let backend = ciris_persist::store::PostgresBackend::connect(&dsn)
-        .await
-        .expect("connect postgres");
-    backend
-        .run_migrations()
-        .await
-        .expect("pg migrations (incl. V084)");
-    let suffix = uuid::Uuid::new_v4().simple().to_string();
-    // v62.0.0 (F0-cp6d) — fountain coding is node-local: the manifests'
-    // producer (`pqc_key_id`) is this node.
-    backend.set_node_key_id(NODE_ID);
-    run_fountain_assertions(&backend, &suffix).await;
-}
-
 // ───────────────────────────────────────────────────────────────────
 // #227 (residual) — consent-decay clock, proven on BOTH durable backends.
 // ───────────────────────────────────────────────────────────────────
@@ -865,26 +845,6 @@ async fn sqlite_consent_decay() {
     // producer (`pqc_key_id`) is this node.
     backend.set_node_key_id(NODE_ID);
     run_consent_decay_assertions(&backend, "sqlite").await;
-}
-
-#[tokio::test]
-async fn postgres_consent_decay() {
-    let Some(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok() else {
-        eprintln!("postgres_consent_decay skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let backend = ciris_persist::store::PostgresBackend::connect(&dsn)
-        .await
-        .expect("connect postgres");
-    backend
-        .run_migrations()
-        .await
-        .expect("pg migrations (incl. V084)");
-    let suffix = uuid::Uuid::new_v4().simple().to_string();
-    // v62.0.0 (F0-cp6d) — fountain coding is node-local: the manifests'
-    // producer (`pqc_key_id`) is this node.
-    backend.set_node_key_id(NODE_ID);
-    run_consent_decay_assertions(&backend, &suffix).await;
 }
 
 /// (h) DiskPressure tier → keep-count mapping (unit test, no backend).

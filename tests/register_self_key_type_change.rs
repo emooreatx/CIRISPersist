@@ -9,11 +9,7 @@
 //!
 //! On sqlite, and on postgres when `CIRIS_PERSIST_TEST_PG_URL` is set.
 
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
-
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(feature = "sqlite")]
 
 use ciris_keyring::{MlDsa65SoftwareSigner, PqcSigner};
 use ciris_persist::ask::admit::identity_types_of;
@@ -81,15 +77,4 @@ async fn run(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_an_agent_key_is_not_re_typed_as_node() {
     run("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_an_agent_key_is_not_re_typed_as_node() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    run(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

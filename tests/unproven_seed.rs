@@ -282,6 +282,7 @@ async fn moderation_body(dsn: &str) {
                 &b.pen,
                 &act(&group, &head, 2200),
                 &Flag {
+                    after: &[],
                     item: &item.0,
                     author: &b.pen.iss,
                     class: "reported",
@@ -341,15 +342,6 @@ macro_rules! both {
             #[tokio::test(flavor = "multi_thread")]
             async fn sqlite() {
                 $body("sqlite::memory:").await;
-            }
-            #[cfg(feature = "postgres")]
-            #[tokio::test(flavor = "multi_thread")]
-            async fn postgres() {
-                let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-                    eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                    return;
-                };
-                $body(&dsn).await;
             }
         }
     };

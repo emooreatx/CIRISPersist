@@ -16,7 +16,7 @@
 //! each durable backend; the pure verdict-routing + anti-rollback +
 //! quorum-merge-subordination assertions run once.
 
-#![cfg(all(feature = "postgres", feature = "sqlite"))]
+#![cfg(feature = "sqlite")]
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -326,23 +326,6 @@ async fn sqlite_witness_corpus() {
         .await
         .expect("sqlite migrations (incl. V085)");
     run_corpus_assertions(&backend, "sqlite").await;
-}
-
-#[tokio::test]
-async fn postgres_witness_corpus() {
-    let Some(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok() else {
-        eprintln!("postgres_witness_corpus skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let backend = ciris_persist::store::PostgresBackend::connect(&dsn)
-        .await
-        .expect("connect postgres");
-    backend
-        .run_migrations()
-        .await
-        .expect("pg migrations (incl. V085)");
-    let suffix = uuid::Uuid::new_v4().simple().to_string();
-    run_corpus_assertions(&backend, &suffix).await;
 }
 
 /// (g) retention_decision: Withdrawn content → EvictEligible → hard_delete

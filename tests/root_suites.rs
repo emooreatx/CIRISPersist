@@ -5,10 +5,7 @@
 //! that leaves the member out again; the node takes each through the door and
 //! reads, each time, the bundle in force and the suites it names (the default
 //! set where it names none).
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::root::in_force;
@@ -133,15 +130,4 @@ async fn the_suites_follow_each_re_signing(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_the_suites_follow_each_re_signing() {
     Box::pin(the_suites_follow_each_re_signing("sqlite::memory:")).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_the_suites_follow_each_re_signing() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    Box::pin(the_suites_follow_each_re_signing(&dsn)).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

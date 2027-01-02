@@ -11,11 +11,7 @@
 //!
 //! On sqlite, and on postgres when `CIRIS_PERSIST_TEST_PG_URL` is set.
 
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
-
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(feature = "sqlite")]
 
 use ciris_keyring::{MlDsa65SoftwareSigner, PqcSigner};
 use ciris_persist::signing::LocalSigner;
@@ -117,16 +113,4 @@ async fn seat_after_every_step(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_the_node_seat_stays_with_the_node() {
     seat_after_every_step("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_the_node_seat_stays_with_the_node() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    seat_after_every_step(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-    eprintln!("node_seat postgres: RAN");
 }

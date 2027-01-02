@@ -58,9 +58,8 @@ CALLED from the previous body (`name(`, or `name::<..>(`, comments and
 literals blanked, test code removed); a federation or store hop at the top
 level of its body, a host-dispatch hop (src/engine.rs, src/ffi/) anywhere.
 
-A trait door is checked on EVERY backend: in each of
-`impl FederationDirectory for SqliteBackend` (store/sqlite.rs) and `... for
-PostgresBackend` (store/postgres.rs) its override's body, or the trait's
+A trait door is checked on EVERY backend: in
+`impl FederationDirectory for SqliteBackend` (store/sqlite.rs) its override's body, or the trait's
 default body where a backend does not override, must call the first hop. The
 generated double (directory_double.rs) delegates to a real backend, which is
 where the rule runs; it is not a door of its own.
@@ -94,10 +93,7 @@ TRAITS = (
     (TRAIT_FILE, TRAIT_NAME),
     ("src/federation/blobs.rs", "BlobStorage"),
 )
-BACKENDS = (
-    ("src/store/sqlite.rs", "SqliteBackend"),
-    ("src/store/postgres.rs", "PostgresBackend"),
-)
+BACKENDS = (("src/store/sqlite.rs", "SqliteBackend"),)
 PYO3_FILES_GLOB = ("src/ffi/pyo3.rs", "src/ffi/pyo3/*.rs")
 SERVER_GLOB = "src/server/*.rs"
 
@@ -1269,7 +1265,6 @@ def _write_fixture(d: Path, overrides: dict[str, str] | None = None) -> None:
         "src/federation/door_x.rs": FIX_DOOR,
         "src/federation/some_invariants.rs": "fn put_x(j: SignedFamily) { }\n",
         "src/store/sqlite.rs": FIX_SQLITE,
-        "src/store/postgres.rs": FIX_SQLITE.replace("SqliteBackend", "PostgresBackend"),
         "src/ffi/pyo3.rs": FIX_PYO3,
         "src/server/mod.rs": FIX_SERVER,
         TSV: FIX_TSV,
@@ -1380,10 +1375,10 @@ def _self_test() -> int:
         ("a test cfg that does not parse is red",
          {"src/federation/door_x.rs": "#[cfg(all(test,, ))]\nfn x() {}\n" + FIX_DOOR},
          "a test cfg this gate cannot read"),
-        ("one backend that skips the hop is red",
-         {"src/store/postgres.rs": FIX_SQLITE.replace("SqliteBackend", "PostgresBackend").replace(
+        ("a backend that skips the hop is red",
+         {"src/store/sqlite.rs": FIX_SQLITE.replace(
              "crate::federation::door_x::plan_family(family).await", "store_family(family).await")},
-         "src/store/postgres.rs::put_family does not call `plan_family(`"),
+         "src/store/sqlite.rs::put_family does not call `plan_family(`"),
         ("a backend override of a defaulted door is read, not the default",
          {"src/store/sqlite.rs": FIX_SQLITE.replace(
              "    async fn put_local_note",
@@ -1437,8 +1432,7 @@ def _self_test() -> int:
          "is `composite` but still calls an earlier-form verifier (verify_hybrid_via_directory)"),
         ("a second door trait (BlobStorage) is inventoried: an object door with no row is red",
          {"src/federation/blobs.rs": FIX_BLOBS,
-          "src/store/sqlite.rs": FIX_SQLITE + FIX_BLOBS_IMPL,
-          "src/store/postgres.rs": (FIX_SQLITE + FIX_BLOBS_IMPL).replace("SqliteBackend", "PostgresBackend")},
+          "src/store/sqlite.rs": FIX_SQLITE + FIX_BLOBS_IMPL},
          "UNCLASSIFIED trait door `put_claim`"),
         ("a node-local door without the producer rule is red",
          {"src/server/mod.rs": FIX_SERVER.replace(

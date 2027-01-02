@@ -6,10 +6,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::claims::config_value;
 use ciris_persist::ask::counters::counters;
@@ -123,11 +119,6 @@ fn a_second_read_runs_no_new_proof() {
                 .expect("runtime")
                 .block_on(async {
                     body("sqlite::memory:").await;
-                    #[cfg(feature = "postgres")]
-                    if let Some((dsn, base, name)) = fresh_pg::fresh_pg().await {
-                        body(&dsn).await;
-                        fresh_pg::drop_pg(&base, &name).await;
-                    }
                 });
         })
         .expect("thread")

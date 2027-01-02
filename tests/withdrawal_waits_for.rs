@@ -274,8 +274,8 @@ async fn an_agents_owner(dsn: &str) {
         let at = chrono::Utc::now();
         let cut = match w.store.backend() {
             BackendDispatch::Sqlite(b) => cut_if_withdrawn(b.as_ref(), &w.id, "n", at).await,
-            #[cfg(feature = "postgres")]
-            BackendDispatch::Postgres(b) => cut_if_withdrawn(b.as_ref(), &w.id, "n", at).await,
+            #[cfg(feature = "ceg")]
+            BackendDispatch::Ceg(b) => cut_if_withdrawn(b.as_ref(), &w.id, "n", at).await,
         }
         .expect("the cut is read");
         println!("gap {gap}: {cut:?}");
@@ -355,21 +355,17 @@ async fn the_owners_second_device(dsn: &str) {
 
 both!(
     sqlite_a_subjects_other_device_can_make_the_answer_wait,
-    postgres_a_subjects_other_device_can_make_the_answer_wait,
     a_subjects_other_device
 );
 both!(
     sqlite_an_agents_owner_can_make_the_answer_wait,
-    postgres_an_agents_owner_can_make_the_answer_wait,
     an_agents_owner
 );
 both!(
     sqlite_a_stranger_holds_up_no_agents_row,
-    postgres_a_stranger_holds_up_no_agents_row,
     a_stranger_holds_up_no_agents_row
 );
 both!(
     sqlite_an_owners_second_device_ends_a_binding,
-    postgres_an_owners_second_device_ends_a_binding,
     the_owners_second_device
 );

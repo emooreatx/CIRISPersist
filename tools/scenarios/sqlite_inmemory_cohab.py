@@ -2,8 +2,6 @@
 
 Reproduces CIRISPersist#156 — persist v3.12.x + edge v1.1.7 hangs on
 linux × sqlite at the `init_edge_runtime` / first `send` boundary.
-Postgres-backed Engine constructions don't hit this race (the extra ms
-of socket/pool setup absorbs the timing window).
 
 Designed to be driven by tools/race_repro.py with --migration-timing-log
 so the per-run migration-apply latency can be correlated with the
@@ -18,7 +16,7 @@ Phase stamps go to stderr so a hang can be localized to a step:
   post_engine → post_register_key → post_init_edge_runtime →
   post_send_durable
 
-Expects: no postgres. Pure sqlite::memory: + edge.
+Expects: pure sqlite::memory: + edge.
 """
 import json
 import os

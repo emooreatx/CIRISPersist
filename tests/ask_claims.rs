@@ -365,16 +365,6 @@ async fn sqlite_live_config_is_the_crates_claim() {
     config_body("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_live_config_is_the_crates_claim() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    config_body(&dsn).await;
-}
-
 // ------------------------------------------- a person's second device
 
 /// `owner`'s second device, seated on `e` by the owner's own occurrence row.
@@ -589,16 +579,6 @@ async fn sqlite_a_persons_other_device_replaces_and_withdraws_its_settings() {
     config_devices_body("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_persons_other_device_replaces_and_withdraws_its_settings() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    config_devices_body(&dsn).await;
-}
-
 /// The owner's settings, in each device's OWN key's name: a second live device
 /// of the person counts as the person; a device the person removed, and a
 /// stranger's key that only claims the person, do not.
@@ -725,16 +705,6 @@ async fn config_own_key_body(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_second_devices_own_key_row_is_the_persons_a_removed_or_stranger_key_is_not() {
     config_own_key_body("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_second_devices_own_key_row_is_the_persons_a_removed_or_stranger_key_is_not() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    config_own_key_body(&dsn).await;
 }
 
 /// A config row about the node by a key that is neither the node nor its
@@ -947,29 +917,9 @@ async fn sqlite_a_former_owners_config_row_is_not_waited_on() {
     config_former_owner_body("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_former_owners_config_row_is_not_waited_on() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    config_former_owner_body(&dsn).await;
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_config_row_by_a_key_without_standing_is_not_waited_on() {
     config_filter_body("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_config_row_by_a_key_without_standing_is_not_waited_on() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    config_filter_body(&dsn).await;
 }
 
 // -------------------------------------------------------------------- files
@@ -1153,16 +1103,6 @@ async fn files_body(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_file_heads_follow_the_revision_chain() {
     files_body("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_file_heads_follow_the_revision_chain() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    files_body(&dsn).await;
 }
 
 // ------------------------------------------------------------------ consent
@@ -1377,16 +1317,6 @@ async fn sqlite_a_federation_grant_moves_rows_once_both_nodes_are_announced() {
     federation_body("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_federation_grant_moves_rows_once_both_nodes_are_announced() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    federation_body(&dsn).await;
-}
-
 /// A key's own `key:revocation` naming its last trusted rows
 /// (`refs.trusted_through`), at `at`. `bound`: `revoked_after`, the instant
 /// before which the key's rows in the revocation's past keep their voice;
@@ -1569,29 +1499,9 @@ async fn sqlite_a_revocation_keeps_its_past_and_the_owner_withdraws() {
     revocation_body("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_revocation_keeps_its_past_and_the_owner_withdraws() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    revocation_body(&dsn).await;
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_consent_coverage_is_the_crates() {
     consent_body("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_consent_coverage_is_the_crates() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    consent_body(&dsn).await;
 }
 
 // ------------------------------------------------- a node's refusals of peers
@@ -1602,7 +1512,17 @@ async fn postgres_consent_coverage_is_the_crates() {
 /// node's row and the node its owner's, and the refused signer is the peer,
 /// a device of theirs or a node they own.
 async fn refusals_body(dsn: &str) {
-    let ps = people(dsn, 4).await;
+    // In parts, each boxed: one function of all of them filled the stack of a
+    // test thread by itself.
+    let ps = Box::pin(people(dsn, 4)).await;
+    let r2 = Box::pin(the_nodes_own_refusals(&ps)).await;
+    let owner = Box::pin(the_owners_refusals(&ps, &r2, dsn)).await;
+    Box::pin(who_a_refused_signer_is(&ps, &owner, dsn)).await;
+}
+
+/// Two refusals of `b` by the node, one withdrawn: the other, still standing,
+/// is returned.
+async fn the_nodes_own_refusals(ps: &[Person]) -> Vec<u8> {
     let (node, b, c, stranger) = (&ps[0], &ps[1], &ps[2], &ps[3]);
     let e = &node.engine;
     let dir = e.federation_directory();
@@ -1688,6 +1608,29 @@ async fn refusals_body(dsn: &str) {
             "the stranger's row is read and not counted: {all:?}"
         );
     }
+    r2
+}
+
+/// The owner's own refusal, and who withdraws whose. Nothing stands after it.
+async fn the_owners_refusals(ps: &[Person], r2: &[u8], dsn: &str) -> Person {
+    let (node, b, c) = (&ps[0], &ps[1], &ps[2]);
+    let e = &node.engine;
+    let dir = e.federation_directory();
+    let n = node.pen.iss.clone();
+    let at = |who: &Person| {
+        let (dir, n, k) = (dir.clone(), n.clone(), who.pen.iss.clone());
+        async move { refused_at(dir.as_ref(), &n, &k).await.expect("refused_at") }
+    };
+    let list = || {
+        let (dir, n) = (dir.clone(), n.clone());
+        async move { refused_list(dir.as_ref(), &n).await.expect("list") }
+    };
+    let refusal = |peer: &Person, head: Option<&RowId>, at: u64| RefusedPeer {
+        node: &node.pen.iss,
+        peer: Box::leak(peer.pen.iss.clone().into_boxed_str()),
+        head: head.map(|h| Box::leak(Box::new(h.0)) as &[u8; 32]),
+        asserted_at_ms: at,
+    };
 
     // The node's owner refuses c, standing on its binding.
     let owner = person(dsn).await;
@@ -1711,7 +1654,7 @@ async fn refusals_body(dsn: &str) {
     // The owner withdraws the refusal its node signed: b is taken again.
     let w2 = sign(
         &owner,
-        &claim_withdraw(&owner.pen, &r2, Some(&binding.0), 5000).unwrap(),
+        &claim_withdraw(&owner.pen, r2, Some(&binding.0), 5000).unwrap(),
     )
     .await;
     put(e, &w2).await;
@@ -1730,13 +1673,32 @@ async fn refusals_body(dsn: &str) {
         "nothing stands: {:?}",
         list().await
     );
+    owner
+}
+
+/// A device of the refused person, and a node they own.
+async fn who_a_refused_signer_is(ps: &[Person], owner: &Person, dsn: &str) {
+    let (node, c) = (&ps[0], &ps[2]);
+    let e = &node.engine;
+    let dir = e.federation_directory();
+    let n = node.pen.iss.clone();
+    let at = |who: &Person| {
+        let (dir, n, k) = (dir.clone(), n.clone(), who.pen.iss.clone());
+        async move { refused_at(dir.as_ref(), &n, &k).await.expect("refused_at") }
+    };
+    let refusal = |peer: &Person, head: Option<&RowId>, at: u64| RefusedPeer {
+        node: &node.pen.iss,
+        peer: Box::leak(peer.pen.iss.clone().into_boxed_str()),
+        head: head.map(|h| Box::leak(Box::new(h.0)) as &[u8; 32]),
+        asserted_at_ms: at,
+    };
 
     // The refused signer is the peer, a device of theirs, or a node they
     // own. The node refuses its own owner's person: the owner's second
     // device and a node the owner owns are refused with it.
     let r4 = sign(
         node,
-        &refuse_peer(&node.pen, &refusal(&owner, None, 7000)).unwrap(),
+        &refuse_peer(&node.pen, &refusal(owner, None, 7000)).unwrap(),
     )
     .await;
     let r4_id = put(e, &r4).await;
@@ -1744,12 +1706,12 @@ async fn refusals_body(dsn: &str) {
         peer: owner.pen.iss.clone(),
         rows: vec![r4_id],
     };
-    assert_eq!(at(&owner).await, refused_owner);
-    let dev = second_device(e, &owner, dsn).await;
+    assert_eq!(at(owner).await, refused_owner);
+    let dev = second_device(e, owner, dsn).await;
     assert_eq!(at(&dev).await, refused_owner, "a device of the peer");
     let other = person(dsn).await;
     put(e, &other.record).await;
-    bind(e, &owner, &other).await;
+    bind(e, owner, &other).await;
     assert_eq!(at(&other).await, refused_owner, "a node the peer owns");
     assert_eq!(at(c).await, RefusedAt::No, "and nobody else");
 }
@@ -1757,16 +1719,6 @@ async fn refusals_body(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_refusal_names_one_peer_and_ends_by_its_own_withdrawal() {
     refusals_body("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_refusal_names_one_peer_and_ends_by_its_own_withdrawal() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    refusals_body(&dsn).await;
 }
 
 // ------------------------------------------------------- the refusal door
@@ -1882,14 +1834,4 @@ async fn refusal_door_body(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_the_door_refuses_a_refused_peers_rows_but_what_it_needs() {
     refusal_door_body("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_the_door_refuses_a_refused_peers_rows_but_what_it_needs() {
-    let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    refusal_door_body(&dsn).await;
 }

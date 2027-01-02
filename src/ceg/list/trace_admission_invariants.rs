@@ -177,7 +177,7 @@ pub mod bodies {
 
 #[cfg(test)]
 mod run {
-    #[cfg(any(feature = "sqlite", feature = "postgres"))]
+    #[cfg(feature = "sqlite")]
     fn suffix() -> String {
         uuid::Uuid::new_v4().simple().to_string()
     }
@@ -187,20 +187,6 @@ mod run {
     async fn i148_sqlite() {
         use crate::store::Backend as _;
         let b = crate::store::sqlite::SqliteBackend::open_in_memory()
-            .await
-            .unwrap();
-        b.run_migrations().await.unwrap();
-        super::bodies::i148_admission_is_per_trace_and_filterable(&b, &suffix()).await
-    }
-
-    #[cfg(feature = "postgres")]
-    #[tokio::test]
-    async fn i148_postgres() {
-        use crate::store::Backend as _;
-        let Some(dsn) = crate::test_pg::empty_dsn() else {
-            return;
-        };
-        let b = crate::store::postgres::PostgresBackend::connect(&dsn)
             .await
             .unwrap();
         b.run_migrations().await.unwrap();
