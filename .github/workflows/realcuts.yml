@@ -1,0 +1,62 @@
+name: f2fs way round
+permissions: {contents: read}
+concurrency: {group: 'real-cuts-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  crate:
+    name: crate ${{ matrix.half }}
+    strategy: {fail-fast: false, matrix: {half: [A, B]}}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults: {run: {shell: bash, working-directory: ceg-store}}
+    env: {CARGO_INCREMENTAL: "0"}
+    steps:
+    - uses: actions/checkout@v5
+    - run: rustup toolchain install 1.97.0 --profile minimal --component clippy,rustfmt --no-self-update
+    - name: a volume that keeps a sync
+      run: |
+        truncate -s 12G /var/tmp/synced && mkfs.ext4 -q /var/tmp/synced && sudo mkdir -p /mnt/synced
+        sudo mount /var/tmp/synced /mnt/synced && sudo chmod 1777 /mnt/synced && echo TMPDIR=/mnt/synced >> "$GITHUB_ENV"
+    - name: on an overlay and in memory it works and says that it does not know
+      if: ${{ matrix.half == 'A' }}
+      working-directory: ceg-store/real-cuts
+      run: |
+        cargo build --release --locked 2>&1 | tail -1
+        mkdir -p /mnt/synced/o/{low,up,work,on} && sudo mount -t overlay overlay -o lowerdir=/mnt/synced/o/low,upperdir=/mnt/synced/o/up,workdir=/mnt/synced/o/work /mnt/synced/o/on && sudo chmod 777 /mnt/synced/o/on
+        for f in /mnt/synced /mnt/synced/o/on /dev/shm; do sudo ./target/release/real-cuts asked folder=$f commits=100 | tee one.txt | grep durability; done
+        grep -q NotKnown one.txt
+    - name: the price once more, and the index made again with a larger cache
+      if: ${{ !cancelled() && matrix.half == 'A' }}
+      working-directory: ceg-store/real-cuts
+      run: |
+        gcc -O2 -shared -fPIC -o nosync.so nosync.c -ldl; sudo apt-get install -qq f2fs-tools > /dev/null; sudo modprobe f2fs || sudo apt-get install -qq "linux-modules-extra-$(uname -r)" > /dev/null; sudo modprobe f2fs
+        sudo REAL_CUTS=./target/release/real-cuts ./price.sh /var/tmp 1500
+        for c in 8 64; do for r in 20000 200000; do ./target/release/real-cuts asked names=2 keys=7 rows=$r commits=1 again=1 cache=$c folder=/var/tmp; done; done
+    # a test file whose name begins with none of the seven words would run in neither half, and nobody would see it
+    - name: every test file is in one half
+      run: |
+        left=$(ls tests/*.rs | grep -Ev '^tests/(proof|store|log|index|sim|tool|check)_' || true)
+        if [ -n "$left" ]; then echo "in neither half: $left"; exit 1; fi
+    - name: test, half A
+      if: ${{ !cancelled() && matrix.half == 'A' }}
+      run: cargo test --locked --no-fail-fast --test 'proof_*' --test 'store_*' --test 'log_*'
+    - name: test, half B
+      if: ${{ !cancelled() && matrix.half == 'B' }}
+      run: cargo test --locked --no-fail-fast --lib --bins --test 'index_*' --test 'sim_*' --test 'tool_*' --test 'check_*'
+    # the six deliberate mistakes that the simulator must find; without the feature their files are empty
+    - name: the six mistakes
+      if: ${{ !cancelled() && matrix.half == 'B' }}
+      run: cargo test --locked --features mistakes --lib --test store_mistakes --test proof_mistakes
+    - name: fmt, and clippy in three ways
+      if: ${{ !cancelled() && matrix.half == 'B' }}
+      run: |
+        cargo fmt --check
+        cargo clippy --locked --all-targets -- -D warnings
+        cargo clippy --locked --all-targets --features mistakes -- -D warnings
+        cargo clippy --locked --lib --no-default-features -- -D warnings
+
+    - name: docs
+      if: ${{ !cancelled() && matrix.half == 'B' }}
+      run: RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps && cargo test --locked --doc
