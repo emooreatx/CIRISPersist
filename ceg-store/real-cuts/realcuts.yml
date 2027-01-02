@@ -1,0 +1,35 @@
+# Put this into .github/workflows to run it: README.md.
+name: power cuts under real file systems
+permissions: {contents: read}
+concurrency: {group: 'real-cuts-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  cuts:
+    name: ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: {group: [ext4, others, f2fs, f2fs-mended]}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - name: what it needs
+      run: ./prepare.sh
+    - name: cut, open, look
+      run: |
+        set +e
+        ./all.sh ${{ matrix.group }} | tee result-${{ matrix.group }}.txt; exit ${PIPESTATUS[0]}
+    - name: make what is kept readable
+      if: always()
+      run: '[ ! -d kept ] || { sudo chown -R "$USER" kept; ls -la kept; }'
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: ${{ matrix.group }}
+        path: |
+          ceg-store/real-cuts/result-*.txt
+          ceg-store/real-cuts/kept

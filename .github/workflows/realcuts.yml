@@ -1,0 +1,43 @@
+name: f2fs way round
+permissions: {contents: read}
+concurrency: {group: 'real-cuts-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  crate:
+    name: crate ${{ matrix.half }}
+    strategy: {fail-fast: false, matrix: {half: [A, B]}}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults: {run: {shell: bash, working-directory: ceg-store}}
+    env: {CARGO_INCREMENTAL: "0"}
+    steps:
+    - uses: actions/checkout@v5
+    - run: rustup toolchain install 1.97.0 --profile minimal --component clippy,rustfmt --no-self-update
+    # a test file whose name begins with none of the seven words would run in neither half, and nobody would see it
+    - name: every test file is in one half
+      run: |
+        left=$(ls tests/*.rs | grep -Ev '^tests/(proof|store|log|index|sim|tool|check)_' || true)
+        if [ -n "$left" ]; then echo "in neither half: $left"; exit 1; fi
+    - name: test, half A
+      if: ${{ !cancelled() && matrix.half == 'A' }}
+      run: cargo test --locked --no-fail-fast --test 'proof_*' --test 'store_*' --test 'log_*'
+    - name: test, half B
+      if: ${{ !cancelled() && matrix.half == 'B' }}
+      run: cargo test --locked --no-fail-fast --lib --bins --test 'index_*' --test 'sim_*' --test 'tool_*' --test 'check_*'
+    # the six deliberate mistakes that the simulator must find; without the feature their files are empty
+    - name: the six mistakes
+      if: ${{ !cancelled() && matrix.half == 'B' }}
+      run: cargo test --locked --features mistakes --lib --test store_mistakes --test proof_mistakes
+    - name: fmt, and clippy in three ways
+      if: ${{ !cancelled() && matrix.half == 'B' }}
+      run: |
+        cargo fmt --check
+        cargo clippy --locked --all-targets -- -D warnings
+        cargo clippy --locked --all-targets --features mistakes -- -D warnings
+        cargo clippy --locked --lib --no-default-features -- -D warnings
+
+    - name: docs
+      if: ${{ !cancelled() && matrix.half == 'B' }}
+      run: RUSTDOCFLAGS='-D warnings' cargo doc --locked --no-deps --features check && cargo test --locked --doc
