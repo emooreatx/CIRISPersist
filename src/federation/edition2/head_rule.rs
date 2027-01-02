@@ -233,6 +233,9 @@ pub const NAMES_HEAD_TABLE: &[(&str, Option<NamesHead>)] = &[
     ("objection:{state}", Some(ByPlacement)),
     ("observation:access_assumption", Some(ByPlacement)),
     ("observation:reachability", Some(ByPlacement)),
+    // Registered at rc24, after the commit above: the cell of the vendored family
+    // model. Asked by `ask::produce::result_observation`.
+    ("observation:result:{kind}", Some(ByPlacement)),
     (
         "ownership:{relation}:{target_kind}:{version}",
         Some(Standing),
@@ -744,7 +747,7 @@ where
 {
     let mut best: Option<RowId> = None;
     for r in dir.delegations_to(key).await? {
-        if crate::federation::admission::is_owner_binding_envelope(&r.attestation_envelope) {
+        if crate::federation::admission::binds_a_key_to_its_owner(&r.attestation_envelope) {
             continue;
         }
         let Some(id) = hex::decode(&r.attestation_id)

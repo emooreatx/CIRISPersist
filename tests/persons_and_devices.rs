@@ -475,8 +475,11 @@ const TABLE: &[(&str, &str, &str, &str, Class)] = &[
         "11",
         "B on two persons' lists, the act names one of them",
         "B",
-        // CC's ruling (b), 2026-12-17: a key on two persons' lists speaks for
-        // no one, for every act, whatever list the act names.
+        // CC's ruling (b) of 2026-12-17: a key on two persons' lists speaks for
+        // no one, whatever list the act names. In force for an act that names a
+        // person is CC's ruling of 2026-12-31 (CIRISConstitution#335), which is
+        // newer: that person's list alone is read. An acceptance is read so (`run`);
+        // a vote is not yet.
         "nobody's (CC ruling: a key on two lists speaks for no one)",
         Class::NoEffect,
     ),
@@ -975,6 +978,7 @@ async fn found(founders: &[&Person]) -> Result<Founded, Fail> {
         })
         .collect();
     let nonce = fresh();
+    let holder = [founders[0].pen.iss.as_str()];
     let f = setup(
         "found_room",
         found_room(
@@ -983,7 +987,7 @@ async fn found(founders: &[&Person]) -> Result<Founded, Fail> {
                 kind: GroupKind::Community,
                 name: "table",
                 founders: &fs,
-                duty_holders: &[],
+                duty_holders: &[("moderate", &holder)],
                 consensus_protocol: "majority",
                 founded_at_ms: 1_000,
                 nonce: &nonce,
@@ -1087,6 +1091,7 @@ async fn accept_scene(c: &Cast, plan: &Plan) -> Result<Scene, Fail> {
                     &prop_row.0,
                     None,
                     &rv(&s.voice),
+                    &[],
                     s.at,
                 ),
             )?
@@ -1122,6 +1127,7 @@ async fn accept_scene(c: &Cast, plan: &Plan) -> Result<Scene, Fail> {
                 group: &fo.group,
                 member: &c.a.pen.iss,
                 head: &fo.row.0,
+                further_heads: &[],
                 effective_at_ms: 7_000,
                 asserted_at_ms: 7_000,
                 voice: RoomVoice::Public,
@@ -1199,6 +1205,7 @@ async fn vote_scene(c: &Cast, plan: &Plan, votes: Votes) -> Result<Scene, Fail> 
                 group: &fo.group,
                 member: &c.x.pen.iss,
                 head: &fo.row.0,
+                further_heads: &[],
                 effective_at_ms: 5_500,
                 asserted_at_ms: 5_500,
                 // the row names the newest place of the device that signs it
@@ -1678,6 +1685,32 @@ async fn run(dsns: [&str; 3], backend: &'static str, acts: &[Act]) -> Report {
                         "stands: a vote is judged at the past of its own row",
                         Some(Class::Effect),
                     )
+                } else if act == Act::Accept && *a == "9a" {
+                    // Kernel 0.19, its change log: "A reading of a key's place on a
+                    // list leaves out that key's own ends, and no others". So B, on the
+                    // list again when it accepts, is linked to its person on a row that
+                    // does not name the new place (CC 2.6.1.7: "A device added today
+                    // can therefore sign a row written yesterday").
+                    (
+                        *a,
+                        *b,
+                        *c,
+                        "is the person's: B is on the list again when it accepts",
+                        Some(Class::Effect),
+                    )
+                } else if act == Act::Accept && *a == "11" {
+                    // CC's public ruling of 2026-12-31 (CIRISConstitution#335), in force in
+                    // place of the one of 2026-12-17 that the table quotes. Kernel 0.19.1,
+                    // `KEY_IN_ROOM.md` 2a, rule 1: "An act that names a person is
+                    // read by that person's list alone" (CC 2.6.1.7: "A statement's key
+                    // MUST be a key of its `iss`"). A vote is not read so yet.
+                    (
+                        *a,
+                        *b,
+                        *c,
+                        "is that person's, whose list alone is read",
+                        Some(Class::Effect),
+                    )
                 } else if act == Act::Accept && matches!(*a, "8b" | "9c") {
                     // page R3a: a seat it accepted stands whether or not
                     // the removal names it
@@ -1693,11 +1726,19 @@ async fn run(dsns: [&str; 3], backend: &'static str, acts: &[Act]) -> Report {
                 }
             })
             .collect();
+        // An acceptance names its person, whose list alone is read, as in row 11: CC's ruling of
+        // 2026-12-31 (CIRISConstitution#335) is in force for it, and not the one of 2026-12-17,
+        // by which a key on two lists speaks for no one.
+        let x1 = if act == Act::Accept {
+            "is the person's: it names them, and B is on their list (as row 11)"
+        } else {
+            "nobody's: B's own record founds a list of its own, so B is on two lists (CC ruling, as row 11)"
+        };
         plan_ids.push((
             "x1",
             "row 3, and B also has a record of its own (apart from the table)",
             "B",
-            "nobody's: B's own record founds a list of its own, so B is on two lists (CC ruling, as row 11)",
+            x1,
             None,
         ));
         plan_ids.push((
@@ -1778,10 +1819,12 @@ async fn run(dsns: [&str; 3], backend: &'static str, acts: &[Act]) -> Report {
                         cells += 1;
                     }
                     let (ok, expected) = if cell_id == "x1" {
-                        (
-                            got.class == Some(Class::NoEffect),
-                            format!("{words} ({:?})", Some(Class::NoEffect)),
-                        )
+                        let want = if act == Act::Accept {
+                            Class::Effect
+                        } else {
+                            Class::NoEffect
+                        };
+                        (got.class == Some(want), format!("{words} ({want:?})"))
                     } else if cell_id == "14" || is_extra {
                         let of = if is_extra { "3" } else { "14c" };
                         // the extras are read against row 3 of the same order
