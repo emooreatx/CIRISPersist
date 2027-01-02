@@ -234,6 +234,7 @@ async fn pair_with(dsn: &str, dsn_b: &str, general: BindingScope<'_>) -> Pair {
         &prop_row.0,
         None,
         &RoomVoice::Private(&head_b.0),
+        &[],
         1_300,
     )
     .expect("acceptance");
@@ -247,6 +248,7 @@ async fn pair_with(dsn: &str, dsn_b: &str, general: BindingScope<'_>) -> Pair {
             group: &group,
             member: &rb.pen.iss,
             head: &founding.0,
+            further_heads: &[],
             effective_at_ms: 1_400,
             asserted_at_ms: 1_400,
             voice: RoomVoice::Private(&head_a.0),
@@ -546,7 +548,8 @@ enum Rows {
     VoiceLeftFirst,
 }
 
-async fn body(dsn: &str, dsn_b: &str, which: Rows) {
+/// `as_itself`: the room key states its own name, and else its voice's.
+async fn body(dsn: &str, dsn_b: &str, which: Rows, as_itself: bool) {
     use ciris_persist::ask::produce::{counted_removal, takedown_notice, TakedownNotice};
     use ciris_persist::federation::steward_purge::{
         origin, selection_digest, PurgeExecution, PurgePlane, PurgeTombstone,
@@ -564,8 +567,14 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
             .expect("the room key's seating");
     }
     let holders: Vec<&str> = vec![w.ra.pen.iss.as_str()];
+    // A further room key signs for its voice, in the voice's name or under its own (CC 2.6.1.7;
+    // Kernel 0.19.1, `KEY_IN_ROOM.md` 2a, rule 1).
+    let pen = Pen {
+        kid: rk.pen.kid,
+        iss: if as_itself { &rk } else { &w.ra }.pen.iss.clone(),
+    };
     let nd = takedown_notice(
-        &rk.pen,
+        &pen,
         &TakedownNotice {
             legal_basis: "court_order",
             kind: GroupKind::Community,
@@ -574,7 +583,7 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
             content_row: &p.file.0,
             content_sha256: &p.sha,
             content_holders: &holders,
-            claimant: &rk.pen.iss,
+            claimant: &pen.iss,
             jurisdiction: "US",
             good_faith_statement: "in good faith",
             claim_text: "breaks the room's standards",
@@ -630,6 +639,7 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
                 group: &w.group,
                 member,
                 head: over,
+                further_heads: &[],
                 effective_at_ms: at,
                 asserted_at_ms: at,
                 // RA's voice at its current head: the add of rk moved it
@@ -671,6 +681,10 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
             if let Some(b) = node.sqlite_backend() {
                 return has(b.as_ref(), &[sha]).await.unwrap()[0];
             }
+            #[cfg(feature = "ceg")]
+            if let ciris_persist::BackendDispatch::Ceg(b) = node.backend() {
+                return has(b.as_ref(), &[sha]).await.unwrap()[0];
+            }
             #[cfg(feature = "postgres")]
             if let Some(b) = node.postgres_backend() {
                 return has(b.as_ref(), &[sha]).await.unwrap()[0];
@@ -688,6 +702,7 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
         &ciris_persist::ask::produce::ResignRefs::PrivateRoom {
             head: &w.widening.0,
             voice: &occ.0,
+            cites: &[],
             trusted_through: &[],
         },
         None,
@@ -749,12 +764,12 @@ async fn body(dsn: &str, dsn_b: &str, which: Rows) {
 }
 
 macro_rules! both {
-    ($name:ident, $which:expr) => {
+    ($name:ident, $which:expr, $as_itself:expr) => {
         mod $name {
             use super::*;
             #[test]
             fn sqlite() {
-                big(|| body("sqlite::memory:", "sqlite::memory:", $which));
+                big(|| body("sqlite::memory:", "sqlite::memory:", $which, $as_itself));
             }
             #[cfg(feature = "postgres")]
             #[test]
@@ -767,7 +782,7 @@ macro_rules! both {
                     let Some((dsn_b, base_b, name_b)) = fresh_pg::fresh_pg().await else {
                         return;
                     };
-                    body(&dsn, &dsn_b, $which).await;
+                    body(&dsn, &dsn_b, $which, $as_itself).await;
                     fresh_pg::drop_pg(&base, &name).await;
                     fresh_pg::drop_pg(&base_b, &name_b).await;
                 });
@@ -778,6 +793,21 @@ macro_rules! both {
 
 both!(
     a_missing_row_about_the_voice_holds_the_delete,
-    Rows::ArrivesLater
+    Rows::ArrivesLater,
+    false
 );
-both!(a_voice_that_left_deletes_nothing, Rows::VoiceLeftFirst);
+both!(
+    a_missing_row_holds_the_delete_of_a_key_under_its_own_name,
+    Rows::ArrivesLater,
+    true
+);
+both!(
+    a_voice_that_left_deletes_nothing,
+    Rows::VoiceLeftFirst,
+    false
+);
+both!(
+    a_key_under_its_own_name_of_a_voice_that_left_deletes_nothing,
+    Rows::VoiceLeftFirst,
+    true
+);
