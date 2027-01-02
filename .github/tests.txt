@@ -1,0 +1,2 @@
+--test agent_records --test ceg_shell
+binary(agent_records) | test(a_node_starts_though)
