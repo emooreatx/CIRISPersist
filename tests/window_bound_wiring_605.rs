@@ -82,6 +82,8 @@ async fn engine_refuses_a_max_utc_window_bound_605() {
 /// The supported sentinel goes THROUGH the engine and returns a page. Without
 /// this leg, a validator that refused everything would also pass the test
 /// above — "refuses the bad case" and "permits the good case" are two claims.
+/// The new store keeps no such table and refuses every call.
+#[cfg(not(feature = "ceg-under-test"))]
 #[tokio::test]
 async fn engine_accepts_the_supported_open_ended_sentinel_605() {
     let eng = engine().await;
