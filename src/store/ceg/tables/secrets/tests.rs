@@ -1036,7 +1036,8 @@ async fn there_is_an_active_key_all_the_time() {
 }
 
 /// The newest secret of a name is forgotten while it is asked for, and the one before it, each only while the other is there. So there is
-/// always an answer, and never none.
+/// always an answer, and never none. In front of both are places that have lost their records, so that a look takes long enough for a change to
+/// come into it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_one_before_it_is_found_while_the_newest_goes() {
     let ceg = Arc::new(CegBackend::open_in_memory().await.expect("a store"));
@@ -1048,11 +1049,24 @@ async fn the_one_before_it_is_found_while_the_newest_goes() {
     newer
         .set("secret_uuid", Uuid::new_v4().to_string().as_str())
         .set("created_at", filled_in(now() + chrono::Duration::days(1)));
+    let places: Result<(), SecretsError> = ceg
+        .store("a_loss", |store| {
+            let mut batch = Batch::default();
+            let at = now() + chrono::Duration::days(2);
+            for n in 0..200_u8 {
+                let at = down(in_order(&filled_in(at)).expect("a time"));
+                let place = [&of(OF_NAME, b"a")[..], &at, &up(0), &[n; 32]].concat();
+                batch.put(SECRETS.lists, place, vec![]);
+            }
+            Ok(batch.write(store)?)
+        })
+        .await;
+    places.expect("put");
     let look = |ceg: Arc<CegBackend>| async move {
         let found = ceg.retrieve_secret("a", me()).await.expect("a look");
         usize::from(found.as_deref() == Some("one"))
     };
-    one_of_two_is_always_seen(&SECRETS, (newer, older), look, ceg, 0, 4000).await;
+    one_of_two_is_always_seen(&SECRETS, (newer, older), look, ceg, 0, 1000).await;
 }
 
 /// Many ask for the content master of a new store at one time, and hear the same. Many order new keys at one time, and one order is
@@ -1946,6 +1960,70 @@ async fn a_store_that_cannot_be_read_is_not_said_to_be_without_a_key() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_1070_the_one_before_it_is_found_while_the_newest_goes() {
+    std::env::set_var("CIRIS_M", "107");
+    let ceg = Arc::new(CegBackend::open_in_memory().await.expect("a store"));
+    ceg.rotate_master_key(None, me()).await.expect("a key");
+    let stored = ceg.store_secret("a".into(), "one".into(), me()).await;
+    stored.expect("stored");
+    let older = held(&ceg, &SECRETS).await.remove(0);
+    let mut newer = older.clone();
+    newer
+        .set("secret_uuid", Uuid::new_v4().to_string().as_str())
+        .set("created_at", filled_in(now() + chrono::Duration::days(1)));
+    let places: Result<(), SecretsError> = ceg
+        .store("a_loss", |store| {
+            let mut batch = Batch::default();
+            let at = now() + chrono::Duration::days(2);
+            for n in 0..200_u8 {
+                let at = down(in_order(&filled_in(at)).expect("a time"));
+                let place = [&of(OF_NAME, b"a")[..], &at, &up(0), &[n; 32]].concat();
+                batch.put(SECRETS.lists, place, vec![]);
+            }
+            Ok(batch.write(store)?)
+        })
+        .await;
+    places.expect("put");
+    let look = |ceg: Arc<CegBackend>| async move {
+        let found = ceg.retrieve_secret("a", me()).await.expect("a look");
+        usize::from(found.as_deref() == Some("one"))
+    };
+    one_of_two_is_always_seen(&SECRETS, (newer, older), look, ceg, 0, 1000).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bad_1071_the_one_before_it_is_found_while_the_newest_goes() {
+    std::env::set_var("CIRIS_M", "107");
+    let ceg = Arc::new(CegBackend::open_in_memory().await.expect("a store"));
+    ceg.rotate_master_key(None, me()).await.expect("a key");
+    let stored = ceg.store_secret("a".into(), "one".into(), me()).await;
+    stored.expect("stored");
+    let older = held(&ceg, &SECRETS).await.remove(0);
+    let mut newer = older.clone();
+    newer
+        .set("secret_uuid", Uuid::new_v4().to_string().as_str())
+        .set("created_at", filled_in(now() + chrono::Duration::days(1)));
+    let places: Result<(), SecretsError> = ceg
+        .store("a_loss", |store| {
+            let mut batch = Batch::default();
+            let at = now() + chrono::Duration::days(2);
+            for n in 0..200_u8 {
+                let at = down(in_order(&filled_in(at)).expect("a time"));
+                let place = [&of(OF_NAME, b"a")[..], &at, &up(0), &[n; 32]].concat();
+                batch.put(SECRETS.lists, place, vec![]);
+            }
+            Ok(batch.write(store)?)
+        })
+        .await;
+    places.expect("put");
+    let look = |ceg: Arc<CegBackend>| async move {
+        let found = ceg.retrieve_secret("a", me()).await.expect("a look");
+        usize::from(found.as_deref() == Some("one"))
+    };
+    one_of_two_is_always_seen(&SECRETS, (newer, older), look, ceg, 0, 1000).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bad_106_the_statistics_are_of_one_moment() {
     std::env::set_var("CIRIS_M", "106");
     let ceg = Arc::new(CegBackend::open_in_memory().await.expect("a store"));
@@ -1978,9 +2056,22 @@ async fn bad_107_the_one_before_it_is_found_while_the_newest_goes() {
     newer
         .set("secret_uuid", Uuid::new_v4().to_string().as_str())
         .set("created_at", filled_in(now() + chrono::Duration::days(1)));
+    let places: Result<(), SecretsError> = ceg
+        .store("a_loss", |store| {
+            let mut batch = Batch::default();
+            let at = now() + chrono::Duration::days(2);
+            for n in 0..200_u8 {
+                let at = down(in_order(&filled_in(at)).expect("a time"));
+                let place = [&of(OF_NAME, b"a")[..], &at, &up(0), &[n; 32]].concat();
+                batch.put(SECRETS.lists, place, vec![]);
+            }
+            Ok(batch.write(store)?)
+        })
+        .await;
+    places.expect("put");
     let look = |ceg: Arc<CegBackend>| async move {
         let found = ceg.retrieve_secret("a", me()).await.expect("a look");
         usize::from(found.as_deref() == Some("one"))
     };
-    one_of_two_is_always_seen(&SECRETS, (newer, older), look, ceg, 0, 4000).await;
+    one_of_two_is_always_seen(&SECRETS, (newer, older), look, ceg, 0, 1000).await;
 }
