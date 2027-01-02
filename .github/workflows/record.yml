@@ -1,0 +1,41 @@
+name: records of a host
+on:
+  push:
+    branches: ['try/tables**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUST_MIN_STACK: "67108864"
+  CIRIS_PERSIST_CHECK_KEPT_SETS: "1"
+jobs:
+  named:
+    name: ${{ matrix.on }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { on: "the new store", without: " none" }
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update --component clippy
+      - uses: taiki-e/install-action@nextest
+      - name: record SQLite's answers
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"; F="${F/${{ matrix.without }}/}"
+          CIRIS_PERSIST_WRITE_ANSWERS=1 cargo nextest run --no-fail-fast --features "$F" $(sed -n 1p .github/tests.txt | sed 's/--no-capture//') -E "$(sed -n 2p .github/tests.txt)"
+          find tests/answers -type f | xargs ls -l
+          du -sk tests/answers/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: answers
+          path: tests/answers

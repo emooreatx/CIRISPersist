@@ -1,0 +1,2 @@
+--test tables_tasks --test answers_module
+test(by_chance) | binary(answers_module)
