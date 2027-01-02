@@ -1,0 +1,2 @@
+--lib --success-output=final
+test(what_the_reads_cost) | test(no_answer_without_looking_is_forgotten)
