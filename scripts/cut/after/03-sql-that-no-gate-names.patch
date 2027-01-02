@@ -1,0 +1,779 @@
+# Why the tool cannot do this: this code writes PostgreSQL text or names the Postgres dialect without any cfg, so the tool cannot see it.
+diff --git a/src/ask/authority_invariants.rs b/src/ask/authority_invariants.rs
+index 9738ce3..bfa488a 100644
+--- a/src/ask/authority_invariants.rs
++++ b/src/ask/authority_invariants.rs
+@@ -87,6 +87,5 @@ async fn the_lists_held_beside_the_row(dsn: &str) {
+ 
+ both!(
+     sqlite_the_lists_held_beside_the_row_answer,
+-    postgres_the_lists_held_beside_the_row_answer,
+     the_lists_held_beside_the_row
+ );
+diff --git a/src/engine/host_doors.rs b/src/engine/host_doors.rs
+index 023ef65..974d370 100644
+--- a/src/engine/host_doors.rs
++++ b/src/engine/host_doors.rs
+@@ -57,6 +57,8 @@ macro_rules! each {
+ 
+ /// A service of the Engine's backend as a value of its own type, with a private enum inside that no host can match on.
+ /// It can be cloned and handed to other threads.
++// The three services that use it sit behind their own features; a build with none of them leaves it unused.
++#[allow(unused_macros)]
+ macro_rules! handle {
+     ($(#[$words:meta])* $name:ident, $inside:ident, $sqlite:ty) => {
+         $(#[$words])*
+diff --git a/src/federation/admission.rs b/src/federation/admission.rs
+index f6e29a1..8bd4e85 100644
+--- a/src/federation/admission.rs
++++ b/src/federation/admission.rs
+@@ -3053,8 +3053,8 @@ pub fn check_instant_binding(
+             super::malformed_row::ENVELOPE_MEMBER_INVALID,
+             format!(
+                 "attestation {}: `{key}` = {} carries sub-microsecond precision, which \
+-                 postgres TIMESTAMPTZ cannot store — the same op sequence would be a strict order \
+-                 on sqlite/memory and a TIE on postgres. Truncate to microseconds at the producer \
++                 a microsecond store cannot keep — the same op sequence would be a strict order \
++                 on one store and a TIE on another. Truncate to microseconds at the producer \
+                  (CIRISPersist#598)",
+                 row.attestation_id,
+                 t.to_rfc3339(),
+@@ -5439,42 +5439,6 @@ pub fn sqlite_envelope_names_no_cohort_target(envelope_column: &str) -> String {
+     format!("({})", arms.join(" AND "))
+ }
+ 
+-/// v50.0.0 (CIRISPersist#919) — the Postgres twin of
+-/// [`sqlite_envelope_names_no_cohort_target`]: for every alias, the member is
+-/// absent, not a JSON string, or empty; and no pointer-shaped object at a
+-/// top-level member or an item of a top-level array carries a non-empty
+-/// owner slot (`jsonb_each` + `jsonb_array_elements`, the scan's two
+-/// positions exactly).
+-#[must_use]
+-pub fn postgres_envelope_names_no_cohort_target(envelope_column: &str) -> String {
+-    let mut arms: Vec<String> = COHORT_TARGET_ENVELOPE_FIELDS
+-        .iter()
+-        .map(|f| {
+-            format!(
+-                "(COALESCE(jsonb_typeof({envelope_column}::jsonb -> '{f}'), '') <> 'string' \
+-                 OR ({envelope_column}::jsonb ->> '{f}') = '')"
+-            )
+-        })
+-        .collect();
+-    arms.push(format!(
+-        "NOT EXISTS (SELECT 1 FROM jsonb_each(CASE WHEN jsonb_typeof({envelope_column}::jsonb) \
+-                                                  = 'object' \
+-                                             THEN {envelope_column}::jsonb \
+-                                             ELSE '{{}}'::jsonb END) top \
+-         CROSS JOIN LATERAL (SELECT top.value AS v \
+-                             UNION ALL \
+-                             SELECT item FROM jsonb_array_elements( \
+-                                 CASE WHEN jsonb_typeof(top.value) = 'array' \
+-                                      THEN top.value ELSE '[]'::jsonb END) item) ptr \
+-         WHERE jsonb_typeof(ptr.v) = 'object' \
+-           AND jsonb_typeof(ptr.v -> 'content_sha256') = 'string' \
+-           AND (ptr.v ->> 'content_sha256') ~ '^[0-9a-fA-F]{{64}}$' \
+-           AND jsonb_typeof(ptr.v -> 'community_key_id') = 'string' \
+-           AND (ptr.v ->> 'community_key_id') <> '')"
+-    ));
+-    format!("({})", arms.join(" AND "))
+-}
+-
+ /// v8.7.1 (CIRISPersist#233, CEG §5.6.8.9) — the `role` tag marking a
+ /// community/family member as a founder (the §5.6.8.9 open-vocab
+ /// `founder` value). Founders are always in the community authority set
+diff --git a/src/federation/attestation_query.rs b/src/federation/attestation_query.rs
+index ffe0605..5654d77 100644
+--- a/src/federation/attestation_query.rs
++++ b/src/federation/attestation_query.rs
+@@ -736,7 +736,6 @@ pub(crate) fn lifecycle_predicate(
+     let list = (first_placeholder..first_placeholder + hide.len())
+         .map(|n| match dialect {
+             Dialect::Sqlite => format!("?{n}"),
+-            Dialect::Postgres => format!("${n}"),
+         })
+         .collect::<Vec<_>>()
+         .join(",");
+@@ -762,12 +761,6 @@ pub(crate) fn lifecycle_predicate(
+             format!("json_extract(c.attestation_envelope, '$.{path}')"),
+             format!("+{outer}.attestation_id"),
+         ),
+-        Dialect::Postgres => (
+-            "cirislens.federation_attestations",
+-            "",
+-            format!("c.attestation_envelope::jsonb->>'{path}'"),
+-            format!("{outer}.attestation_id::text"),
+-        ),
+     };
+     // v61 (CIRISPersist#1157 / #1155, CC rc14 3.1.9.4) — **the convergent
+     // rank, read-time.** A distinct composer of the same type from the same
+@@ -788,17 +781,6 @@ pub(crate) fn lifecycle_predicate(
+                       AND r.attestation_id < {outer}.attestation_id))"
+             ),
+         ),
+-        Dialect::Postgres => (
+-            format!("r.attestation_envelope::jsonb->>'{path}'"),
+-            format!("{outer}.attestation_envelope::jsonb->>'{path}'"),
+-            format!("r.cohort_target IS NOT DISTINCT FROM {outer}.cohort_target"),
+-            format!(
+-                "(r.asserted_at > {outer}.asserted_at \
+-                  OR (r.asserted_at = {outer}.asserted_at \
+-                      AND r.attestation_id::text COLLATE \"C\" \
+-                          < {outer}.attestation_id::text COLLATE \"C\"))"
+-            ),
+-        ),
+     };
+     // v61.1.0 (CIRISPersist#1218 review M1, CC 2.4.1.1) — a stamped rule is
+     // the only non-producer authority the fold counts
+@@ -826,11 +808,6 @@ pub(crate) fn lifecycle_predicate(
+             format!("json_extract(c2.attestation_envelope, '$.{path}')"),
+             "+a.alias_attestation_id",
+         ),
+-        Dialect::Postgres => (
+-            "cirislens.federation_cosign_aliases",
+-            format!("c2.attestation_envelope::jsonb->>'{path}'"),
+-            "a.alias_attestation_id",
+-        ),
+     };
+     // v62.0.0 (v62 P8-fix14; lead ruling (a)) — **a restatement hides its
+     // prior.** An edition-2 widening restates the claim as a new row (no
+@@ -854,16 +831,9 @@ pub(crate) fn lifecycle_predicate(
+                 format!("{outer}.attestation_id"),
+                 " INDEXED BY federation_attestations_restatement",
+             ),
+-            Dialect::Postgres => (
+-                format!("cw.attestation_envelope::jsonb->>'{path}'"),
+-                "w.attestation_id::text".to_owned(),
+-                format!("{outer}.attestation_id::text"),
+-                "",
+-            ),
+         };
+         let w_attestation_id = match dialect {
+             Dialect::Sqlite => "w.attestation_id".to_owned(),
+-            Dialect::Postgres => "w.attestation_id::text".to_owned(),
+         };
+         format!(
+             " AND NOT EXISTS (SELECT 1 FROM {table} w{w_pin} \
+@@ -959,11 +929,6 @@ pub(crate) fn subject_withdraws_carved_out_sql(dialect: Dialect, t: &str) -> Str
+                WHERE json_extract(sc.value, '$.cosigned_at') IS NULL \
+                  AND json_extract(sc.value, '$.scrub_key_id') <> {t}.attesting_key_id)"
+         ),
+-        Dialect::Postgres => format!(
+-            "EXISTS (SELECT 1 FROM jsonb_array_elements({t}.additional_scrubs::jsonb) sc(v) \
+-               WHERE sc.v->>'cosigned_at' IS NULL \
+-                 AND sc.v->>'scrub_key_id' <> {t}.attesting_key_id)"
+-        ),
+     };
+     let own_plane: Vec<String> = super::group_plane::GroupPlaneFamily::ALL
+         .iter()
+@@ -986,9 +951,6 @@ pub(crate) fn subject_withdraws_carved_out_sql(dialect: Dialect, t: &str) -> Str
+ pub enum Dialect {
+     /// `?N` placeholders; TEXT `asserted_at` (RFC 3339, byte-ordered).
+     Sqlite,
+-    /// `$N` placeholders; `timestamptz` `asserted_at`, `uuid` ids compared
+-    /// as `text COLLATE "C"`.
+-    Postgres,
+ }
+ 
+ /// v61.1.0 — the `federation_attestations` columns the attestation row
+@@ -1001,24 +963,13 @@ pub(crate) const SQLITE_FA_COLUMNS: &str = "fa.attestation_id, fa.attesting_key_
+      fa.persist_row_hash, fa.subject_key_ids, fa.withdraws_admission_rule, fa.cohort_scope, \
+      fa.tier, fa.promoted_at, fa.additional_scrubs";
+ 
+-/// v61.1.0 — [`SQLITE_FA_COLUMNS`], postgres's spelling (the id as text, the
+-/// `NUMERIC` weight as `float8`).
+-pub(crate) const POSTGRES_FA_COLUMNS: &str = "fa.attestation_id::text AS attestation_id, \
+-     fa.attesting_key_id, fa.attested_key_id, fa.attestation_type, \
+-     fa.weight::float8 AS weight, fa.asserted_at, fa.expires_at, fa.attestation_envelope, \
+-     fa.original_content_hash, fa.scrub_signature_classical, fa.scrub_signature_pqc, \
+-     fa.scrub_key_id, fa.scrub_timestamp, fa.pqc_completed_at, fa.persist_row_hash, \
+-     fa.subject_key_ids, fa.withdraws_admission_rule, fa.cohort_scope, fa.tier, \
+-     fa.promoted_at, fa.additional_scrubs";
+-
+ impl Dialect {
+     /// The collation suffix a byte-ordered text comparison needs: none on
+-    /// sqlite (BINARY is its default), `COLLATE "C"` on postgres.
++    /// sqlite (BINARY is its default).
+     #[must_use]
+     pub(crate) const fn byte_collate(self) -> &'static str {
+         match self {
+             Dialect::Sqlite => "",
+-            Dialect::Postgres => " COLLATE \"C\"",
+         }
+     }
+ 
+@@ -1027,7 +978,6 @@ impl Dialect {
+     pub(crate) const fn row_type(self) -> super::row_type::SqlDialect {
+         match self {
+             Dialect::Sqlite => super::row_type::SqlDialect::Sqlite,
+-            Dialect::Postgres => super::row_type::SqlDialect::Postgres,
+         }
+     }
+ }
+@@ -1038,7 +988,6 @@ impl Dialect {
+ pub(crate) fn placeholder(dialect: Dialect, binds: &[Bind]) -> String {
+     match dialect {
+         Dialect::Sqlite => format!("?{}", binds.len()),
+-        Dialect::Postgres => format!("${}", binds.len()),
+     }
+ }
+ 
+@@ -1108,11 +1057,9 @@ pub fn render_sql(q: &AttestationQuery, dialect: Dialect, table: &str, columns:
+     let ph = |binds: &Vec<Bind>| placeholder(dialect, binds);
+     let dim = match dialect {
+         Dialect::Sqlite => "dimension",
+-        Dialect::Postgres => "dimension COLLATE \"C\"",
+     };
+     let id = match dialect {
+         Dialect::Sqlite => "attestation_id",
+-        Dialect::Postgres => "attestation_id::text COLLATE \"C\"",
+     };
+     // On sqlite a narrowed query must seek its narrow index; any term on a
+     // bare `asserted_at` (the order, the as-of bound, the cursor) is a range
+diff --git a/src/federation/edition2/store.rs b/src/federation/edition2/store.rs
+index 034a777..7a8724a 100644
+--- a/src/federation/edition2/store.rs
++++ b/src/federation/edition2/store.rs
+@@ -442,10 +442,6 @@ pub fn rows_authored_sqlite(
+ pub const ROWS_AUTHORED_SQLITE: &str =
+     "SELECT DISTINCT row_id FROM ceg_statements WHERE family = ?1 AND author = ?2";
+ 
+-/// The statement [`rows_authored_postgres`] runs (the plan witness reads it).
+-pub const ROWS_AUTHORED_POSTGRES: &str =
+-    "SELECT DISTINCT row_id FROM cirislens.ceg_statements WHERE family = $1 AND author = $2";
+-
+ /// The statement [`rows_of_key_sqlite`] runs (the plan witness reads it): one
+ /// ordered, bounded, covering-index search per side, merged.
+ pub const ROWS_OF_KEY_SQLITE: &str = "SELECT row_id FROM (\
+@@ -457,16 +453,6 @@ pub const ROWS_OF_KEY_SQLITE: &str = "SELECT row_id FROM (\
+      ORDER BY row_id LIMIT ?3) \
+      ORDER BY row_id LIMIT ?3";
+ 
+-/// The statement [`rows_of_key_postgres`] runs (the plan witness reads it).
+-pub const ROWS_OF_KEY_POSTGRES: &str = "SELECT row_id FROM (\
+-     SELECT DISTINCT row_id FROM cirislens.ceg_statements WHERE author = $1 AND row_id > $2 \
+-     ORDER BY row_id LIMIT $3) a \
+-     UNION \
+-     SELECT row_id FROM (\
+-     SELECT DISTINCT row_id FROM cirislens.ceg_statements WHERE sub = $1 AND row_id > $2 \
+-     ORDER BY row_id LIMIT $3) s \
+-     ORDER BY row_id LIMIT $3";
+-
+ /// sqlite: one page of the row ids `key` authored or is the subject of,
+ /// ascending, strictly after `after`, at most `limit`.
+ ///
+@@ -511,26 +497,11 @@ pub const ROWS_OPEN_OF_KEY_SQLITE: &str = "SELECT row_id FROM (\
+      ORDER BY row_id LIMIT ?3) \
+      ORDER BY row_id LIMIT ?3";
+ 
+-/// The statement [`rows_open_of_key_postgres`] runs.
+-pub const ROWS_OPEN_OF_KEY_POSTGRES: &str = "SELECT row_id FROM (\
+-     SELECT DISTINCT row_id FROM cirislens.ceg_statements WHERE author = $1 AND row_id > $2 \
+-     AND (placement IS NULL OR placement <> 'self') ORDER BY row_id LIMIT $3) a \
+-     UNION \
+-     SELECT row_id FROM (\
+-     SELECT DISTINCT row_id FROM cirislens.ceg_statements WHERE sub = $1 AND row_id > $2 \
+-     AND (placement IS NULL OR placement <> 'self') ORDER BY row_id LIMIT $3) s \
+-     ORDER BY row_id LIMIT $3";
+-
+ /// The statement [`rows_addressed_to_sqlite`] runs.
+ pub const ROWS_ADDRESSED_TO_SQLITE: &str = "SELECT DISTINCT row_id FROM ceg_statements \
+      INDEXED BY ceg_statements_recipient_row WHERE recipient = ?1 AND row_id > ?2 \
+      ORDER BY row_id LIMIT ?3";
+ 
+-/// The statement [`rows_addressed_to_postgres`] runs.
+-pub const ROWS_ADDRESSED_TO_POSTGRES: &str = "SELECT DISTINCT row_id FROM \
+-     cirislens.ceg_statements WHERE recipient = $1 AND row_id > $2 \
+-     ORDER BY row_id LIMIT $3";
+-
+ #[cfg(feature = "sqlite")]
+ fn page_ids_sqlite(
+     conn: &rusqlite::Connection,
+@@ -590,19 +561,11 @@ pub fn rows_addressed_to_sqlite(
+ pub const ROWS_OF_FAMILY_SQLITE: &str = "SELECT DISTINCT row_id FROM ceg_statements \
+      INDEXED BY ceg_statements_family_row WHERE family = ?1 ORDER BY row_id";
+ 
+-/// The statement [`rows_of_family_postgres`] runs.
+-pub const ROWS_OF_FAMILY_POSTGRES: &str = "SELECT DISTINCT row_id FROM \
+-     cirislens.ceg_statements WHERE family = $1 ORDER BY row_id";
+-
+ /// The statement [`rows_at_address_sqlite`] runs: the rows of the family at
+ /// the address, and the family's rows of unknown address (V306).
+ pub const ROWS_AT_ADDRESS_SQLITE: &str = "SELECT DISTINCT row_id FROM ceg_statements \
+      INDEXED BY ceg_statements_address_row WHERE address = ?2 AND family = ?1 ORDER BY row_id";
+ 
+-/// The statement [`rows_at_address_postgres`] runs.
+-pub const ROWS_AT_ADDRESS_POSTGRES: &str = "SELECT DISTINCT row_id FROM \
+-     cirislens.ceg_statements WHERE address = $2 AND family = $1 ORDER BY row_id";
+-
+ /// v63.4.0 — the address column of a row that has none: no address read asks
+ /// for it. `NULL` was read as "not known", and every such row of a family was
+ /// a candidate of every address read of it.
+@@ -778,11 +741,6 @@ pub const SUBS_OF_FAMILY_SQLITE: &str = "SELECT DISTINCT sub FROM ceg_statements
+      INDEXED BY ceg_statements_family_sub WHERE family = ?1 AND sub > ?2 \
+      ORDER BY sub LIMIT ?3";
+ 
+-/// The statement [`subs_of_family_postgres`] runs (byte order, as the index).
+-pub const SUBS_OF_FAMILY_POSTGRES: &str = "SELECT DISTINCT (sub COLLATE \"C\") AS sub FROM \
+-     cirislens.ceg_statements WHERE family = $1 AND (sub COLLATE \"C\") > $2 \
+-     ORDER BY sub LIMIT $3";
+-
+ /// v63.0.0 (V312) — sqlite: one page of the distinct `sub` of the rows of
+ /// `family`, ascending in byte order, strictly after `after` (`None`: from the
+ /// first), at most `limit`. By the `(family, sub)` index.
+diff --git a/src/federation/key_digest.rs b/src/federation/key_digest.rs
+index 5bf3fc6..aa01e17 100644
+--- a/src/federation/key_digest.rs
++++ b/src/federation/key_digest.rs
+@@ -110,13 +110,6 @@ pub fn register_sqlite_fn(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+     )
+ }
+ 
+-/// The postgres expression for the digest of a base64 pubkey column
+-/// (`sha256`/`decode`/`encode` are built in and immutable).
+-#[must_use]
+-pub fn postgres_sql_expr(pubkey_base64_col: &str) -> String {
+-    format!("encode(sha256(decode({pubkey_base64_col}, 'base64')), 'hex')")
+-}
+-
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+diff --git a/src/federation/key_plane.rs b/src/federation/key_plane.rs
+index b8e0d50..f794466 100644
+--- a/src/federation/key_plane.rs
++++ b/src/federation/key_plane.rs
+@@ -238,14 +238,6 @@ impl KeyPlaneHoldingsRead {
+                    AND w.content_hash > ?3 \
+                  ORDER BY w.content_hash LIMIT ?4"
+             }
+-            Dialect::Postgres => {
+-                "SELECT w.content_hash FROM cirislens.federation_attestations a \
+-                 JOIN cirislens.signed_wire_index w ON w.kind = $2 \
+-                  AND w.record_key = '{\"attestation_id\":\"' || a.attestation_id::text || '\"}' \
+-                 WHERE (a.dimension COLLATE \"C\") = $1 AND a.attestation_type = 'scores' \
+-                   AND w.content_hash > $3 \
+-                 ORDER BY w.content_hash LIMIT $4"
+-            }
+         };
+         Statement {
+             sql: sql.to_owned(),
+diff --git a/src/federation/row_type.rs b/src/federation/row_type.rs
+index 8c67409..24cd1a7 100644
+--- a/src/federation/row_type.rs
++++ b/src/federation/row_type.rs
+@@ -365,8 +365,6 @@ pub fn claim_token_of<'a>(
+ pub enum SqlDialect {
+     /// SQLite: carriers as `GLOB` (case-sensitive, whole-string).
+     Sqlite,
+-    /// PostgreSQL: carriers as an anchored `~` regular expression.
+-    Postgres,
+ }
+ 
+ // ── the report door ──────────────────────────────────────────────────
+diff --git a/src/retention/mod.rs b/src/retention/mod.rs
+index bc2cf0c..56856c0 100644
+--- a/src/retention/mod.rs
++++ b/src/retention/mod.rs
+@@ -465,16 +465,8 @@ pub(crate) fn plan_observation_prune(
+ #[cfg(feature = "sqlite")]
+ impl ObservationPrune {
+     /// The one statement, for `dialect`: binds `(cutoff, limit)` as
+-    /// `?1`/`$1`, `?2`/`$2`.
+-    ///
+-    /// Postgres bounds by `ctid` (one physical row identifier, the same SQL
+-    /// for both tables whatever their key shape; the first v38.4.0 shape
+-    /// reused a parenthesised composite key and postgres rejected it on
+-    /// every call) and RE-CHECKS the age and the keep predicate in the
+-    /// outer DELETE: between the sub-select's snapshot and the delete an
+-    /// announce can refresh `last_seen_at`, and without the re-check the
+-    /// delete would take a row that is no longer stale. Sqlite's statement
+-    /// runs under its one writer, so the sub-select is the whole check.
++    /// `?1`, `?2`. Sqlite's statement runs under its one writer, so the
++    /// sub-select is the whole check.
+     #[must_use]
+     pub(crate) fn render(&self, dialect: crate::federation::attestation_query::Dialect) -> String {
+         use crate::federation::attestation_query::Dialect;
+@@ -490,12 +482,6 @@ impl ObservationPrune {
+                     SELECT rowid FROM {name} WHERE last_seen_at < ?1{keep} \
+                      ORDER BY last_seen_at LIMIT ?2)"
+             ),
+-            Dialect::Postgres => format!(
+-                "DELETE FROM cirislens.{name} WHERE ctid IN ( \
+-                    SELECT ctid FROM cirislens.{name} WHERE last_seen_at < $1{keep} \
+-                     ORDER BY last_seen_at LIMIT $2) \
+-                 AND last_seen_at < $1{keep}"
+-            ),
+         }
+     }
+ }
+diff --git a/src/scope/sql.rs b/src/scope/sql.rs
+index 6d59fb2..dc91f0c 100644
+--- a/src/scope/sql.rs
++++ b/src/scope/sql.rs
+@@ -46,8 +46,6 @@ use super::caller::CallerScope;
+ /// when calling this helper.
+ #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+ pub enum BackendKind {
+-    /// Postgres dialect (`$n` placeholders, `= ANY($n)` array membership).
+-    Postgres,
+     /// SQLite dialect (`?` placeholders, `IN (?,?,…)` membership).
+     Sqlite,
+ }
+@@ -275,17 +273,9 @@ pub fn cohort_scope_sql_predicate_full(
+                         .rsplit_once('.')
+                         .map_or(String::new(), |(q, _)| format!("{q}."));
+                     let subjects = match backend {
+-                        BackendKind::Postgres => "cirislens.attestation_subjects",
+                         BackendKind::Sqlite => "attestation_subjects",
+                     };
+                     let keys = match backend {
+-                        BackendKind::Postgres => {
+-                            let ph = placeholder(backend, &mut next);
+-                            params.push(ScopeParam::KeyList(
+-                                admission.self_key_ids.iter().cloned().collect(),
+-                            ));
+-                            format!("= ANY({ph})")
+-                        }
+                         BackendKind::Sqlite => {
+                             let phs: Vec<String> = admission
+                                 .self_key_ids
+@@ -319,15 +309,10 @@ pub fn cohort_scope_sql_predicate_full(
+     }
+ }
+ 
+-/// Emit a `$n` (Postgres) or `?` (SQLite) placeholder, advancing the
+-/// Postgres counter.
+-fn placeholder(backend: BackendKind, next: &mut usize) -> String {
++/// Emit a `?` (SQLite) placeholder. The counter is kept for the callers
++/// that thread it; SQLite's placeholders do not count.
++fn placeholder(backend: BackendKind, _next: &mut usize) -> String {
+     match backend {
+-        BackendKind::Postgres => {
+-            let s = format!("${next}");
+-            *next += 1;
+-            s
+-        }
+         BackendKind::Sqlite => "?".to_string(),
+     }
+ }
+@@ -366,13 +351,6 @@ fn target_membership_branch(
+     }
+ 
+     let membership = match backend {
+-        BackendKind::Postgres => {
+-            let ph = placeholder(backend, next); // single array param
+-            params.push(ScopeParam::KeyList(
+-                admission_keys.iter().cloned().collect(),
+-            ));
+-            format!("{target_col} = ANY({ph})")
+-        }
+         BackendKind::Sqlite => {
+             let mut phs = Vec::with_capacity(admission_keys.len());
+             for k in admission_keys {
+@@ -418,7 +396,8 @@ mod tests {
+ 
+     #[test]
+     fn unauthenticated_admits_only_broad_tiers_both_backends() {
+-        for backend in [BackendKind::Postgres, BackendKind::Sqlite] {
++        #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
++        for backend in [BackendKind::Sqlite] {
+             let (frag, params) = cohort_scope_sql_predicate(
+                 backend,
+                 "t.cohort_scope",
+@@ -437,30 +416,6 @@ mod tests {
+         }
+     }
+ 
+-    #[test]
+-    fn authenticated_singleton_postgres_self_target_eq_identity() {
+-        let (frag, params) = cohort_scope_sql_predicate(
+-            BackendKind::Postgres,
+-            "t.cohort_scope",
+-            "t.cohort_target_id",
+-            &auth_singleton(),
+-        );
+-        // broad tiers (no community — it's membership-gated now)
+-        assert!(frag.contains("t.cohort_scope IN ('species','biosphere','federation')"));
+-        // self: target == reader identity ($1). No join, no subquery.
+-        assert!(frag.contains("(t.cohort_scope = 'self' AND t.cohort_target_id = ANY($1))"));
+-        assert!(
+-            !frag.contains("EXISTS"),
+-            "target-membership uses no subquery"
+-        );
+-        assert!(!frag.contains("occurrence_key_id"), "no emitter join");
+-        // family + community constant-false (no admission sets)
+-        assert!(frag.contains("(t.cohort_scope = 'family' AND 1=0)"));
+-        assert!(frag.contains("(t.cohort_scope IN ('community','affiliations') AND 1=0)"));
+-        // only the identity param
+-        assert_eq!(params, vec![ScopeParam::KeyList(vec!["occ-1".to_string()])]);
+-    }
+-
+     #[test]
+     fn authenticated_singleton_sqlite_uses_question_placeholder() {
+         let (frag, params) = cohort_scope_sql_predicate(
+@@ -475,35 +430,6 @@ mod tests {
+         assert_eq!(params, vec![ScopeParam::Key("occ-1".to_string())]);
+     }
+ 
+-    #[test]
+-    fn authenticated_full_postgres_target_any_arrays() {
+-        let (frag, params) = cohort_scope_sql_predicate(
+-            BackendKind::Postgres,
+-            "t.cohort_scope",
+-            "t.cohort_target_id",
+-            &auth_full(),
+-        );
+-        // self: target ∈ {id-1, occ-1} via ANY($1) (v46.3.1)
+-        assert!(frag.contains("(t.cohort_scope = 'self' AND t.cohort_target_id = ANY($1))"));
+-        // family: target ∈ reader families via ANY($2)
+-        assert!(frag.contains("(t.cohort_scope = 'family' AND t.cohort_target_id = ANY($2))"));
+-        // community: target ∈ reader communities via ANY($3)
+-        assert!(frag.contains(
+-            "(t.cohort_scope IN ('community','affiliations') AND t.cohort_target_id = ANY($3))"
+-        ));
+-        assert!(!frag.contains("EXISTS"));
+-        assert!(!frag.contains("federation_families"), "no roster join");
+-        // params: identity, family-set, community-set (BTreeSet sorts F1<F2)
+-        assert_eq!(
+-            params,
+-            vec![
+-                ScopeParam::KeyList(vec!["id-1".to_string(), "occ-1".to_string()]),
+-                ScopeParam::KeyList(vec!["F1".to_string(), "F2".to_string()]),
+-                ScopeParam::KeyList(vec!["C1".to_string()]),
+-            ]
+-        );
+-    }
+-
+     #[test]
+     fn authenticated_full_sqlite_expands_in_lists() {
+         let (frag, params) = cohort_scope_sql_predicate(
+@@ -532,18 +458,12 @@ mod tests {
+ 
+     #[test]
+     fn with_dimension_keeps_sensitive_leaves_node_only_both_backends() {
+-        for (backend, expect_occ, expect_dim) in [
+-            (
+-                BackendKind::Postgres,
+-                "= $2",
+-                "substr(t.dimension, 1, 17) = 'config:admission:'",
+-            ),
+-            (
+-                BackendKind::Sqlite,
+-                "= ?",
+-                "substr(t.dimension, 1, 17) = 'config:admission:'",
+-            ),
+-        ] {
++        #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
++        for (backend, expect_occ, expect_dim) in [(
++            BackendKind::Sqlite,
++            "= ?",
++            "substr(t.dimension, 1, 17) = 'config:admission:'",
++        )] {
+             let (frag, params) = cohort_scope_sql_predicate_with_dimension(
+                 backend,
+                 "t.cohort_scope",
+@@ -587,14 +507,6 @@ mod tests {
+ 
+     #[test]
+     fn local_tier_rows_are_their_producers_alone() {
+-        let (frag, params) = local_tier_sql_predicate(
+-            BackendKind::Postgres,
+-            "tier",
+-            "attesting_key_id",
+-            &auth_singleton(),
+-        );
+-        assert_eq!(frag, "(tier <> 'local' OR attesting_key_id = $1)");
+-        assert_eq!(params, vec![ScopeParam::Key("occ-1".to_string())]);
+         let (frag, params) = local_tier_sql_predicate(
+             BackendKind::Sqlite,
+             "tier",
+@@ -624,7 +536,8 @@ mod tests {
+     /// sensitive leaves to the collective again.
+     #[test]
+     fn every_attestation_door_composes_the_dimension_aware_predicate() {
+-        for file in ["src/store/sqlite.rs", "src/store/postgres.rs"] {
++        #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
++        for file in ["src/store/sqlite.rs"] {
+             let src =
+                 std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/").to_owned() + file)
+                     .unwrap();
+@@ -664,16 +577,16 @@ mod tests {
+     #[test]
+     fn community_row_targeted_elsewhere_is_not_admitted() {
+         let (frag, _) = cohort_scope_sql_predicate(
+-            BackendKind::Postgres,
++            BackendKind::Sqlite,
+             "t.cohort_scope",
+             "t.cohort_target_id",
+             &auth_full(), // admitted community = {C1}
+         );
+-        // The only community admission is target ∈ ANY($3) where $3 = [C1].
++        // The only community admission is target IN (?) where ? = C1.
+         // A row with cohort_target_id = 'C2' fails that membership — there
+         // is no emitter-shared-cohort path that could admit it.
+         assert!(frag.contains(
+-            "(t.cohort_scope IN ('community','affiliations') AND t.cohort_target_id = ANY($3))"
++            "(t.cohort_scope IN ('community','affiliations') AND t.cohort_target_id IN (?))"
+         ));
+         assert!(
+             !frag.contains("members"),
+@@ -684,7 +597,8 @@ mod tests {
+     #[test]
+     fn fragment_is_parenthesized_for_and_composition() {
+         for scope in [unauth(), auth_singleton(), auth_full()] {
+-            for backend in [BackendKind::Postgres, BackendKind::Sqlite] {
++            #[allow(clippy::single_element_loop)] // one entry is left; the loop stays for the next
++            for backend in [BackendKind::Sqlite] {
+                 let (frag, _) = cohort_scope_sql_predicate(
+                     backend,
+                     "t.cohort_scope",
+diff --git a/src/secrets/sqlite.rs b/src/secrets/sqlite.rs
+index 3eb3c27..246a6c9 100644
+--- a/src/secrets/sqlite.rs
++++ b/src/secrets/sqlite.rs
+@@ -835,7 +835,7 @@ impl SecretsService for SqliteSecretsBackend {
+         _ctx: DecapsulationContext,
+     ) -> Result<serde_json::Value, SecretsError> {
+         Err(SecretsError::Internal(
+-            "v0.9.3 SQLite: pipeline orchestration deferred to v0.9.x.y; matches postgres.rs v0.6.1-α5 stub behavior".into(),
++            "v0.9.3 SQLite: pipeline orchestration deferred to v0.9.x.y".into(),
+         ))
+     }
+ 
+diff --git a/src/store/ceg/under_test.rs b/src/store/ceg/under_test.rs
+index 65673fb..6ecb920 100644
+--- a/src/store/ceg/under_test.rs
++++ b/src/store/ceg/under_test.rs
+@@ -40,7 +40,7 @@ mod tests {
+             ("sqlite:////a/b.db", "ceg:///a/b.db.ceg"),
+             ("sqlite://b.db", "ceg://b.db.ceg"),
+             ("ceg://b", "ceg://b"),
+-            ("postgres://h/d", "postgres://h/d"),
++            ("other://h/d", "other://h/d"),
+             ("nothing", "nothing"),
+         ] {
+             assert_eq!(address(wrote), opens, "{wrote}");
+diff --git a/src/store/edition_upgrade.rs b/src/store/edition_upgrade.rs
+index 83a1509..9783f51 100644
+--- a/src/store/edition_upgrade.rs
++++ b/src/store/edition_upgrade.rs
+@@ -160,8 +160,6 @@ pub struct HoldPlane {
+     pub name: &'static str,
+     /// SQLite table, column, predicate.
+     pub sqlite: (&'static str, &'static str, &'static str),
+-    /// PostgreSQL schema, table, column, predicate.
+-    pub postgres: (&'static str, &'static str, &'static str, &'static str),
+ }
+ 
+ /// The closed set of hold planes.
+@@ -173,12 +171,6 @@ pub const LEGAL_HOLD_PLANES: &[HoldPlane] = &[
+             "kind",
+             "substr(kind, 1, 10) = 'legal_hold'",
+         ),
+-        postgres: (
+-            "cirislens",
+-            "hard_case_events",
+-            "kind",
+-            "left(kind, 10) = 'legal_hold'",
+-        ),
+     },
+     HoldPlane {
+         name: "attestation:hard_case:legal_hold",
+@@ -187,12 +179,6 @@ pub const LEGAL_HOLD_PLANES: &[HoldPlane] = &[
+             "dimension",
+             "substr(dimension, 1, 20) = 'hard_case:legal_hold'",
+         ),
+-        postgres: (
+-            "cirislens",
+-            "attestation_subjects",
+-            "dimension",
+-            "left(dimension, 20) = 'hard_case:legal_hold'",
+-        ),
+     },
+     HoldPlane {
+         name: "community:legal_hold",
+@@ -201,12 +187,6 @@ pub const LEGAL_HOLD_PLANES: &[HoldPlane] = &[
+             "policy_blob",
+             "instr(policy_blob, '\"legal_hold\"') > 0",
+         ),
+-        postgres: (
+-            "cirislens",
+-            "federation_communities",
+-            "policy_blob",
+-            "strpos(policy_blob::text, '\"legal_hold\"') > 0",
+-        ),
+     },
+     HoldPlane {
+         name: "takedown:counter_noticed",
+@@ -215,23 +195,12 @@ pub const LEGAL_HOLD_PLANES: &[HoldPlane] = &[
+             "status",
+             "status = 'counter_noticed'",
+         ),
+-        postgres: (
+-            "cirisnode",
+-            "scheduled_takedown_actions",
+-            "status",
+-            "status = 'counter_noticed'",
+-        ),
+     },
+ ];
+ 
+-/// Edition 1's V001, as persist shipped it: `(name, sqlite checksum,
+-/// postgres checksum)`. A history that does not begin with it is not
+-/// persist's.
+-pub(crate) const EDITION_ONE_V001: (&str, u64, u64) = (
+-    "trace_events",
+-    2_252_041_362_105_431_945,
+-    14_517_195_475_708_850_296,
+-);
++/// Edition 1's V001, as persist shipped it: `(name, sqlite checksum)`. A
++/// history that does not begin with it is not persist's.
++pub(crate) const EDITION_ONE_V001: (&str, u64) = ("trace_events", 2_252_041_362_105_431_945);
+ 
+ /// The target of [`delete_earlier_store`].
+ #[derive(Debug, Clone, Copy)]
+diff --git a/src/trace_summary_contract.rs b/src/trace_summary_contract.rs
+index 0169873..a1faa9b 100644
+--- a/src/trace_summary_contract.rs
++++ b/src/trace_summary_contract.rs
+@@ -15,7 +15,7 @@
+ //! - [`TRACE_SUMMARY_EXTRACTION`] — the manifest of
+ //!   `(event_type, flat_path, alias, agg, min_tier)` tuples;
+ //! - both backends DERIVE their SELECT payload sections from it
+-//!   ([`sqlite_payload_select_fragment`] / [`postgres_payload_select_fragment`])
++//!   ([`sqlite_payload_select_fragment`])
+ //!   — the dialect differs (CASE WHEN vs FILTER, MIN/MAX-over-0/1 vs
+ //!   BOOL_AND/OR, dynamic typing vs `::casts`), the CONTRACT cannot;
+ //! - [`extraction_manifest_json`] + [`TRACE_SUMMARY_EXTRACTION_SHA256`]
+@@ -519,31 +519,6 @@ pub fn sqlite_payload_select_fragment(fields: &[ExtractionField]) -> String {
+         .join(", ")
+ }
+ 
+-/// Derive the Postgres payload-extraction SELECT fragment. Postgres
+-/// dialect: `FILTER (WHERE …)` gates, `payload->>`, real `BOOL_AND`/
+-/// `BOOL_OR` with `::bool`, `::float8`/`::int` casts.
+-pub fn postgres_payload_select_fragment(fields: &[ExtractionField]) -> String {
+-    fields
+-        .iter()
+-        .map(|f| {
+-            let expr = match f.agg {
+-                Agg::AvgF64 => format!("AVG((payload->>'{}')::float8)", f.flat_path),
+-                Agg::MaxText => format!("MAX(payload->>'{}')", f.flat_path),
+-                Agg::MaxInt => format!("MAX((payload->>'{}')::int)", f.flat_path),
+-                Agg::BoolAnd => format!("BOOL_AND((payload->>'{}')::bool)", f.flat_path),
+-                Agg::BoolOr => format!("BOOL_OR((payload->>'{}')::bool)", f.flat_path),
+-            };
+-            format!(
+-                "{expr} FILTER (WHERE event_type = '{et}'{gate}) AS {alias}",
+-                et = f.event_type,
+-                gate = tier_gate(f.min_tier),
+-                alias = f.alias,
+-            )
+-        })
+-        .collect::<Vec<_>>()
+-        .join(", ")
+-}
+-
+ /// The canonical manifest as JSON — the hashed representation and the
+ /// public API shape (served by CIRISServer beside `wire_vocabulary_sha256`;
+ /// asserted by the agent's emitter contract test).

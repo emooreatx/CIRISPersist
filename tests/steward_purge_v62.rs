@@ -22,6 +22,9 @@
 
 #![cfg(feature = "sqlite")]
 
+#[path = "common/lose_a_purge.rs"]
+mod lose_a_purge;
+
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
     file_row, found_room, further_voice, steward_purge_notice, ContentFacts, FileAddress, FileBody,
@@ -151,8 +154,8 @@ async fn holds(e: &Engine, sha: &[u8; 32]) -> bool {
     if let Some(b) = e.sqlite_backend() {
         return has(b.as_ref(), &[*sha]).await.unwrap()[0];
     }
-    #[cfg(feature = "postgres")]
-    if let Some(b) = e.postgres_backend() {
+    #[cfg(feature = "ceg")]
+    if let ciris_persist::BackendDispatch::Ceg(b) = e.backend() {
         return has(b.as_ref(), &[*sha]).await.unwrap()[0];
     }
     panic!("no backend")
@@ -442,79 +445,6 @@ async fn steward_purge_waits_on_sqlite() {
     scenario_waiting(sqlite_nodes()).await;
 }
 
-/// Fresh Postgres databases for one scenario; dropped after it.
-#[cfg(feature = "postgres")]
-async fn on_postgres<F, Fut>(
-    what: &str,
-    count: usize,
-    make: fn(Arc<LocalSigner>, String) -> F,
-    run: fn(NodeMaker) -> Fut,
-) where
-    F: std::future::Future<Output = Engine> + 'static,
-    Fut: std::future::Future<Output = ()> + 'static,
-{
-    let Some(base) = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok() else {
-        eprintln!("{what} skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let _g = SERIAL.lock().await;
-    let (admin, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect to the base test database");
-    tokio::spawn(conn);
-    let cut = base.rfind('/').expect("dsn has a database");
-    let mut names = Vec::new();
-    let mut dsns = Vec::new();
-    for _ in 0..count {
-        let name = format!("ciris_steward_{}", uuid::Uuid::new_v4().simple());
-        admin
-            .batch_execute(&format!(r#"CREATE DATABASE "{name}""#))
-            .await
-            .expect("create");
-        dsns.push(format!("{}/{name}", &base[..cut]));
-        names.push(name);
-    }
-    let dsns = Arc::new(dsns);
-    let made = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let nodes: NodeMaker = Box::new(move |seed| {
-        let dsns = dsns.clone();
-        let made = made.clone();
-        Box::pin(async move {
-            let i = made.fetch_add(1, Ordering::SeqCst);
-            make(signer(seed), dsns[i].clone()).await
-        })
-    });
-    let outcome = tokio::task::LocalSet::new()
-        .run_until(async move { tokio::task::spawn_local(run(nodes)).await })
-        .await;
-    for name in names {
-        let _ = admin
-            .batch_execute(&format!(r#"DROP DATABASE IF EXISTS "{name}" WITH (FORCE)"#))
-            .await;
-    }
-    if let Err(e) = outcome {
-        std::panic::resume_unwind(e.into_panic());
-    }
-}
-
-#[cfg(feature = "postgres")]
-async fn pg_node(s: Arc<LocalSigner>, dsn: String) -> Engine {
-    real_root();
-    Engine::with_signer(s, &dsn).await.expect("postgres node")
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn steward_purge_waits_on_postgres() {
-    on_postgres(
-        "steward_purge_waits_on_postgres",
-        1,
-        pg_node,
-        scenario_waiting,
-    )
-    .await;
-}
-
 // ------------------------------------------------------------------ the count (Kernel K44)
 
 /// The fixture ceremony's holders (seeds 1, 2, 3): pens and signatures by
@@ -626,6 +556,37 @@ async fn scenario_counted(nodes: NodeMaker) {
     assert_eq!(done.rows_dropped, 2);
     assert!(!holds(&node, &big_sha).await);
 
+    // The header cannot be read any more (CIRISPersist#1389): it is made again from the held notice as it was, but for
+    // whether the purge was done. The records are withheld all the while, and the sweep carries the purge out once more.
+    let header = async || dir.purge_execution(&rep.notice_id).await;
+    let listed = async || {
+        let all = dir.list_purge_executions_since(None, 9).await;
+        let all = all.expect("the list is read").into_iter();
+        all.map(|h| (h.notice_id, h.admitted_at))
+            .collect::<Vec<_>>()
+    };
+    let (done, served) = (header().await.unwrap().unwrap(), listed().await);
+    if lose_a_purge::damage_the_header(&node, &rep.notice_id).await {
+        assert_eq!(listed().await, served);
+        assert_eq!(
+            node.purge_withheld(&big_sha).await.unwrap(),
+            Some(rep.notice_id.clone())
+        );
+        let again = header().await.unwrap().unwrap();
+        let as_it_was = ciris_persist::federation::steward_purge::PurgeExecution {
+            executed_at: done.admitted_at,
+            origin: again.origin.clone(),
+            finalized_at: None,
+            ..done
+        };
+        assert_eq!(again, as_it_was);
+        node.takedown_sweep().await.expect("sweep");
+        assert!(header().await.unwrap().unwrap().finalized_at.is_some());
+        assert_eq!(listed().await, served);
+        let said = "CarriedOutAgain { finished: true }, AskAPeerForTheRows, steward_purge";
+        lose_a_purge::trouble_is(&node, &rep.notice_id, said).await;
+    }
+
     // (4) PINS TODAY'S DOOR ANSWER. The counted `reversed` ruling cannot be
     // admitted today: a second holder's voice on an AUTHORED reconsideration
     // is not in a role (`iss_not_in_role`). The step pins the door's answer
@@ -730,18 +691,6 @@ async fn steward_purge_unreadable_reversal_on_sqlite() {
     scenario_unreadable_reversal(test_genesis_sqlite()).await;
 }
 
-#[cfg(all(feature = "test-anchor", feature = "postgres"))]
-#[tokio::test(flavor = "multi_thread")]
-async fn steward_purge_unreadable_reversal_on_postgres() {
-    on_postgres(
-        "steward_purge_unreadable_reversal_on_postgres",
-        1,
-        pg_test_genesis,
-        scenario_unreadable_reversal,
-    )
-    .await;
-}
-
 /// The fixture genesis's custody evidence chains to the MOCK attestation root.
 #[cfg(feature = "test-anchor")]
 fn mock_root() {
@@ -768,24 +717,4 @@ fn test_genesis_sqlite() -> NodeMaker {
 async fn steward_purge_counted_on_sqlite() {
     let _g = SERIAL.lock().await;
     scenario_counted(test_genesis_sqlite()).await;
-}
-
-#[cfg(all(feature = "test-anchor", feature = "postgres"))]
-async fn pg_test_genesis(s: Arc<LocalSigner>, dsn: String) -> Engine {
-    mock_root();
-    Engine::with_signer_test_genesis(s, &dsn)
-        .await
-        .expect("postgres node")
-}
-
-#[cfg(all(feature = "test-anchor", feature = "postgres"))]
-#[tokio::test(flavor = "multi_thread")]
-async fn steward_purge_counted_on_postgres() {
-    on_postgres(
-        "steward_purge_counted_on_postgres",
-        1,
-        pg_test_genesis,
-        scenario_counted,
-    )
-    .await;
 }

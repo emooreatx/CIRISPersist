@@ -24,11 +24,8 @@
 //!
 //! SQLite runs in memory; Postgres runs on `CIRIS_PERSIST_TEST_PG_URL` and is
 //! skipped (printed) without it.
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 #![allow(dead_code)]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::audience::{may_receive, MayReceive};
@@ -599,7 +596,7 @@ fn tree_blob(version: &str) -> Vec<u8> {
 /// One node holding a build row and a file-tree row, neither blob held: the
 /// listing has both, the build row first, each with what its row states. A
 /// blob put through its own door takes its row off the list.
-async fn the_listing_covers_both_families(dsn: &str) {
+async fn the_listing_covers_both_families(dsn: &str) -> World {
     use ciris_persist::ask::blobs::TreePutOutcome;
     use ciris_persist::ask::produce::{file_manifest, FileManifest};
     let w = world(dsn).await;
@@ -788,6 +785,20 @@ async fn the_listing_covers_both_families(dsn: &str) {
         w.node.sign_manifest_receipt(&both[0]).await.unwrap(),
         ManifestReceipt::NoManifestRow
     );
+    w
+}
+
+/// Both listings answer while somebody else holds the blobs for a write: they look, and count no
+/// use (`BlobStorage::holds_blob`, CIRISPersist#1389).
+async fn the_listing_waits_for_no_writer(w: &World) {
+    let look = async {
+        assert_eq!(w.node.build_blobs_missing().await.expect("listing"), []);
+        let held = w.node.build_blobs_held().await.expect("listing");
+        assert_eq!(held.len(), 2);
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), look)
+        .await
+        .expect("a listing waited for a write that is not its own");
 }
 
 async fn stands(e: &Engine, row: &RowId) -> (bool, bool, String) {
@@ -1290,19 +1301,6 @@ fn sqlite_the_blob_gates_read_a_build_row() {
     });
 }
 
-#[cfg(feature = "postgres")]
-#[test]
-fn postgres_the_blob_gates_read_a_build_row() {
-    big(|| async {
-        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        gates_read_build_rows(&dsn, 0xE6).await;
-        fresh_pg::drop_pg(&base, &name).await;
-    });
-}
-
 #[cfg(feature = "sqlite")]
 #[test]
 fn sqlite_a_build_blob_moves_across_three_stores() {
@@ -1311,47 +1309,20 @@ fn sqlite_a_build_blob_moves_across_three_stores() {
     });
 }
 
-#[cfg(feature = "postgres")]
-#[test]
-fn postgres_a_build_blob_moves_across_three_stores() {
-    big(|| async {
-        let mut dbs: Vec<(String, String, String)> = Vec::new();
-        for _ in 0..3 {
-            let Some(db) = fresh_pg::fresh_pg().await else {
-                eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                // No database made so far is left behind.
-                for (_, base, name) in &dbs {
-                    fresh_pg::drop_pg(base, name).await;
-                }
-                return;
-            };
-            dbs.push(db);
-        }
-        three_stores(&dbs[0].0, &dbs[1].0, &dbs[2].0).await;
-        for (_, base, name) in &dbs {
-            fresh_pg::drop_pg(base, name).await;
-        }
-    });
-}
-
 #[cfg(feature = "sqlite")]
 #[test]
 fn sqlite_the_listing_covers_both_manifest_families() {
     big(|| async {
-        the_listing_covers_both_families("sqlite::memory:").await;
-    });
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-fn postgres_the_listing_covers_both_manifest_families() {
-    big(|| async {
-        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        the_listing_covers_both_families(&dsn).await;
-        fresh_pg::drop_pg(&base, &name).await;
+        let home = tempfile::tempdir().expect("a folder");
+        let path = home.path().join("listing.db");
+        let dsn = format!("sqlite:///{}", path.display());
+        let w = the_listing_covers_both_families(&dsn).await;
+        let other = rusqlite::Connection::open(&path).expect("another connection");
+        other
+            .busy_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").expect("the writer");
+        the_listing_waits_for_no_writer(&w).await;
     });
 }
 
@@ -1360,18 +1331,5 @@ fn postgres_the_listing_covers_both_manifest_families() {
 fn sqlite_a_blob_a_held_manifest_row_names_is_kept() {
     big(|| async {
         a_manifest_blob_is_kept("sqlite::memory:").await;
-    });
-}
-
-#[cfg(feature = "postgres")]
-#[test]
-fn postgres_a_blob_a_held_manifest_row_names_is_kept() {
-    big(|| async {
-        let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-            eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-            return;
-        };
-        a_manifest_blob_is_kept(&dsn).await;
-        fresh_pg::drop_pg(&base, &name).await;
     });
 }

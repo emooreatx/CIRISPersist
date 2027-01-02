@@ -170,17 +170,3 @@ async fn agent_identity_ref_resolves_a_held_named_key_sqlite() {
         "the thumbprint URI, not the name"
     );
 }
-
-#[cfg(feature = "postgres")]
-#[tokio::test]
-async fn agent_identity_ref_is_the_signing_keys_thumbprint_uri_postgres() {
-    use crate::store::Backend as _;
-    let Some(dsn) = crate::test_pg::empty_dsn() else {
-        return;
-    };
-    let b = crate::store::postgres::PostgresBackend::connect(&dsn)
-        .await
-        .unwrap();
-    b.run_migrations().await.unwrap();
-    body(&b, &uuid::Uuid::new_v4().simple().to_string()).await
-}

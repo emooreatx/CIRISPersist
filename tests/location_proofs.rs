@@ -7,10 +7,7 @@
 //! / `location_proofs_since` return it. A malformed cell is refused by the
 //! producer and, signed by hand, by the door. On sqlite, and on postgres when
 //! `CIRIS_PERSIST_TEST_PG_URL` is set.
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(feature = "sqlite")]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
@@ -302,20 +299,4 @@ async fn run(dsn: &str, seed: [u8; 32]) {
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_location_proof_lands_reads_back_and_a_malformed_one_is_refused() {
     run("sqlite::memory:", [0x5A; 32]).await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_location_proof_lands_reads_back_and_a_malformed_one_is_refused() {
-    // A database of this test's own: the since-a-cursor page reads every
-    // location proof after the cursor, so a proof another test lands in a
-    // shared database appears in it (seen on a CI runner).
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&uuid::Uuid::new_v4().as_bytes().repeat(2));
-    run(&dsn, seed).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

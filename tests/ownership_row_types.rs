@@ -8,10 +8,6 @@
 
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
-
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
     claim_withdraw, device_grant, owner_binding, BindingScope, DeviceGrant, Pen,
@@ -317,63 +313,35 @@ async fn a_stored_scores_row_is_read(dsn: &str) {
 }
 
 macro_rules! both {
-    ($sq:ident, $pg:ident, $body:ident) => {
+    ($sq:ident, $body:ident) => {
         #[tokio::test(flavor = "multi_thread")]
         async fn $sq() {
             $body("sqlite::memory:").await;
-        }
-
-        #[cfg(feature = "postgres")]
-        #[tokio::test(flavor = "multi_thread")]
-        async fn $pg() {
-            let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                return;
-            };
-            $body(&dsn).await;
-            fresh_pg::drop_pg(&base, &name).await;
         }
     };
 }
 
 both!(
     sqlite_delegates_to_a_binding_is_kept,
-    postgres_delegates_to_a_binding_is_kept,
     delegates_to_a_binding
 );
 both!(
     sqlite_delegates_to_a_device_grant_is_kept,
-    postgres_delegates_to_a_device_grant_is_kept,
     delegates_to_a_device_grant
 );
-both!(
-    sqlite_withdraws_is_kept,
-    postgres_withdraws_is_kept,
-    withdraws
-);
-both!(sqlite_scores_is_refused, postgres_scores_is_refused, scores);
+both!(sqlite_withdraws_is_kept, withdraws);
+both!(sqlite_scores_is_refused, scores);
 both!(
     sqlite_supersedes_is_refused_by_the_shape_rule,
-    postgres_supersedes_is_refused_by_the_shape_rule,
     supersedes_is_refused_by_the_shape_rule
 );
 both!(
     sqlite_a_refused_row_between_two_kept,
-    postgres_a_refused_row_between_two_kept,
     a_refused_row_between_two_kept
 );
-both!(
-    sqlite_the_row_types_are_the_verbs,
-    postgres_the_row_types_are_the_verbs,
-    the_types_are_the_verbs
-);
-both!(
-    sqlite_recants_is_refused,
-    postgres_recants_is_refused,
-    recants
-);
+both!(sqlite_the_row_types_are_the_verbs, the_types_are_the_verbs);
+both!(sqlite_recants_is_refused, recants);
 both!(
     sqlite_a_stored_scores_row_is_read,
-    postgres_a_stored_scores_row_is_read,
     a_stored_scores_row_is_read
 );

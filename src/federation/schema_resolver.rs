@@ -53,16 +53,16 @@
 //! `ratchet_calibration_v{N}:axes:rights_asymmetry:sha256:f311...`
 //! and is referenced via `evidence_refs[]` on every attestation.
 
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 use super::blobs::{BlobBody, BlobStorage};
 
 /// v2.5.0 (CIRISPersist#102 Ask 4) — a per-axis JSON Schema resolved
@@ -227,7 +227,7 @@ impl SchemaResolver for NoOpSchemaResolver {
 ///   sections are tiny (one `HashMap::get` clone, or one `insert`).
 ///   `Mutex` is faster on the uncontended hot path than `RwLock` and
 ///   matches the rest of persist's in-process caches.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub struct BlobBackedSchemaResolver<B: BlobStorage + 'static> {
     /// Deployer-supplied mapping `axis_name → schema SHA-256`. In
     /// v0.1 persist doesn't fetch this from a remote registry —
@@ -242,7 +242,7 @@ pub struct BlobBackedSchemaResolver<B: BlobStorage + 'static> {
     cache: Arc<Mutex<HashMap<[u8; 32], serde_json::Value>>>,
 }
 
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 impl<B: BlobStorage + 'static> BlobBackedSchemaResolver<B> {
     /// Construct a resolver with the given `axis_name → SHA-256` map
     /// and blob backend. Cache is empty at construction.
@@ -264,7 +264,7 @@ impl<B: BlobStorage + 'static> BlobBackedSchemaResolver<B> {
     }
 }
 
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 impl<B: BlobStorage + 'static> SchemaResolver for BlobBackedSchemaResolver<B> {
     fn resolve<'a>(
         &'a self,

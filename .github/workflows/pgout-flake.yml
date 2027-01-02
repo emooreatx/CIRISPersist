@@ -1,0 +1,29 @@
+name: pgout, one ceg test many times
+on:
+  push:
+    branches: ['try/pgout-flake**']
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  RUST_MIN_STACK: "67108864"
+jobs:
+  once:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install 1.97.0 --profile minimal --no-self-update
+      - uses: taiki-e/install-action@nextest
+      - name: the file, alone and with the rest of the file, ten times each
+        run: |
+          F="$(python3 scripts/ci_feature_matrix.py set ceg)"
+          cargo nextest run --no-run --features "$F" --test ceg_shell
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            cargo nextest run --no-fail-fast --features "$F" --test ceg_shell -E 'test(a_node_starts_though_a_whole_log_is_lost)' 2>&1 | grep -E "Summary|FAIL" || true
+          done
+          for i in 1 2 3 4 5; do
+            cargo nextest run --no-fail-fast --features "$F" --test ceg_shell 2>&1 | grep -E "Summary|FAIL" || true
+          done

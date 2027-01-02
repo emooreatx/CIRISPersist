@@ -41,8 +41,6 @@
 //! No new schema migrations are introduced — the impls query
 //! existing columns.
 
-#[cfg(feature = "postgres")]
-pub mod postgres;
 pub mod service;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;

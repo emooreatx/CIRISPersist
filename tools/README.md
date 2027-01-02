@@ -159,7 +159,6 @@ without its env var (one env-var lookup per Engine open).
 |---|---|
 | `sqlite_inmemory_cohab.py` | CIRISPersist#156 — sqlite::memory: cohab with edge `init_edge_runtime` |
 | `engine_construction_timing.py` | Pure Engine constructor timing (no edge); useful for v3.11.0 vs v3.12.1 comparison |
-| `concurrent_boot_advisory_lock.py` | AV-26 — N parallel postgres Engine opens; verifies the advisory lock holds (sibling of `qa_harness::av26_concurrent_boot_advisory_lock`) |
 
 ## References
 

@@ -288,20 +288,10 @@ async fn reads_as_before(w: &RosterWorld, rows: &[&[u8]], what: &str) {
 }
 
 macro_rules! both {
-    ($sq:ident, $pg:ident, $body:ident) => {
+    ($sq:ident, $body:ident) => {
         #[tokio::test(flavor = "multi_thread")]
         async fn $sq() {
             $body("sqlite::memory:").await;
-        }
-
-        #[cfg(feature = "postgres")]
-        #[tokio::test(flavor = "multi_thread")]
-        async fn $pg() {
-            let Ok(dsn) = std::env::var("CIRIS_PERSIST_TEST_PG_URL") else {
-                eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                return;
-            };
-            $body(&dsn).await;
         }
     };
 }
@@ -396,37 +386,30 @@ async fn refusal_alone_body(dsn: &str) {
 
 both!(
     sqlite_a_window_row_naming_a_key_record_is_no_part_of_the_reading,
-    postgres_a_window_row_naming_a_key_record_is_no_part_of_the_reading,
     key_record_target_body
 );
 both!(
     sqlite_a_window_row_by_a_key_not_seated_at_its_openers_head_is_no_part_of_the_reading,
-    postgres_a_window_row_by_a_key_not_seated_at_its_openers_head_is_no_part_of_the_reading,
     unseated_signer_body
 );
 both!(
     sqlite_a_held_row_no_landing_names_is_no_part_of_the_reading,
-    postgres_a_held_row_no_landing_names_is_no_part_of_the_reading,
     lone_held_body
 );
 both!(
     sqlite_a_landing_whose_prev_is_another_keys_held_row_is_no_part_of_the_reading,
-    postgres_a_landing_whose_prev_is_another_keys_held_row_is_no_part_of_the_reading,
     other_keys_held_body
 );
 both!(
     sqlite_a_landing_whose_prev_is_no_held_row_is_no_part_of_the_reading,
-    postgres_a_landing_whose_prev_is_no_held_row_is_no_part_of_the_reading,
     prev_not_held_body
 );
 both!(
     sqlite_a_landing_stated_before_its_window_has_run_is_no_part_of_the_reading,
-    postgres_a_landing_stated_before_its_window_has_run_is_no_part_of_the_reading,
     too_early_body
 );
 both!(
     sqlite_a_refusal_with_no_landing_of_its_opener_is_no_part_of_the_reading,
-    postgres_a_refusal_with_no_landing_of_its_opener_is_no_part_of_the_reading,
     refusal_alone_body
 );
 
@@ -535,16 +518,13 @@ async fn eviction_body(dsn: &str) {
 
 both!(
     sqlite_a_window_row_naming_a_rooms_roster_row_is_no_part_of_the_reading,
-    postgres_a_window_row_naming_a_rooms_roster_row_is_no_part_of_the_reading,
     public_room_body
 );
 both!(
     sqlite_a_days_landing_of_an_addition_adds_the_device,
-    postgres_a_days_landing_of_an_addition_adds_the_device,
     kept_body
 );
 both!(
     sqlite_an_eviction_landing_over_a_later_row_of_its_target_leaves_the_target_seated,
-    postgres_an_eviction_landing_over_a_later_row_of_its_target_leaves_the_target_seated,
     eviction_body
 );

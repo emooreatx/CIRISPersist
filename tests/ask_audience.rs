@@ -6,7 +6,7 @@
 //! row is the REAL one, in the genesis the engine imports at open. The
 //! ORACLE replays the crate's own `audience.json` through
 //! `present::audience` and `audience::place`.
-#![cfg(any(feature = "sqlite", feature = "postgres"))]
+#![cfg(feature = "sqlite")]
 
 use ciris_persist::ask::audience::{
     may_receive, placement_of, placement_of_resolving, AudienceError, MayReceive, ONLY_COMMONS,
@@ -34,7 +34,7 @@ const SEED_A: u8 = 0x61;
 const SEAT_ROUTE_ROW: &str = "4c247146dc05b1cc38f6f20f8096c2a045209a64e4307eff1587bc04fa368cdb";
 const BUNDLE_OID: &str = "cb9ada31fbce34103a8b01acecc67bbb8cb0e96c1210bb83e40c5f34d8e6deb5";
 const AUDIENCE_JSON_SHA256: &str =
-    "8520de1032f119df0f281d01e34a5e51107bf4d930c8c7bf4c7a42ff2e8cf70c";
+    "d1facf26fda0b5053389390fd21e74b95dcfe9e878b581ae1664a21c38148001";
 
 async fn engine() -> Engine {
     engine_on("sqlite::memory:").await
@@ -754,7 +754,7 @@ fn enc(p: &Placed<Id, String>) -> serde_json::Value {
 /// (`tests/audience.rs::every_family_in_every_scope`), through the persist
 /// presentation's `AudienceRow` and `audience::place`. The file is vendored
 /// UNCHANGED from the crate's `tests/fixtures/` at the pinned
-/// `kernel-v0.6.23`.
+/// tag in `Cargo.toml`.
 #[test]
 fn the_crates_generated_placements_replay_through_the_presentation() {
     let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -927,33 +927,6 @@ async fn may_receive_many_equals_the_per_row_answers() {
 
 // ---- v62.0.3 (Kernel ruling, CC 5.4.6): an occurrence's audience is its owner bindings ----
 
-#[cfg(feature = "postgres")]
-async fn fresh_pg() -> Option<(String, String, String)> {
-    let base = std::env::var("CIRIS_PERSIST_TEST_PG_URL").ok()?;
-    let name = format!("t_{}", uuid::Uuid::new_v4().simple());
-    let (client, conn) = tokio_postgres::connect(&base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    client
-        .batch_execute(&format!("CREATE DATABASE {name}"))
-        .await
-        .expect("create db");
-    let (head, _) = base.rsplit_once('/').expect("a DSN with a database");
-    Some((format!("{head}/{name}"), base, name))
-}
-
-#[cfg(feature = "postgres")]
-async fn drop_pg(base: &str, name: &str) {
-    let (client, conn) = tokio_postgres::connect(base, tokio_postgres::NoTls)
-        .await
-        .expect("connect base");
-    tokio::spawn(conn);
-    let _ = client
-        .batch_execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"))
-        .await;
-}
-
 async fn occurrence_audience_is_its_stated_scope_on(dsn: &str) {
     // CC 2.1, CC 3.1.3 (part_3:1998); joint CC+Kernel ruling 2026-12-02: an occurrence's audience is its stated scope.
     // Self-stated, a person's device with NO binding: not commons, not Yes.
@@ -1013,15 +986,4 @@ async fn occurrence_audience_is_its_stated_scope_on(dsn: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_occurrences_audience_is_its_stated_scope_sqlite() {
     occurrence_audience_is_its_stated_scope_on("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn an_occurrences_audience_is_its_stated_scope_postgres() {
-    let Some((dsn, base, name)) = fresh_pg().await else {
-        eprintln!("an_occurrences_audience_is_its_stated_scope_postgres skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-        return;
-    };
-    occurrence_audience_is_its_stated_scope_on(&dsn).await;
-    drop_pg(&base, &name).await;
 }

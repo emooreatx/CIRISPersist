@@ -6,10 +6,7 @@
 //! longer listed.
 //!
 //! On sqlite, and on postgres when `CIRIS_PERSIST_TEST_PG_URL` is set.
-#![cfg(all(feature = "test-anchor", any(feature = "sqlite", feature = "postgres")))]
-
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
+#![cfg(all(feature = "test-anchor", feature = "sqlite"))]
 
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::pending::PendingKind;
@@ -378,28 +375,8 @@ async fn sqlite_an_owner_binding_is_listed_for_the_key_whose_voice_it_waits_on()
     owner_binding("sqlite::memory:").await;
 }
 
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_an_owner_binding_is_listed_for_the_key_whose_voice_it_waits_on() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        return;
-    };
-    owner_binding(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
-}
-
 #[cfg(feature = "sqlite")]
 #[tokio::test(flavor = "multi_thread")]
 async fn sqlite_a_short_root_grant_is_listed_for_the_holders_who_may_voice_it() {
     world("sqlite::memory:").await;
-}
-
-#[cfg(feature = "postgres")]
-#[tokio::test(flavor = "multi_thread")]
-async fn postgres_a_short_root_grant_is_listed_for_the_holders_who_may_voice_it() {
-    let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-        return;
-    };
-    world(&dsn).await;
-    fresh_pg::drop_pg(&base, &name).await;
 }

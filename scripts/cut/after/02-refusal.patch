@@ -1,0 +1,390 @@
+# Why the tool cannot do this: a postgres:// address must be refused at every door that opens a store; that is new behaviour, not a cut.
+diff --git a/src/engine.rs b/src/engine.rs
+index 0baa80d..b446daf 100644
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -1401,6 +1401,7 @@ impl Engine {
+         pqc_key_id: Option<String>,
+         dsn: &str,
+     ) -> Result<Self, EngineError> {
++        refuse_a_postgres_address(dsn)?;
+         let key_id = classical.current_alias().to_owned();
+         // Compose the LocalSigner with the SEALED classical half + the
+         // PQC half. `from_hardware_parts` reads the classical pubkey once
+@@ -10254,6 +10255,24 @@ pub enum EngineMaintenance {
+     Ceg(Arc<crate::store::ceg::CegBackend>),
+ }
+ 
++/// 64.0.0 — the one place a PostgreSQL address is refused. Every door that
++/// opens a store asks it first ([`build_backend`] for the four `Engine`
++/// constructors, the Python door for its own). The refusal is lasting, never
++/// retryable: nothing in this release reads a PostgreSQL store, and the
++/// message says which release does.
++pub(crate) fn refuse_a_postgres_address(dsn: &str) -> Result<(), EngineError> {
++    let head: String = dsn
++        .trim_start()
++        .chars()
++        .take(13)
++        .collect::<String>()
++        .to_ascii_lowercase();
++    if head.starts_with("postgres://") || head.starts_with("postgresql://") {
++        return Err(EngineError::PostgresRemoved(dsn.to_string()));
++    }
++    Ok(())
++}
++
+ /// Build the backend dispatch for an `Engine` from a DSN string: connect,
+ /// then run the migrations.
+ ///
+@@ -10274,19 +10293,13 @@ async fn build_backend(
+     #[cfg_attr(not(feature = "sqlite"), allow(unused_variables))]
+     host: crate::store::HostStoreProfile,
+ ) -> Result<BackendDispatch, EngineError> {
++    refuse_a_postgres_address(dsn)?;
+     // CIRISPersist#1389 — tests only: an SQLite address opens the CEG store.
+     #[cfg(feature = "ceg-under-test")]
+     let written = dsn;
+     #[cfg(feature = "ceg-under-test")]
+     let dsn = &*crate::store::ceg::under_test::address(dsn);
+-    if dsn.starts_with("postgresql://") || dsn.starts_with("postgres://") {
+-        {
+-            Err(EngineError::FeatureMissing {
+-                dsn: dsn.to_string(),
+-                feature: "postgres",
+-            })
+-        }
+-    } else if dsn.starts_with("sqlite://") || dsn == "sqlite::memory:" {
++    if dsn.starts_with("sqlite://") || dsn == "sqlite::memory:" {
+         #[cfg(feature = "sqlite")]
+         {
+             let in_memory = dsn == "sqlite::memory:"
+@@ -10346,12 +10359,19 @@ async fn build_backend(
+ /// Errors from [`Engine`] construction.
+ #[derive(Debug, thiserror::Error)]
+ pub enum EngineError {
+-    /// DSN didn't match any recognized scheme. Expected
+-    /// `postgresql://…`, `postgres://…`, `sqlite:///…`, or
+-    /// `sqlite::memory:`.
+-    #[error("unrecognized DSN scheme: {0} (expected postgresql:// or sqlite:///...)")]
++    /// DSN didn't match any recognized scheme. Expected `sqlite:///…`,
++    /// `sqlite::memory:`, `ceg://<folder>` or `ceg::memory:`. (A PostgreSQL
++    /// address is [`EngineError::PostgresRemoved`].)
++    #[error("unrecognized DSN scheme: {0} (expected sqlite:///..., sqlite::memory:, ceg://<folder> or ceg::memory:)")]
+     UnrecognizedDsn(String),
+ 
++    /// 64.0.0 — the address is a PostgreSQL one (`postgres://` or
++    /// `postgresql://`). This release does not read a PostgreSQL store. It is
++    /// lasting, never retryable, and is its own kind so that a host can tell
++    /// "PostgreSQL is gone" from a mistyped address without reading words.
++    #[error("{0} (this release does not read a PostgreSQL store; 63.11.0 is the last release that reads one)")]
++    PostgresRemoved(String),
++
+     /// DSN scheme is recognized but the corresponding cargo feature
+     /// wasn't compiled into this build of ciris-persist. Rebuild
+     /// with `--features "<feature>"`.
+@@ -10360,7 +10380,7 @@ pub enum EngineError {
+         /// The DSN string the caller passed.
+         dsn: String,
+         /// The cargo feature flag the build is missing
+-        /// (`"postgres"` or `"sqlite"`).
++        /// (`"sqlite"` or `"ceg"`).
+         feature: &'static str,
+     },
+ 
+@@ -10908,3 +10928,48 @@ mod shared_node_key_tests {
+         i2114_body("sqlite::memory:").await;
+     }
+ }
++
++#[cfg(test)]
++mod postgres_address_refusal_tests {
++    //! 64.0.0 — an address that begins `postgres://` or `postgresql://` is
++    //! refused at the door that opens a store, with a lasting error that names
++    //! PostgreSQL and the last release that reads such a store.
++    use super::*;
++
++    /// The two words the refusal must carry, and the error kind it travels in.
++    #[tokio::test]
++    async fn a_postgres_address_is_refused_naming_postgresql_and_63_11_0() {
++        for dsn in [
++            "postgres://u:p@h/d",
++            "postgresql://u:p@h/d",
++            "POSTGRESQL://h/d",
++            "  postgres://h/d",
++        ] {
++            let err = match build_backend(dsn, crate::store::HostStoreProfile::Native).await {
++                Err(e) => e,
++                Ok(_) => panic!("{dsn} opened a store"),
++            };
++            assert!(
++                matches!(err, EngineError::PostgresRemoved(_)),
++                "{dsn}: the lasting refusal of a PostgreSQL address, got {err:?}"
++            );
++            let said = err.to_string();
++            assert!(said.contains("PostgreSQL"), "{dsn}: {said}");
++            assert!(said.contains("63.11.0"), "{dsn}: {said}");
++        }
++    }
++
++    /// The other addresses are not touched by it.
++    #[test]
++    fn other_addresses_pass_the_refusal() {
++        for dsn in [
++            "sqlite::memory:",
++            "sqlite:///a.db",
++            "ceg://f",
++            "ceg::memory:",
++            "mysql://h/d",
++        ] {
++            refuse_a_postgres_address(dsn).expect(dsn);
++        }
++    }
++}
+diff --git a/src/ffi/pyo3.rs b/src/ffi/pyo3.rs
+index 1e187e3..51098a9 100644
+--- a/src/ffi/pyo3.rs
++++ b/src/ffi/pyo3.rs
+@@ -43,19 +43,6 @@ use crate::store::Backend;
+ use crate::store::SqliteBackend;
+ use crate::verify::PythonJsonDumpsCanonicalizer;
+ 
+-// v11.8.0 (CIRISPersist#328) — postgres-free `pyo3-sqlite` build. The
+-// `pyo3-sqlite` feature enables this whole FFI surface (same as `pyo3`)
+-// but WITHOUT the `postgres` feature, so `PostgresBackend`, the
+-// `BackendDispatch::Postgres` variant, and every postgres match arm are
+-// `#[cfg(feature = "postgres")]`-gated out (sqlite is the floor). A
+-// `postgresql://` dsn is rejected at construction with this message.
+-// Method bodies never break: every `match &self.backend` already carries a
+-// `Sqlite` arm (Group 1 = native sqlite impl, Group 2 = a stable
+-// `…is Postgres-only` runtime error), so gating the `Postgres` arm out
+-// leaves a clean, exhaustive sqlite floor — no silent no-ops.
+-const POSTGRES_ONLY_MSG: &str = "this build has no postgres backend — build \
+-ciris-persist with feature `pyo3` (not `pyo3-sqlite`) for postgres";
+-
+ /// v62.0.0 (JSON-cut slice D, with C2's boot; GB-fix1) — the wheel's open
+ /// reports the genesis posture after [`import_baked_genesis_at_open`]: the
+ /// bundle(s) in force (`genesis_held`), or, when no bundle Verify reads Valid
+@@ -1534,76 +1521,68 @@ impl PyEngine {
+         // Anything else → ValueError. Other arms compile to the right
+         // arm of [`BackendDispatch`]; method bodies still hard-code
+         // the Postgres path (follow-up agent ports them).
+-        let backend: BackendDispatch =
+-            if dsn.starts_with("postgresql://") || dsn.starts_with("postgres://") {
+-                // v11.8.0 (CIRISPersist#328) — sqlite-only build: no postgres
+-                // backend compiled in, so a `postgresql://` dsn is rejected
+-                // cleanly rather than silently falling through.
+-                {
+-                    return Err(PyValueError::new_err(format!(
+-                        "dsn `{dsn}` uses a postgres:// scheme but {POSTGRES_ONLY_MSG}"
+-                    )));
+-                }
+-            } else if dsn.starts_with("sqlite://") || dsn == "sqlite::memory:" {
+-                #[cfg(feature = "sqlite")]
+-                {
+-                    // URL parsing follows the SQLAlchemy / Python sqlite3
+-                    // convention the CIRISAgent ecosystem already uses:
+-                    //   `sqlite:///abs/path.db`  → file at `/abs/path.db`
+-                    //   `sqlite:///relative.db`  → file at `relative.db`
+-                    //                              (strip leading `/`)
+-                    //   `sqlite:///:memory:`     → in-memory
+-                    //   `sqlite::memory:`        → in-memory (compact form)
+-                    //
+-                    // The `sqlite://` prefix is the URL scheme;
+-                    // `sqlite:///` is scheme + empty authority + path.
+-                    let in_memory = dsn == "sqlite::memory:"
+-                        || dsn == "sqlite:///:memory:"
+-                        || dsn == "sqlite://:memory:";
+-                    let sq = py.detach(|| {
+-                        runtime.block_on(async {
+-                            let sq = if in_memory {
+-                                SqliteBackend::open_in_memory().await.map_err(|e| {
+-                                    PyRuntimeError::new_err(format!("sqlite open: {e}"))
+-                                })?
+-                            } else {
+-                                // Strip the `sqlite:///` (3-slash) or
+-                                // `sqlite://` (2-slash) prefix to recover
+-                                // the on-disk path. rusqlite::open takes a
+-                                // path verbatim.
+-                                let path = dsn
+-                                    .strip_prefix("sqlite:///")
+-                                    .or_else(|| dsn.strip_prefix("sqlite://"))
+-                                    .unwrap_or(dsn);
+-                                SqliteBackend::open(path).await.map_err(|e| {
+-                                    PyRuntimeError::new_err(format!("sqlite open: {e}"))
+-                                })?
+-                            };
+-                            sq.run_migrations()
++        crate::engine::refuse_a_postgres_address(dsn)
++            .map_err(|e| PyValueError::new_err(e.to_string()))?;
++        let backend: BackendDispatch = if dsn.starts_with("sqlite://") || dsn == "sqlite::memory:" {
++            #[cfg(feature = "sqlite")]
++            {
++                // URL parsing follows the SQLAlchemy / Python sqlite3
++                // convention the CIRISAgent ecosystem already uses:
++                //   `sqlite:///abs/path.db`  → file at `/abs/path.db`
++                //   `sqlite:///relative.db`  → file at `relative.db`
++                //                              (strip leading `/`)
++                //   `sqlite:///:memory:`     → in-memory
++                //   `sqlite::memory:`        → in-memory (compact form)
++                //
++                // The `sqlite://` prefix is the URL scheme;
++                // `sqlite:///` is scheme + empty authority + path.
++                let in_memory = dsn == "sqlite::memory:"
++                    || dsn == "sqlite:///:memory:"
++                    || dsn == "sqlite://:memory:";
++                let sq = py.detach(|| {
++                    runtime.block_on(async {
++                        let sq = if in_memory {
++                            SqliteBackend::open_in_memory()
+                                 .await
+-                                .map_err(|e| PyRuntimeError::new_err(format!("migrations: {e}")))?;
+-                            // v62.0.0 (JSON-cut slice D, with C2's boot) — boot
+-                            // pre-genesis: no bundle/1 seed; report the posture.
+-                            import_baked_genesis_at_open(&sq).await;
+-                            report_genesis_at_boot(&sq).await;
+-                            Ok::<_, PyErr>(Arc::new(sq))
+-                        })
+-                    })?;
+-                    BackendDispatch::Sqlite(sq)
+-                }
+-                #[cfg(not(feature = "sqlite"))]
+-                {
+-                    return Err(PyValueError::new_err(format!(
+-                        "dsn `{dsn}` uses sqlite:// scheme but the `sqlite` feature \
+-                     was not compiled in for this ciris_persist build"
+-                    )));
+-                }
+-            } else {
++                                .map_err(|e| PyRuntimeError::new_err(format!("sqlite open: {e}")))?
++                        } else {
++                            // Strip the `sqlite:///` (3-slash) or
++                            // `sqlite://` (2-slash) prefix to recover
++                            // the on-disk path. rusqlite::open takes a
++                            // path verbatim.
++                            let path = dsn
++                                .strip_prefix("sqlite:///")
++                                .or_else(|| dsn.strip_prefix("sqlite://"))
++                                .unwrap_or(dsn);
++                            SqliteBackend::open(path)
++                                .await
++                                .map_err(|e| PyRuntimeError::new_err(format!("sqlite open: {e}")))?
++                        };
++                        sq.run_migrations()
++                            .await
++                            .map_err(|e| PyRuntimeError::new_err(format!("migrations: {e}")))?;
++                        // v62.0.0 (JSON-cut slice D, with C2's boot) — boot
++                        // pre-genesis: no bundle/1 seed; report the posture.
++                        import_baked_genesis_at_open(&sq).await;
++                        report_genesis_at_boot(&sq).await;
++                        Ok::<_, PyErr>(Arc::new(sq))
++                    })
++                })?;
++                BackendDispatch::Sqlite(sq)
++            }
++            #[cfg(not(feature = "sqlite"))]
++            {
+                 return Err(PyValueError::new_err(format!(
+-                    "unrecognized dsn scheme: {dsn:?} \
+-                 (expected `postgresql://…`, `postgres://…`, `sqlite:///…`, or `sqlite::memory:`)"
++                    "dsn `{dsn}` uses sqlite:// scheme but the `sqlite` feature \
++                     was not compiled in for this ciris_persist build"
+                 )));
+-            };
++            }
++        } else {
++            return Err(PyValueError::new_err(format!(
++                "unrecognized dsn scheme: {dsn:?} \
++                 (expected `sqlite:///…` or `sqlite::memory:`)"
++            )));
++        };
+ 
+         // ciris-keyring: hardware-backed signer where available,
+         // SoftwareSigner fallback otherwise. get_platform_signer
+diff --git a/tests/postgres_removed.rs b/tests/postgres_removed.rs
+new file mode 100644
+index 0000000..70a018b
+--- /dev/null
++++ b/tests/postgres_removed.rs
+@@ -0,0 +1,82 @@
++//! 64.0.0 — every way into the Engine that takes an address refuses a
++//! PostgreSQL one with `EngineError::PostgresRemoved`, naming PostgreSQL and
++//! 63.11.0 as the last release that reads such a store.
++#![cfg(feature = "sqlite")]
++
++use std::sync::Arc;
++
++use ciris_persist::signing::LocalSigner;
++use ciris_persist::store::HostStoreProfile;
++use ciris_persist::{Engine, EngineError};
++use ed25519_dalek::SigningKey;
++
++const ADDRESSES: [&str; 2] = ["postgres://u:p@h/d", "postgresql://u:p@h/d"];
++
++fn signer() -> Arc<LocalSigner> {
++    Arc::new(LocalSigner::from_parts(
++        SigningKey::from_bytes(&[7u8; 32]),
++        "postgres-removed".into(),
++        None,
++        None,
++    ))
++}
++
++fn classical() -> Arc<ciris_keyring::Ed25519SoftwareSigner> {
++    let mut c = ciris_keyring::Ed25519SoftwareSigner::new("postgres-removed");
++    c.import_key(&[0x52u8; 32]).expect("import_key");
++    Arc::new(c)
++}
++
++fn refused<T>(way: &str, dsn: &str, got: Result<T, EngineError>) {
++    match got {
++        Err(EngineError::PostgresRemoved(said)) => {
++            let text = EngineError::PostgresRemoved(said).to_string();
++            assert!(text.contains("PostgreSQL"), "{way} {dsn}: {text}");
++            assert!(text.contains("63.11.0"), "{way} {dsn}: {text}");
++        }
++        Err(other) => panic!("{way} {dsn}: wrong kind {other:?}"),
++        Ok(_) => panic!("{way} {dsn}: opened a store"),
++    }
++}
++
++#[tokio::test]
++async fn with_signer_refuses_a_postgres_address() {
++    for dsn in ADDRESSES {
++        refused("with_signer", dsn, Engine::with_signer(signer(), dsn).await);
++    }
++}
++
++#[tokio::test]
++async fn with_signer_on_host_refuses_a_postgres_address() {
++    for dsn in ADDRESSES {
++        let got = Engine::with_signer_on_host(signer(), dsn, HostStoreProfile::SingleProcess).await;
++        refused("with_signer_on_host", dsn, got);
++    }
++}
++
++#[tokio::test]
++async fn with_signer_pre_genesis_refuses_a_postgres_address() {
++    for dsn in ADDRESSES {
++        let got = Engine::with_signer_pre_genesis(signer(), dsn).await;
++        refused("with_signer_pre_genesis", dsn, got);
++    }
++}
++
++#[tokio::test]
++async fn with_hardware_signer_refuses_a_postgres_address() {
++    for dsn in ADDRESSES {
++        refused(
++            "with_hardware_signer",
++            dsn,
++            Engine::with_hardware_signer(classical(), dsn).await,
++        );
++    }
++}
++
++#[tokio::test]
++async fn with_hardware_signer_hybrid_refuses_a_postgres_address() {
++    for dsn in ADDRESSES {
++        let got = Engine::with_hardware_signer_hybrid(classical(), None, None, dsn).await;
++        refused("with_hardware_signer_hybrid", dsn, got);
++    }
++}

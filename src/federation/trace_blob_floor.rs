@@ -72,7 +72,7 @@ pub(crate) fn check_trace_blob_size(len: usize, max: usize) -> Result<(), String
 ///
 /// # Errors
 /// The floor's refusal or the blob plane's error, as [`StoreError::Backend`].
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub(crate) async fn store_trace_blob_on<D>(
     dir: &D,
     sha256: &[u8; 32],
@@ -101,7 +101,7 @@ where
 /// # Errors
 /// As [`store_trace_blob_on`]; a body over `max` is refused here too
 /// ([`TRACE_BLOB_TOO_LARGE`] led), though the door checks it first.
-#[cfg(any(feature = "postgres", feature = "sqlite"))]
+#[cfg(feature = "sqlite")]
 pub(crate) async fn store_trace_blob_on_capped<D>(
     dir: &D,
     sha256: &[u8; 32],
@@ -132,6 +132,10 @@ where
     {
         return Ok(());
     }
+    // v63.8.0 — the cut of somebody's withdrawn row takes nothing from a trace.
+    let passed = crate::ask::takedown::passed_over(dir, None, sha256)
+        .await
+        .map_err(|e| StoreError::Backend(format!("trace blob tombstones: {e}")))?;
     crate::federation::blob_admit::store_blob_local_planned_capped(
         dir,
         sha256,
@@ -141,14 +145,14 @@ where
         floor,
         Some(author_key_id),
         group_key_id,
-        crate::federation::steward_purge::ReversedTakedowns::default(),
+        passed,
         max,
     )
     .await
     .map_err(|e| StoreError::Backend(format!("trace blob store: {e}")))
 }
 
-#[cfg(all(test, any(feature = "postgres", feature = "sqlite")))]
+#[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
     use crate::federation::{BlobBody, BlobStorage};
@@ -256,21 +260,5 @@ mod tests {
             .unwrap();
         b.run_migrations().await.unwrap();
         witness(&b).await;
-    }
-
-    #[cfg(feature = "postgres")]
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_trace_body_over_the_cap_is_stored_up_to_its_bound_postgres() {
-        let Some(dsn) = crate::test_pg::dsn() else {
-            eprintln!("trace_blob_floor postgres: no CIRIS_PERSIST_TEST_PG_URL, skipped");
-            return;
-        };
-        use crate::store::backend::Backend as _;
-        let b = crate::store::postgres::PostgresBackend::connect(&dsn)
-            .await
-            .unwrap();
-        b.run_migrations().await.unwrap();
-        witness(&b).await;
-        eprintln!("trace_blob_floor postgres: RAN");
     }
 }

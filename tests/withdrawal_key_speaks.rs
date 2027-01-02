@@ -13,9 +13,6 @@
 #[path = "common/unread_world.rs"]
 mod uw;
 
-#[cfg(feature = "postgres")]
-#[path = "common/fresh_pg.rs"]
-mod fresh_pg;
 #[path = "common/verdict_log.rs"]
 mod verdict_log;
 
@@ -46,7 +43,7 @@ where
 /// [`both!`] on a postgres database of the test's own: a sweep carries out
 /// every withdrawal a store holds, so these cases share none.
 macro_rules! alone {
-    ($sq:ident, $pg:ident, $body:ident $(, ignore = $why:literal)?) => {
+    ($sq:ident, $body:ident $(, ignore = $why:literal)?) => {
         $(#[ignore = $why])?
         #[test]
         fn $sq() {
@@ -54,27 +51,6 @@ macro_rules! alone {
             big(|| $body("sqlite::memory:"));
         }
 
-        #[cfg(feature = "postgres")]
-        $(#[ignore = $why])?
-        #[test]
-        fn $pg() {
-            verdict_log::init();
-            big(|| async {
-                let Some((dsn, base, name)) = fresh_pg::fresh_pg().await else {
-                    eprintln!("skipped: CIRIS_PERSIST_TEST_PG_URL unset");
-                    return;
-                };
-                let out = tokio::task::LocalSet::new()
-                    .run_until(async move {
-                        tokio::task::spawn_local(async move { $body(&dsn).await }).await
-                    })
-                    .await;
-                fresh_pg::drop_pg(&base, &name).await;
-                if let Err(e) = out {
-                    std::panic::resume_unwind(e.into_panic());
-                }
-            });
-        }
     };
 }
 
@@ -830,8 +806,8 @@ async fn cut(l: &Listed, id: &RowId) -> Cut {
     let at = chrono::Utc::now();
     match l.reader.backend() {
         BackendDispatch::Sqlite(b) => cut_if_withdrawn(b.as_ref(), id, "node", at).await,
-        #[cfg(feature = "postgres")]
-        BackendDispatch::Postgres(b) => cut_if_withdrawn(b.as_ref(), id, "node", at).await,
+        #[cfg(feature = "ceg")]
+        BackendDispatch::Ceg(b) => cut_if_withdrawn(b.as_ref(), id, "node", at).await,
     }
     .expect("the cut is read")
 }
@@ -1253,144 +1229,110 @@ async fn a_subject_whose_removal_is_not_read_yet(dsn: &str) {
     assert!(stands(&got), "a stranger makes nothing wait: {got:?}");
 }
 
-both!(
-    sqlite_a_listed_keys_withdrawal_counts,
-    postgres_a_listed_keys_withdrawal_counts,
-    a_listed_key_counts
-);
+both!(sqlite_a_listed_keys_withdrawal_counts, a_listed_key_counts);
 both!(
     sqlite_a_removed_keys_withdrawal_has_no_effect,
-    postgres_a_removed_keys_withdrawal_has_no_effect,
     a_removed_key_does_not_count
 );
 both!(
     sqlite_a_withdrawal_in_the_removals_past_counts,
-    postgres_a_withdrawal_in_the_removals_past_counts,
     a_withdrawal_before_the_removal_counts
 );
 both!(
     sqlite_a_withdrawal_the_removal_holds_good_counts,
-    postgres_a_withdrawal_the_removal_holds_good_counts,
     a_trusted_withdrawal_counts
 );
 both!(
     sqlite_a_withdrawal_waits_for_its_list_row,
-    postgres_a_withdrawal_waits_for_its_list_row,
     a_withdrawal_before_the_add_waits
 );
 both!(
     sqlite_of_two_withdrawals_by_one_key_only_the_one_held_good_counts,
-    postgres_of_two_withdrawals_by_one_key_only_the_one_held_good_counts,
     only_the_trusted_one_counts
 );
 both!(
     sqlite_a_strangers_withdrawal_has_no_effect,
-    postgres_a_strangers_withdrawal_has_no_effect,
     a_stranger_has_no_effect
 );
 both!(
     sqlite_a_removal_after_the_withdrawal_was_carried_out,
-    postgres_a_removal_after_the_withdrawal_was_carried_out,
     a_removal_after_the_fact
 );
 both!(
     sqlite_a_withdrawal_that_names_nothing_of_the_list_counts,
-    postgres_a_withdrawal_that_names_nothing_of_the_list_counts,
     a_withdrawal_that_names_no_list_counts
 );
 both!(
     sqlite_a_removed_keys_withdrawal_that_names_nothing_of_the_list,
-    postgres_a_removed_keys_withdrawal_that_names_nothing_of_the_list,
     a_removed_keys_withdrawal_that_names_no_list
 );
 both!(
     sqlite_a_grant_of_two_scopes_is_withdrawn,
-    postgres_a_grant_of_two_scopes_is_withdrawn,
     a_grant_of_two_scopes
 );
 both!(
     sqlite_a_key_of_two_lists_withdraws_as_one_person,
-    postgres_a_key_of_two_lists_withdraws_as_one_person,
     a_key_of_two_lists_signs_as_one_person
 );
 both!(
     sqlite_a_key_of_another_persons_list,
-    postgres_a_key_of_another_persons_list,
     a_key_of_another_persons_list_has_no_effect
 );
 both!(
     sqlite_an_unread_withdrawal_beside_a_whole_one,
-    postgres_an_unread_withdrawal_beside_a_whole_one,
     an_unread_withdrawal_holds_up_no_other
 );
 both!(
     sqlite_a_withdrawal_by_a_person_whose_list_is_not_decided,
-    postgres_a_withdrawal_by_a_person_whose_list_is_not_decided,
     an_undecided_list_waits
 );
 both!(
     sqlite_a_withdrawal_for_a_subject_whose_removal_is_not_read_yet,
-    postgres_a_withdrawal_for_a_subject_whose_removal_is_not_read_yet,
     a_subject_whose_removal_is_not_read_yet
 );
-both!(
-    sqlite_a_withdrawal_by_a_key_added_again,
-    postgres_a_withdrawal_by_a_key_added_again,
-    a_key_added_again
-);
+both!(sqlite_a_withdrawal_by_a_key_added_again, a_key_added_again);
 both!(
     sqlite_a_row_signed_under_the_devices_own_name,
-    postgres_a_row_signed_under_the_devices_own_name,
     a_row_under_the_devices_own_name
 );
 both!(
     sqlite_a_withdrawal_signed_under_the_devices_own_name,
-    postgres_a_withdrawal_signed_under_the_devices_own_name,
     a_withdrawal_under_the_devices_own_name
 );
 both!(
     sqlite_a_withdrawal_by_a_key_of_two_persons_lists,
-    postgres_a_withdrawal_by_a_key_of_two_persons_lists,
     a_key_of_two_persons_lists
 );
 both!(
     sqlite_the_cut_of_a_withdrawal_not_told_yet_waits,
-    postgres_the_cut_of_a_withdrawal_not_told_yet_waits,
     a_cut_waits
 );
 both!(
     sqlite_a_row_of_a_removed_device_stays_the_persons,
-    postgres_a_row_of_a_removed_device_stays_the_persons,
     a_row_of_a_removed_device
 );
 alone!(
     sqlite_the_authors_copy_of_a_removed_devices_row_stays,
-    postgres_the_authors_copy_of_a_removed_devices_row_stays,
     the_authors_copy_of_a_removed_devices_row
 );
 alone!(
     sqlite_the_authors_copy_stays_under_the_devices_own_name,
-    postgres_the_authors_copy_stays_under_the_devices_own_name,
     the_authors_copy_under_the_devices_own_name
 );
 alone!(
     sqlite_only_a_withdrawal_that_counts_waits_for_the_keys,
-    postgres_only_a_withdrawal_that_counts_waits_for_the_keys,
     only_one_that_counts_waits_for_the_keys
 );
 alone!(
     sqlite_a_removal_that_cites_a_carried_out_withdrawal,
-    postgres_a_removal_that_cites_a_carried_out_withdrawal,
     a_removal_that_cites_a_carried_out_withdrawal
 );
 alone!(
     sqlite_a_one_day_removal_does_not_wait_for_a_dropped_file,
-    postgres_a_one_day_removal_does_not_wait_for_a_dropped_file,
     a_one_day_removal_does_not_wait_for_the_file
 );
 alone!(
     sqlite_a_one_day_removal_that_cites_a_carried_out_withdrawal,
-    postgres_a_one_day_removal_that_cites_a_carried_out_withdrawal,
     a_one_day_removal_that_cites_a_carried_out_withdrawal,
     ignore = "case 27's end: the scene's list is dated now, so a landing a day after its removal is a future row; to be rebuilt on a list dated in the past"
 );

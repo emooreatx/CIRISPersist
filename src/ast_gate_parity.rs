@@ -79,11 +79,6 @@ const GUARDS: &[(&str, &str, &str)] = &[
         "src/ffi/pyo3.rs",
         "no_sync_signing_verb_is_called_from_persists_own_tree",
     ),
-    (
-        "pg-provisioner-env-read",
-        "src/store/postgres.rs",
-        "every_postgres_test_goes_through_the_provisioner",
-    ),
     ("cfg-test-forms", "", ""),
     // CIRISPersist#1003 — the serial_test key registry; new with its rule.
     ("serial-keys", "", ""),

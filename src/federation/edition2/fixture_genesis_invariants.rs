@@ -415,7 +415,7 @@ fn i2341_a_recovery_key_is_refused_as_a_signing_key() {
     valid(read(&recover_v2(&first, n), None, &pre, &roots));
 }
 
-#[cfg(any(feature = "sqlite", feature = "postgres"))]
+#[cfg(feature = "sqlite")]
 mod store {
     use std::sync::Arc;
 
@@ -648,24 +648,6 @@ mod store {
     #[tokio::test]
     async fn i2337_sqlite() {
         Box::pin(boots_holding("sqlite::memory:")).await;
-    }
-
-    #[cfg(feature = "postgres")]
-    #[tokio::test]
-    async fn i2335_i2336_postgres() {
-        let Some(dsn) = crate::test_pg::isolated_dsn() else {
-            return;
-        };
-        Box::pin(body(&dsn)).await;
-    }
-
-    #[cfg(feature = "postgres")]
-    #[tokio::test]
-    async fn i2337_postgres() {
-        let Some(dsn) = crate::test_pg::isolated_dsn() else {
-            return;
-        };
-        Box::pin(boots_holding(&dsn)).await;
     }
 }
 
