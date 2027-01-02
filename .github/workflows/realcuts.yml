@@ -1,0 +1,59 @@
+# Put this into .github/workflows to run it: README.md.
+name: power cuts under real file systems
+permissions: {contents: read, actions: read}
+concurrency: {group: 'real-cuts-${{ github.ref }}', cancel-in-progress: true}
+on:
+  push:
+    branches: ['try/realcuts**']
+jobs:
+  cuts:
+    name: ${{ matrix.group }}
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: {group: [before, mark, numbers]}
+    runs-on: ubuntu-latest
+    timeout-minutes: 118
+    defaults: {run: {shell: bash, working-directory: ceg-store/real-cuts}}
+    steps:
+    - uses: actions/checkout@v5
+    - name: what it needs
+      run: ./prepare.sh
+    - name: cut, open, look
+      env: {GH_TOKEN: '${{ github.token }}'}
+      run: |
+        set +e
+        ulimit -c 0
+        marks() { sudo ./real-cuts run work=store beside=1 busy=2 cuts=400 second=0 late=300 minutes=45 seeds=1..9999 keep=$PWD/kept "$@" 2>&1 | cut -c1-600 | tee result-${{ matrix.group }}.txt | grep -A30 '^== '; }
+        case ${{ matrix.group }} in
+        before) marks volume=f2fs-nobarrier;;
+        mark) marks volume=f2fs-nobarrier mistake=mark;;
+        numbers)
+          for seed in 10001 10105; do
+            case $seed in 10001) f=second-f2fs-6-Torn-11955173588861421967;; *) f=second-f2fs-6-Torn-14901470302921255331;; esac
+            mkdir -p old/$seed; [ -d old/all ] || gh run download 53252313053 -R "$GITHUB_REPOSITORY" -n store -D old/all
+            tar -C old/$seed --zstd -xf old/all/kept/$f.tar.zst disk; echo "DISK $seed"; sudo ./real-cuts said f2fs old/$seed/disk $seed
+          done
+          none="names=0 keys=0 size=300"; three="names=1 keys=3 size=300"; usual="names=2 keys=7 size=300"; wide="names=30 keys=10 size=2000"
+          for shape in "$none" "$three" "$usual" "$wide"; do for rows in 1000 20000 100000; do for cache in 8 16 32 64; do ./real-cuts asked $shape rows=$rows cache=$cache; done; done; done
+          for names in 5 10 15 20 25 40 60; do for rows in 1000 20000 100000; do ./real-cuts asked names=$names keys=10 size=2000 rows=$rows; done; done
+          for shape in "$none" "$three" "$usual" "$wide"; do for rows in 1000 20000; do ./real-cuts asked $shape rows=$rows flush=1 commits=200; done; done
+          ./real-cuts asked $usual rows=20000 commits=1 again=1; ./real-cuts asked $usual rows=200000 commits=1 again=1
+          one() { sudo ./real-cuts spent commits=640 "$@" 2>&1 | grep -v "blocks asked of" | tail -60; sudo rm -rf /dev/shm/real-cuts-spent-*; }
+          for v in ext4 f2fs; do for work in store sqlite-full; do
+            for shape in "$none" "$three" "$usual" "$wide"; do one volume=$v work=$work rows=20000 $shape; done
+            one volume=$v work=$work rows=1000 $usual; one volume=$v work=$work rows=100000 $usual
+          done; done
+          sudo ./price.sh /var/tmp 1500
+        ;;
+        esac
+    - name: make what is kept readable
+      if: always()
+      run: '[ ! -d kept ] || { sudo chown -R "$USER" kept; ls -la kept | head -50; }'
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: ${{ matrix.group }}
+        path: |
+          ceg-store/real-cuts/result-*.txt
+          ceg-store/real-cuts/kept
