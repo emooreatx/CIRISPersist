@@ -31,7 +31,10 @@
 //! `sealed_store_deleted_elsewhere`. The stores whose records are lost have a door of their own ([`CegBackend::delete_unnamed_sealed_pairs`]).
 //!
 //! **A deletion is written down before the first byte of a file goes** ([`Is::Deleting`]), and its last commit takes that record away with the pairs. Where it was cut off, each open of
-//! the store, of a path, and each deletion goes on with it first ([`go_on`]).
+//! the store, of a path, and each deletion goes on with it first ([`go_on`]). **It knows the file then, and never guesses it** ([`Deletes::its_file`]): by the hash of all its bytes, or by
+//! a random number that is in the record and that the wiping writes into the file first.
+//!
+//! **A store that a handle has open is never without a record for long** ([`LIVE`]): where it is lost, the next open or deletion writes it anew.
 //!
 //! **Where a file is** stands here in two records only, for hashes cannot be followed: in that of a deletion, as long as it lasts, and in that of a store that came from a file,
 //! sealed under the number of its move ([`placed`]). That number is in the file's mark, and here is its hash.
@@ -51,8 +54,8 @@ use serde::{Deserialize, Serialize};
 
 use super::named;
 use crate::encrypted_kv::{
-    delete_link, seal, unseal, with_key_of_row, HardwareRootResult, ItsFile, KVError, Keys,
-    MlsStateCustody, MlsStateDeleted, Sealed, UnnamedMlsStatesDeleted, XChaChaKvStore,
+    delete_link, is_the_one, seal, unseal, with_key_of_row, HardwareRootResult, ItsFile, KVError,
+    Keys, MlsStateCustody, MlsStateDeleted, Sealed, UnnamedMlsStatesDeleted, XChaChaKvStore, WAIT,
 };
 use crate::federation::at_rest_cascade::ContentMasterRow;
 use crate::federation::BlobError;
@@ -148,8 +151,12 @@ struct Deletes {
     place: Option<Place>,
     /// The link that led there.
     link: Option<(Names, Option<Place>)>,
-    /// How the file began ([`ItsFile::begins_with`]).
-    began: String,
+    /// What the file had ([`ItsFile::hash`]). None: there was none.
+    hash: Option<String>,
+    /// The random number that is in the file as soon as a byte of it may be gone ([`ItsFile::wipe`]).
+    sign: String,
+    /// The file is gone.
+    wiped: bool,
 }
 
 /// Where a file is, in clear.
@@ -242,21 +249,77 @@ fn put_record(batch: &mut Batch, id: &Id, kept: &Kept) -> Result<(), StoreError>
     Ok(())
 }
 
-/// **Write both copies anew where they are not the same**, or the next damage would take the one that is left. If that fails the log says so, and the open goes on.
-fn mend_copies(s: &Statements) {
+/// The stores that a handle has open, by this store's folder and their name: how many handles, and the record as the last open left it.
+static LIVE: Mutex<BTreeMap<(PathBuf, Id), (usize, Kept)>> = Mutex::new(BTreeMap::new());
+
+/// One handle in [`LIVE`].
+struct Live((PathBuf, Id));
+
+impl Live {
+    fn new(folder: PathBuf, id: Id, kept: Kept) -> Self {
+        let of = (folder, id);
+        let mut live = LIVE.lock();
+        let many = live.get(&of).map_or(0, |(many, _)| *many);
+        live.insert(of.clone(), (many + 1, kept));
+        Self(of)
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        let mut live = LIVE.lock();
+        if let Some((many, _)) = live.get_mut(&self.0) {
+            *many -= 1;
+            if *many == 0 {
+                live.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// The record of a store that a handle has open.
+fn live(store: &CegStore, folder: &Path, id: &Id) -> Result<Option<Kept>, StoreError> {
+    let kept = LIVE.lock().get(&(folder.to_owned(), *id)).cloned();
+    let Some((_, mut kept)) = kept else {
+        return Ok(None);
+    };
+    // another store came to its way since ([`Here::in_use`])
+    let all = records(store)?;
+    let mut others = all.iter().filter(|(other, _)| *other != id);
+    if others.any(|(_, other)| {
+        other
+            .as_ref()
+            .is_some_and(|other| other.names.way == kept.names.way)
+    }) {
+        kept.names.way.clear();
+    }
+    Ok(Some(kept))
+}
+
+/// **Write both copies anew where they are not the same**, or the next damage would take the one that is left; and where both are lost, if a handle has the store open. If that fails
+/// the log says so, and the call goes on.
+fn mend_records(s: &Statements, folder: &Path) {
     let mend = || -> Result<(), StoreError> {
         let _alone = s.lock();
+        let write = |id: &Id, kept: &Kept| {
+            let mut batch = Batch::default();
+            put_record(&mut batch, id, kept)?;
+            batch.write(s.store)
+        };
         for (id, (kept, same)) in both_copies(s.store)? {
             if let (Some(kept), false) = (kept, same) {
-                let mut batch = Batch::default();
-                put_record(&mut batch, &id, &kept)?;
-                batch.write(s.store)?;
+                write(&id, &kept)?;
+            }
+        }
+        for id in without_record(s.store)? {
+            if let Some(kept) = live(s.store, folder, &id)? {
+                write(&id, &kept)?;
             }
         }
         Ok(())
     };
     if let Err(e) = mend() {
-        tracing::warn!(error = %e, "the second copy of a record of sealed pairs was not written anew");
+        tracing::warn!(error = %e, "a record of sealed pairs was not written anew");
     }
 }
 
@@ -439,6 +502,7 @@ pub(crate) struct SealedPairs {
     id: Id,
     /// The file that its pairs came from, as long as they may be in it still.
     left: Rest,
+    _live: Live,
 }
 
 type Rest = Arc<Mutex<Option<Behind>>>;
@@ -622,12 +686,12 @@ impl CegBackend {
         };
         self.statements("open_sealed_pairs", move |s| {
             let _one = ONE.lock();
-            mend_copies(&s);
+            mend_records(&s, &folder);
             let nobodys = without_record(s.store)?.len();
             count_without_record(s.store, nobodys);
-            let left = go_on_with_all(&s, &folder, Some(&path))?;
+            let left = go_on_with_all(&s, &folder, &By::Open(&path))?;
             let opened = open(&s, &folder, &path, row, hardware, older, left);
-            let (id, keys, custody, is_left) = opened?;
+            let (id, kept, keys, custody, is_left) = opened?;
             if nobodys > 0 {
                 // this one may have been among them, and has its record again
                 count_without_record(s.store, without_record(s.store)?.len());
@@ -638,7 +702,12 @@ impl CegBackend {
                 said: false,
             });
             let left = Arc::new(Mutex::new(left));
-            let pairs = SealedPairs { backend, id, left };
+            let pairs = SealedPairs {
+                backend,
+                id,
+                left,
+                _live: Live::new(folder, id, kept),
+            };
             Ok((XChaChaKvStore::in_the_store(pairs, keys), custody))
         })
     }
@@ -655,13 +724,21 @@ impl CegBackend {
         self.statements("delete_sealed_pairs", move |s| {
             let _one = ONE.lock();
             let store = s.store;
+            mend_records(&s, &folder);
             let names = names(&folder, &path);
-            let mut before = go_on_with_all(&s, &folder, Some(&path))?;
+            let mut before = go_on_with_all(&s, &folder, &By::Order(&path))?;
             if let Some(e) = before.of(|d| d.is_of(&names)) {
                 return Err(e.into());
             }
-            let file = ItsFile::look(&path)?;
+            let file = ItsFile::look(&path, WAIT)?;
             let (found, known) = find(store, &names, file.mark.map(|m| m.0))?;
+            if matches!(known, Known::Unread) {
+                // the file may be a copy, and only the record could tell
+                let why = "the file here leads to a store whose record is lost, and it may be a copy of another path's file. Nothing was touched. First open every path that the host \
+                     knows: that writes the record anew, and then this call works. Where none of them opens, and the keys are not wanted any more: take this file away, and then call \
+                     Engine::delete_unnamed_mls_states";
+                return Err(says("sealed_store_unsure", why).into());
+            }
             if let (Known::Copying(kept) | Known::InUse(kept), Some((_, number))) =
                 (&known, &file.mark)
             {
@@ -669,12 +746,12 @@ impl CegBackend {
                 let own = is_by_mark.then(|| place_of(kept, number)).flatten();
                 for at in own.iter().flat_map(|own| own.both(&folder)) {
                     if file.is_a_copy_of(&at)? {
-                        let why = "this file is a copy of what is left of another path's store. Delete that store by its own path. Nothing was touched";
+                        let why = "this file is a copy of what is left of another path's store. Nothing was touched. To delete that store, call with its own path. Or is this one the original, and a copy was opened since? Then open this path once, and call again";
                         return Err(says("sealed_file_copied", why).into());
                     }
                 }
             }
-            let is_known = matches!(known, Known::Copying(_) | Known::InUse(_) | Known::Unread);
+            let is_known = matches!(known, Known::Copying(_) | Known::InUse(_));
             let goes = file.goes(is_known)?;
             step("what is deleted is found");
 
@@ -687,7 +764,9 @@ impl CegBackend {
                 place: place(&folder, &whole(&file_at(&path))),
                 path: names,
                 link,
-                began: file.begins_with(),
+                hash: file.hash()?,
+                sign: hex::encode(random()?),
+                wiped: false,
             };
             let mut id = None;
             if goes && file.has_something() {
@@ -700,8 +779,8 @@ impl CegBackend {
                 id = Some(new);
             }
             step("it is written down");
-            let link = file.link.clone();
-            let was_there = ends(&s, id, &deletes, &file, link.as_deref(), goes)?;
+            let links: Vec<_> = file.link.iter().filter(|_| goes).cloned().collect();
+            let was_there = ends(&s, id, &deletes, goes.then_some(&file), &links)?;
 
             let left = without_record(store)?.len();
             count_without_record(store, left);
@@ -719,10 +798,11 @@ impl CegBackend {
     }
 
     /// **The host ends all stores that nobody can name**: those with no record that can be read, in one commit. And it has judged the loss: what is lost by now makes no path
-    /// unsure any more.
+    /// unsure any more. One that a handle has open is not among them: its record is written anew in the same commit.
     pub(crate) fn delete_unnamed_sealed_pairs(
         &self,
     ) -> impl Future<Output = Result<UnnamedMlsStatesDeleted, KVError>> + Send + '_ {
+        let folder = self.open.path.clone();
         self.statements("delete_unnamed_sealed_pairs", move |s| {
             let _one = ONE.lock();
             let _alone = s.lock();
@@ -731,7 +811,13 @@ impl CegBackend {
             let lost = store.absence().facts_counted() as u64;
             let mut batch = Batch::default();
             let mut done = UnnamedMlsStatesDeleted::default();
+            let mut stay = BTreeSet::new();
             for id in without_record(store)? {
+                if let Some(kept) = live(store, &folder, &id)? {
+                    put_record(&mut batch, &id, &kept)?;
+                    stay.insert(id);
+                    continue;
+                }
                 done.stores += 1;
                 for at in under(store, PAIRS, &id)? {
                     done.pairs += 1;
@@ -740,7 +826,7 @@ impl CegBackend {
             }
             for (id, kept) in records(store)? {
                 // and the word about an earlier loss, for there is a new one
-                if kept.is_none_or(|kept| kept.is == Is::Judged) {
+                if !stay.contains(&id) && kept.is_none_or(|kept| kept.is == Is::Judged) {
                     without(&s, &mut batch, &id)?;
                 }
             }
@@ -778,23 +864,34 @@ fn without(s: &Statements, batch: &mut Batch, id: &Id) -> Result<(), StoreError>
     Ok(())
 }
 
-/// **The deletion itself, behind the look and the record `id`**: the file if it `goes`, the link, and the rest in one commit. Whether there was anything.
+/// **The deletion itself, behind the look and the record `id`**: the file, the word that it is gone, the links that led to it, and the rest in one commit. Whether there was anything.
 fn ends(
     s: &Statements,
     id: Option<Id>,
     deletes: &Deletes,
-    file: &ItsFile,
-    link: Option<&Path>,
-    goes: bool,
+    file: Option<&ItsFile>,
+    links: &[PathBuf],
 ) -> Done<bool> {
     let mut was_there = false;
-    if goes {
-        was_there |= file.wipe()?;
+    if let Some(file) = file {
+        was_there |= file.wipe(Some(&deletes.sign()?))?;
         step("its file is deleted");
-        if let Some(link) = link {
-            was_there |= delete_link(link)?;
-            step("its link is deleted");
-        }
+    }
+    if let Some(id) = id.filter(|_| !deletes.wiped) {
+        // from here on the file, its folder and the link can all be missing, and it is no riddle
+        let mut kept = Kept::that(Is::Deleting);
+        kept.deletes = Some(Deletes {
+            wiped: true,
+            ..deletes.clone()
+        });
+        let mut batch = Batch::default();
+        put_record(&mut batch, &id, &kept)?;
+        committed(s, batch)?;
+        step("it is written down that its file is gone");
+    }
+    for link in links {
+        was_there |= delete_link(link)?;
+        step("its link is deleted");
     }
     let _alone = s.lock();
     was_there |= ends_here(s, id, deletes)?;
@@ -873,40 +970,128 @@ impl Deletes {
         is(&self.path) || self.link.as_ref().is_some_and(|(link, _)| is(link))
     }
 
-    /// **Its file as it is now, and whether that goes.** `path`: what a host names now.
+    fn sign(&self) -> Result<Id, StoreError> {
+        let sign = hex::decode(&self.sign).ok();
+        let sign = sign.and_then(|sign| sign.try_into().ok());
+        sign.ok_or(StoreError::Invalid("the sign of a deletion"))
+    }
+
+    /// **Its file as it is now**, which is to be wiped. None: there is nothing to wipe. An error: nobody can know, and the deletion waits for the host.
     ///
-    /// At the path that the host had named, whatever is ours goes. Where this store's folder has moved since, a file that lies to it as the other one did can be somebody else's: that
-    /// one goes only if it is the same.
-    fn its_file(&self, folder: &Path, path: Option<&Path>) -> Result<(ItsFile, bool), KVError> {
-        let named = path.filter(|path| names(folder, path).at == self.path.at);
-        let at = match (named, &self.place) {
-            (Some(path), _) => path,
-            (None, Some(place)) if self.is_here(folder) => Path::new(&place.at),
-            (None, Some(Place { at, way })) => {
-                let file = ItsFile::look(&folder.join(way))?;
-                if file.is_the_one(&self.began) {
-                    return Ok((file, true));
-                }
-                if Path::new(at).symlink_metadata().is_ok() {
-                    let why = "a store is being deleted, and this store's folder has moved since without its file. Engine::delete_mls_state for the path that was named goes on";
-                    return Err(says("sealed_file_not_deleted", why));
-                }
-                // it is gone
-                return Ok((file, false));
-            }
-            (None, None) => {
-                let why = "a store is being deleted whose path is no text. The next call for that path goes on";
-                return Err(says("sealed_file_not_deleted", why));
+    /// What the host orders to be deleted goes. Without an order a file goes only if it is the one that it was ordered for ([`is_the_one`]): another one can be at its path, and where
+    /// this store's folder has moved, one of somebody else's can lie to it as that one did. And what is not there was wiped only if its folder is there.
+    fn its_file(
+        &self,
+        folder: &Path,
+        by: &By,
+        waits: Duration,
+    ) -> Result<Option<ItsFile>, KVError> {
+        if self.wiped {
+            return Ok(None);
+        }
+        let waits_for_the_host = |why: &str| Err(says("sealed_file_not_deleted", why));
+        let sign = self
+            .sign()
+            .map_err(|e| Failed::<KVError>::from(e).said("delete_sealed_pairs"))?;
+        let is_it = |at: &Path| is_the_one(at, self.hash.as_deref(), &sign);
+        let is_ordered = matches!(by, By::Order(_));
+        let named = by.path().map(|path| (path, names(folder, path).at));
+        let is = |names: &Names| named.as_ref().is_some_and(|(_, at)| *at == names.at);
+        let by_link = self.link.as_ref().is_some_and(|(link, _)| is(link));
+
+        let at = match (&named, &self.place) {
+            (Some((path, _)), _) if is(&self.path) => Some(*path),
+            (_, Some(place)) if by_link || self.is_here(folder) => Some(Path::new(&place.at)),
+            (_, Some(_)) => None,
+            (_, None) => {
+                return waits_for_the_host("a store is being deleted whose path is no text. The next call for that path goes on");
             }
         };
-        let file = ItsFile::look(at)?;
-        let goes = file.goes_on(&self.began)?;
-        Ok((file, goes))
+        if let Some(at) = at.map(file_at) {
+            let file = ItsFile::look(&at, waits)?;
+            if !is_ordered && file.is_there() && !is_it(&at)? {
+                return waits_for_the_host("a store is being deleted, and at its path is another file now than the one that was to go. It was not touched. Move it away, and the next call goes on. Or is it to go too? Then Engine::delete_mls_state for this path deletes it with the rest");
+            }
+            let was_there = self.hash.is_some();
+            if !is_ordered && !file.is_there() && was_there && !has_folder(&at) {
+                return waits_for_the_host(NO_FOLDER);
+            }
+            file.goes(true)?;
+            return Ok(Some(file));
+        }
+
+        let Some(place) = &self.place else {
+            return Ok(None);
+        };
+        let (old, new) = (Path::new(&place.at), folder.join(&place.way));
+        let file = ItsFile::look(&new, waits)?;
+        // one that cannot be read is not known to be it
+        let (is_new, is_old) = (is_it(&new)?, is_it(old).unwrap_or(false));
+        if is_new && is_old {
+            return waits_for_the_host("a store is being deleted, this store's folder has moved since, and what was to go is there twice: where it was, and where it lies to the folder now. Neither was touched. Engine::delete_mls_state for each path that is to go");
+        }
+        if is_old || !is_new && !is_ordered && old.symlink_metadata().is_ok() {
+            return waits_for_the_host("a store is being deleted, and this store's folder has moved since without its file. Engine::delete_mls_state for the path that was named goes on");
+        }
+        if !is_new && !is_ordered && file.is_there() {
+            return waits_for_the_host("a store is being deleted, this store's folder has moved since, and the file that lies to it now as that one did is another one. It was not touched. Engine::delete_mls_state for the path that was named ends this; for the path of this file it would delete this file");
+        }
+        if is_new || is_ordered {
+            file.goes(true)?;
+            return Ok(Some(file));
+        }
+        if self.hash.is_some() && place.has_lost_its_folder(folder) {
+            return waits_for_the_host(NO_FOLDER);
+        }
+        // it was wiped
+        Ok(None)
+    }
+
+    /// The links that lead to where its file was, or is now.
+    fn links(&self, folder: &Path, by: &By) -> Vec<PathBuf> {
+        let Some((_, link)) = &self.link else {
+            return vec![];
+        };
+        let all = link.iter().flat_map(|link| link.both(folder));
+        let all = all.chain(by.path().map(Path::to_owned));
+        let leads_there = |link: &PathBuf| {
+            let to = names(folder, link);
+            link.is_symlink() && (to.at == self.path.at || to.way == self.path.way)
+        };
+        let all: BTreeSet<_> = all.filter(leads_there).collect();
+        all.into_iter().collect()
     }
 
     /// This store's folder is where it was.
     fn is_here(&self, folder: &Path) -> bool {
         self.path.folder == names_of(folder, Path::new("")).folder
+    }
+}
+
+/// What a host hears where the file of a deletion may come back.
+const NO_FOLDER: &str = "a store is being deleted, and the folder of its file is not there. If it comes back, as with a volume, the next call goes on. If it is gone for good, \
+     Engine::delete_mls_state for the path that was named ends this";
+
+fn has_folder(file: &Path) -> bool {
+    file.parent().is_some_and(Path::is_dir)
+}
+
+/// Who goes on with the deletions that were cut off.
+enum By<'a> {
+    /// The open of the store.
+    Start,
+    /// The open of this path. **No order**: it only says where a file is.
+    Open(&'a Path),
+    /// The host orders the deletion of this path.
+    Order(&'a Path),
+}
+
+impl By<'_> {
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Start => None,
+            Self::Open(path) | Self::Order(path) => Some(path),
+        }
     }
 }
 
@@ -928,16 +1113,23 @@ impl Left {
 /// The name in `News::unfinished` for deletions that are not at their end.
 const DELETIONS: &str = "sealed_pairs_being_deleted";
 
-/// **Go on with every deletion that was cut off.** The host has ordered it, so nobody has to ask for it again. `path`: what a host names now. What could not be done is in the
-/// news, and is tried again by the next call.
-fn go_on_with_all(s: &Statements, folder: &Path, path: Option<&Path>) -> Result<Left, StoreError> {
+/// **Go on with every deletion that was cut off.** The host has ordered it, so nobody has to ask for it again. What could not be done is in the news, and is tried again by the next call.
+///
+/// **Only for who has the file of the path that is asked for does this wait.** The others are tried once, so that they do not add up.
+fn go_on_with_all(s: &Statements, folder: &Path, by: &By) -> Result<Left, StoreError> {
     let (mut left, mut ended) = (vec![], false);
+    let named = by.path().map(|path| names(folder, path));
     for (id, kept) in records(s.store)? {
         let Some(deletes) = kept.and_then(|kept| kept.deletes) else {
             continue;
         };
-        match go_on(s, folder, &id, &deletes, path) {
-            Ok(()) => ended |= path.is_some_and(|path| deletes.is_of(&names(folder, path))),
+        let is_its = named.as_ref().is_some_and(|named| deletes.is_of(named));
+        let (by, waits) = match is_its {
+            true => (by, WAIT),
+            false => (&By::Start, Duration::ZERO),
+        };
+        match go_on(s, folder, &id, &deletes, by, waits) {
+            Ok(()) => ended |= is_its,
             Err(e) => {
                 tracing::error!(error = %e, "a deletion of sealed pairs that the host ordered is not at its end");
                 left.push((deletes, e));
@@ -955,23 +1147,24 @@ fn go_on(
     folder: &Path,
     id: &Id,
     deletes: &Deletes,
-    path: Option<&Path>,
+    by: &By,
+    waits: Duration,
 ) -> Result<(), KVError> {
-    let (file, goes) = deletes.its_file(folder, path)?;
-    let link = deletes.link.as_ref().and_then(|(_, place)| place.as_ref());
-    let link = link.map(|link| match deletes.is_here(folder) {
-        true => PathBuf::from(&link.at),
-        false => folder.join(&link.way),
-    });
-    let link = link.or(file.link.clone());
-    let done = ends(s, Some(*id), deletes, &file, link.as_deref(), goes);
+    let file = deletes.its_file(folder, by, waits)?;
+    let links = deletes.links(folder, by);
+    let is_ordered = matches!(by, By::Order(_));
+    if deletes.link.is_some() && links.is_empty() && !deletes.wiped && !is_ordered {
+        let why = "a store is being deleted whose path was a link, and the link is not there any more, or leads elsewhere. Nothing was touched. Engine::delete_mls_state for the path that was named goes on";
+        return Err(says("sealed_file_not_deleted", why));
+    }
+    let done = ends(s, Some(*id), deletes, file.as_ref(), &links);
     done.map(drop).map_err(|e| e.said("delete_sealed_pairs"))
 }
 
 /// **At the open of the store**: what was cut off goes on. No fault of it keeps the store shut.
 pub(in crate::store::ceg) fn at_open(s: &Statements, folder: &Path) {
     let _one = ONE.lock();
-    if let Err(e) = go_on_with_all(s, folder, None) {
+    if let Err(e) = go_on_with_all(s, folder, &By::Start) {
         tracing::warn!(error = %e, "whether deletions of sealed pairs were cut off is not known");
     }
 }
@@ -1003,6 +1196,16 @@ impl Place {
     /// As it was, and as it is where all files have moved together.
     fn both(&self, folder: &Path) -> [PathBuf; 2] {
         [PathBuf::from(&self.at), folder.join(&self.way)]
+    }
+
+    /// Its folder is not there, neither as it was nor as it lies to this store's folder now. **Where all of it has moved together it has not lost it**: then the folder that both were in
+    /// is gone from its old place too.
+    fn has_lost_its_folder(&self, folder: &Path) -> bool {
+        let [old, new] = self.both(folder);
+        let way = Path::new(&self.way).components();
+        let below = way.filter(|c| matches!(c, std::path::Component::Normal(_)));
+        let of_both = old.ancestors().nth(below.count());
+        !has_folder(&new) || !has_folder(&old) && of_both.is_some_and(Path::is_dir)
     }
 }
 
@@ -1090,8 +1293,8 @@ fn of_the_file(why: Refused) -> KVError {
     }
 }
 
-/// What an open gives: the store's name, its keys, and whether the file that it came from may have its pairs still.
-type Opened = (Id, Keys, MlsStateCustody, bool);
+/// What an open gives: the store's name, its record, its keys, and whether the file that it came from may have its pairs still.
+type Opened = (Id, Kept, Keys, MlsStateCustody, bool);
 
 fn open(
     s: &Statements,
@@ -1290,7 +1493,13 @@ fn open(
             }
         }
     }
-    Ok((id, keys, custody, is_left))
+    let kept = records(store)?.remove(&id).flatten();
+    let kept = match kept {
+        Some(kept) => kept,
+        // it could not be written
+        None => here.record(Is::InUse, here.verifier.as_ref())?,
+    };
+    Ok((id, kept, keys, custody, is_left))
 }
 
 /// Is this the file that the pairs here came from? **Its mark says so, by the random number of the move**, and a file without a mark is none. Another key in it can only say no.
@@ -1364,18 +1573,17 @@ impl Here<'_> {
         batch.write(self.s.store)
     }
 
-    /// The two copies of its record.
-    fn says(&self, batch: &mut Batch, is: Is, verifier: Option<&Sealed>) -> Result<(), StoreError> {
-        let kept = Kept {
+    fn record(&self, is: Is, verifier: Option<&Sealed>) -> Result<Kept, StoreError> {
+        Ok(Kept {
             is,
             verifier: verifier.map(written).transpose()?.map(hex::encode),
             ..self.kept.clone()
-        };
-        let kept = encode(&kept)?;
-        for at in records_of(&self.id) {
-            batch.put(STORES, at, kept.clone());
-        }
-        Ok(())
+        })
+    }
+
+    /// The two copies of its record.
+    fn says(&self, batch: &mut Batch, is: Is, verifier: Option<&Sealed>) -> Result<(), StoreError> {
+        put_record(batch, &self.id, &self.record(is, verifier)?)
     }
 
     /// **From now on the pairs here are the truth.** One commit, with the pair that tells the key where there is none.
