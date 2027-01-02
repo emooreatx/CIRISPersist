@@ -4,6 +4,10 @@
 
 #![allow(dead_code)]
 
+#[path = "on_disk.rs"]
+pub mod on_disk;
+pub use on_disk::found_on_disk;
+
 use ciris_keyring::MlDsa65SoftwareSigner;
 use ciris_persist::ask::produce::{
     content_row, content_withdraw, found_room, further_voice, key_record, occurrence, BindingScope,
@@ -17,7 +21,6 @@ use ciris_persist::signing::LocalSigner;
 use ciris_persist::Engine;
 use ciris_verify_core::cde::Value;
 use ed25519_dalek::SigningKey;
-use std::path::Path;
 use std::sync::Arc;
 
 pub struct Person {
@@ -57,38 +60,9 @@ pub async fn typed_person(seed: u8, dsn: &str, identity_type: &str) -> Person {
     }
 }
 
-pub fn found_on_disk(root: &Path, marks: &[Vec<u8>]) -> Vec<(String, String)> {
-    let mut hits = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&p) else {
-                continue;
-            };
-            for m in marks {
-                if bytes.windows(m.len()).any(|w| w == m.as_slice()) {
-                    hits.push((
-                        p.display().to_string(),
-                        String::from_utf8_lossy(m).into_owned(),
-                    ));
-                }
-            }
-        }
-    }
-    hits
-}
-
 /// `head`: the place the occurrence names as the person's record. `None`
 /// names the person's own record; `Some(id)` names a row that may not be
-/// held, so the person cannot be read from it.
+/// held, so the person cannot be read from it. Answers with the row that adds it.
 pub async fn add_device_at(
     store: &Engine,
     p: &Person,
@@ -96,7 +70,21 @@ pub async fn add_device_at(
     at_ms: u64,
     concluded: bool,
     head: Option<[u8; 32]>,
-) {
+) -> RowId {
+    add_device_with(store, p, dev, at_ms, concluded, head, None).await
+}
+
+/// [`add_device_at`] with the content keys the device states,
+/// `(x25519, ml_kem_768)`.
+pub async fn add_device_with(
+    store: &Engine,
+    p: &Person,
+    dev: &Person,
+    at_ms: u64,
+    concluded: bool,
+    head: Option<[u8; 32]>,
+    keys: Option<(&[u8], &[u8])>,
+) -> RowId {
     let rec = key_record(&KeyRecord {
         key: &dev.key,
         identity_types: &["user"],
@@ -129,7 +117,7 @@ pub async fn add_device_at(
             asserted_at_ms: at_ms,
             valid_until_ms: None,
             hardware_attestation: None,
-            encryption_pubkeys: None,
+            encryption_pubkeys: keys,
             transport: None,
             dial_hints: &[],
             head: &head.0,
@@ -153,6 +141,7 @@ pub async fn add_device_at(
             .await
             .expect("device add held");
     }
+    RowId::of_statement(&by_p).expect("row id")
 }
 
 /// Where the marker is looked for.
@@ -209,6 +198,12 @@ pub async fn table_places(dsn: &str, mark: &[u8]) -> Vec<(String, usize)> {
         .await
         .expect("connect to the node's database");
     tokio::spawn(conn);
+    places_in(&c, mark).await
+}
+
+/// [`table_places`] of the database `c` is connected to.
+#[cfg(feature = "postgres")]
+pub async fn places_in(c: &tokio_postgres::Client, mark: &[u8]) -> Vec<(String, usize)> {
     let cols = c
         .query(
             "SELECT table_schema, table_name, column_name, data_type \

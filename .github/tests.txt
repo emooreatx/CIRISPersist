@@ -1,0 +1,2 @@
+--test rev_kernel2 --success-output immediate --failure-output immediate
+test(=sqlite_unread_answers) or test(=sqlite_another_rooms_acts)
