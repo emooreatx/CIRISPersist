@@ -1962,6 +1962,20 @@ mod in_the_store {
                     assert!(bytes_in(&left) == before, "open, known: {is_known}");
                 }
             }
+            if !has_ours {
+                // nor where nothing can be read in it before its journal is played back
+                let torn = home.path().join("torn");
+                copy_folder(&left, &torn);
+                let (path, mut bytes) = (torn.join("rooms.db"), before["rooms.db"].clone());
+                bytes[100..4096].fill(0xA5);
+                std::fs::write(&path, bytes).unwrap();
+                let torn_before = bytes_in(&torn);
+                let said = why(&engine, &path).await;
+                assert!(said.contains("sealed_file_unread"), "{said}");
+                let said = engine.delete_mls_state(&path).await.unwrap_err();
+                assert!(said.to_string().contains("sealed_file_unread"), "{said}");
+                assert!(bytes_in(&torn) == torn_before);
+            }
             // and it was one that is played back
             let c = Connection::open(&path).unwrap();
             c.query_row("SELECT count(*) FROM filler", [], |r| r.get::<_, i64>(0))
@@ -2104,6 +2118,10 @@ mod in_the_store {
                     // the newest pairs are in the write-ahead file alone
                     c.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0")
                         .unwrap();
+                    // it reads, so the other one is not the last that closes the file
+                    assert_eq!(lines(&file, "encrypted_kv"), 61);
+                    c.query_row("SELECT count(*) FROM encrypted_kv", [], |_| Ok(()))
+                        .unwrap();
                     let kv = open(&on_sqlite(&row).await, &file).await;
                     kv.put(SPACES[0], b"newer", b"1").await.unwrap();
                     pairs.insert((SPACES[0].into(), b"newer".to_vec()), b"1".to_vec());
@@ -2150,13 +2168,20 @@ mod in_the_store {
     }
 
     /// Each sync of the wiping comes behind its zeros and before the name goes, the folder's behind all names, and the pairs go with their records, in one commit.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_order_of_a_deletion() {
+    #[test]
+    fn the_order_of_a_deletion() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let home = tempfile::tempdir().unwrap();
-        with_a_file(home.path(), 30).await;
         let path = home.path().join("rooms.db");
-        let engine = on_ceg(home.path().join("store")).await;
-        drop(open(&engine, &path).await);
+        let engine = rt.block_on(async {
+            with_a_file(home.path(), 30).await;
+            let engine = on_ceg(home.path().join("store")).await;
+            drop(open(&engine, &path).await);
+            engine
+        });
         assert_eq!(bytes_in(home.path()).len(), 1, "the file alone");
         let steps = Arc::new(Mutex::new(vec![]));
         let to = steps.clone();
@@ -2192,6 +2217,8 @@ mod in_the_store {
         let home = tempfile::tempdir().unwrap();
         with_a_file(home.path(), 30).await;
         let (path, other) = (home.path().join("rooms.db"), home.path().join("calls.db"));
+        // an open of a store that is in use here does not wait for who has its file, but it does for a deletion
+        open(&on_ceg(home.path().join("store")).await, &path).await;
         assert!(!deletes_to_its_end(home.path(), "it is written down"));
         let somebody = Connection::open(&path).unwrap();
         somebody.execute_batch("BEGIN IMMEDIATE").unwrap();
@@ -2261,6 +2288,15 @@ mod in_the_store {
             .iter()
             .any(|u| u.work == "sealed_pairs_being_deleted"));
         assert!(a.join("rooms.db").exists());
+        // the path that lies to the store as that one did is not told that it had nothing
+        let way = b.join("rooms.db");
+        let said = engine.delete_mls_state(&way).await.unwrap_err();
+        assert!(
+            said.to_string().contains("sealed_file_not_deleted"),
+            "{said}"
+        );
+        let said = why(&engine, &way).await;
+        assert!(said.contains("sealed_file_not_deleted"), "{said}");
         assert!(all(&open(&engine, &a.join("rooms.db")).await)
             .await
             .is_empty());
@@ -2460,7 +2496,7 @@ mod in_the_store {
     async fn an_empty_file_is_no_dead_end() {
         let home = tempfile::tempdir().unwrap();
         let store = home.path().join("store");
-        drop(on_ceg(&store).await);
+        _ = master(&on_ceg(&store).await).await;
         for_tests::say_facts_were_lost(&store).unwrap();
         let engine = on_ceg(&store).await;
         let path = home.path().join("rooms.db");
@@ -2505,6 +2541,17 @@ mod in_the_store {
             assert!(engine.delete_mls_state(&path).await.unwrap().was_there);
             assert!(!path.exists());
         }
+        // a copy of everything, the store too: each has its own
+        let home = tempfile::tempdir().unwrap();
+        let (a, b) = (home.path().join("a"), home.path().join("b"));
+        let (_, pairs) = with_a_file(&a, 30).await;
+        open(&on_ceg(a.join("store")).await, &a.join("rooms.db")).await;
+        copy_folder(&a, &b);
+        let engine = on_ceg(b.join("store")).await;
+        let done = engine.delete_mls_state(b.join("rooms.db")).await.unwrap();
+        assert!(done.was_there && bytes_in(&b).is_empty());
+        let kv = open(&on_ceg(a.join("store")).await, &a.join("rooms.db")).await;
+        assert!(all(&kv).await == pairs && bytes_in(&a).len() == 1);
         // the file itself has gone to another place, where the store finds it by its mark alone
         let home = tempfile::tempdir().unwrap();
         with_a_file(home.path(), 30).await;
@@ -3178,6 +3225,10 @@ const MUTANTS: &[(&str, &str)] = &[
     (
         "copy_only_at",
         "in_the_store::a_copy_of_the_emptied_file_deletes_nothing",
+    ),
+    (
+        "not_recounted",
+        "in_the_store::a_store_without_a_record_is_not_deleted_by_a_path",
     ),
     (
         "copy_unseen",

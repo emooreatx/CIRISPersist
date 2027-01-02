@@ -625,10 +625,15 @@ impl CegBackend {
         self.statements("open_sealed_pairs", move |s| {
             let _one = ONE.lock();
             mend_copies(&s);
-            count_without_record(s.store, without_record(s.store)?.len());
+            let nobodys = without_record(s.store)?.len();
+            count_without_record(s.store, nobodys);
             let left = go_on_with_all(&s, &folder, Some(&path))?;
             let opened = open(&s, &folder, &path, row, hardware, older, left);
             let (id, keys, custody, is_left) = opened?;
+            if nobodys > 0 && !crate::encrypted_kv::bad("not_recounted") {
+                // this one may have been among them, and has its record again
+                count_without_record(s.store, without_record(s.store)?.len());
+            }
             let left = is_left.then(|| Behind {
                 path,
                 tried: monotonic_now(),

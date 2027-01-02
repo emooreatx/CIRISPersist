@@ -1060,9 +1060,10 @@ fn folder_synced(of: &Path) {
 /// A file of ours whose tables are only in its write-ahead file looks the same. Where there is such a file this says no, and who opens it has to look once more ([`Tables::of`]).
 #[cfg(feature = "ceg")]
 pub(crate) fn is_somebodys(file: &Path) -> std::io::Result<bool> {
-    let what = looks_like(file)?.0;
+    let (what, (_, begins)) = looks_like(file)?;
     let others = match (what, tables_as_they_lie(file)) {
-        (What::Zeros, _) => return Ok(true),
+        // with a head SQLite can tell: a database without a table can look so
+        (What::Zeros, _) if begins != HEAD => return Ok(true),
         (_, Ok(tables)) if tables.ours > 0 => return Ok(false),
         // it is damaged, or in the middle of a write, and its first page has our names
         (What::Ours, Err(_)) => return Ok(false),
