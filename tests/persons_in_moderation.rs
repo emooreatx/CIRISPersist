@@ -1,6 +1,7 @@
 //! A member's second device speaks for its person in the moderation reads:
 //! its rows are the person's, whichever device signed first, and a stranger
-//! who only names the person is nobody. Every row is made by a producer, signed
+//! who only names the person is nobody. What a device signed stays its person's
+//! once it is off their list (CIRISPersist#1450). Every row is made by a producer, signed
 //! by its device's own key and put through the statement door.
 //!
 //! Postgres runs when `CIRIS_PERSIST_TEST_PG_URL` is set; the people are
@@ -245,6 +246,7 @@ async fn world(dsn: &str, owner: usize) -> World {
         &c.pen,
         &act(&group, &head, 1600),
         &Flag {
+            after: &[],
             item: &item.0,
             author: &c.pen.iss,
             class: "reported",
@@ -386,8 +388,8 @@ async fn act_author_body(dsn: &str) {
 }
 
 /// The second device is removed (it revokes itself after `after`): an act it
-/// signed before the removal still has the moderator as its author, and what
-/// it signs after reaches no read. Printed where the answer is not the same.
+/// signed before the removal still has the moderator as its author and needs the
+/// same voices against it, and what it signs after reaches no read.
 async fn removed_device_act_body(dsn: &str) {
     let w = world(dsn, 0).await;
     let (a, c) = (&w.ps[0], &w.ps[2]);
@@ -436,14 +438,13 @@ async fn removed_device_act_body(dsn: &str) {
     );
     let one = act_standing(dir.as_ref(), &w.gid, &first, now).await;
     let two = act_standing(dir.as_ref(), &w.gid, &before, now).await;
-    eprintln!("REMOVED D2, act before: first device {one:?}\nsecond device {two:?}");
-    if let (Ok(one), Ok(two)) = (&one, &two) {
-        eprintln!(
-            "REMOVED D2: author equal {}, needed equal {}",
-            one.author == two.author,
-            one.missing.needed == two.missing.needed
-        );
-    }
+    let (one, two) = (
+        one.expect("the first reads"),
+        two.expect("the second reads"),
+    );
+    assert_eq!(one.author, a.pen.iss);
+    assert_eq!(two.author, a.pen.iss, "the act is the moderator's");
+    assert_eq!(one.missing, two.missing, "the same voices are needed");
     if after_put.is_ok() {
         let id = RowId::of_statement(&after).unwrap();
         let r = act_standing(dir.as_ref(), &w.gid, &id, now).await;
@@ -467,6 +468,7 @@ async fn by_moderator_body(dsn: &str) {
             pen,
             &act(&w.group, &w.head, at),
             &Flag {
+                after: &[],
                 item: &w.item.0,
                 author: &c.pen.iss,
                 class: "infohazard",

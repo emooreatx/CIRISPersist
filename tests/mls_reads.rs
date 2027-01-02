@@ -33,6 +33,7 @@ use ciris_persist::federation::edition2::ingest::StatementOutcome;
 use ciris_persist::federation::edition2::names::RowId;
 use ciris_persist::federation::edition2::produce::{composite_public_key, signer_identity};
 use ciris_persist::federation::erasable::with_disclosures;
+use ciris_persist::present::k5::mls::CommitHead;
 use ciris_persist::signing::LocalSigner;
 use ciris_persist::Engine;
 use ed25519_dalek::SigningKey;
@@ -491,13 +492,14 @@ async fn found_in(stores: &[&Engine], p: &Person, a: &Person, tag: &str) -> Room
         })
         .collect();
     let nonce: [u8; 32] = sha2::Sha256::digest(format!("{tag}{}", uuid::Uuid::new_v4())).into();
+    let holder = [p.pen.iss.as_str()];
     let founded = found_room(
         &p.pen,
         &Founding {
             kind: GroupKind::Community,
             name: "mls reads",
             founders: &founders,
-            duty_holders: &[],
+            duty_holders: &[("moderate", &holder)],
             consensus_protocol: "majority",
             founded_at_ms: 1_000,
             nonce: &nonce,
@@ -778,7 +780,24 @@ fn end_of(v: &[VouchEnd], id: RowId) -> Option<VouchEndHow> {
     v.iter().find(|e| e.vouch == id).map(|e| e.how)
 }
 
+/// v63.8.0 — an end of a busy device names its vouches though more than 64 newer
+/// rows of it are tips: without them every Commit whose tree held the device
+/// stops standing.
+async fn an_old_vouch_is_named(w: &Vw) {
+    let old = vouch(w, [0x71; 32], 500, 500 + 10 * DAY, 1_500, RoomVoice::Public).await;
+    let on = [&w.p.engine];
+    for i in 0..70 {
+        commit_in(&on, &w.p, &w.group, &w.head, &[], 500_000 + i).await;
+    }
+    let dir = w.p.engine.federation_directory();
+    let named = ciris_persist::ask::party::trusted_through_of(dir.as_ref(), &w.p.pen.iss).await;
+    let named = named.expect("the rows an end names");
+    assert_eq!(named.len(), 64);
+    assert!(named.contains(&old), "the vouch is among them");
+}
+
 async fn vouch_cases(dsn: &str) {
+    an_old_vouch_is_named(&world(dsn).await).await;
     let w = world(dsn).await;
     let me = w.p.pen.iss.clone();
     let l = |b: u8| [b; 32];
@@ -1317,6 +1336,11 @@ struct Removal {
 }
 
 async fn removal_scene(dsn: &str, w: &Vw, leaf: u8) -> Removal {
+    removal_that_names(dsn, w, leaf, true).await
+}
+
+/// The same, and whether the removal holds b's vouch good.
+async fn removal_that_names(dsn: &str, w: &Vw, leaf: u8, the_vouch: bool) -> Removal {
     let l = |b: u8| [b; 32];
     let p_rec = RowId::of_statement(&w.p.record).unwrap();
     let b = person(dsn, "user").await;
@@ -1355,6 +1379,7 @@ async fn removal_scene(dsn: &str, w: &Vw, leaf: u8) -> Removal {
     )
     .await;
     w.pres.borrow_mut().extend(mb.creds);
+    let held_good = [mb.id.0];
     // the person removes b: p proposes, h assents
     let cites: Vec<[u8; 32]> = [p_rec, rec_b, rec_h, add_b, add_h, yes_row]
         .iter()
@@ -1376,7 +1401,7 @@ async fn removal_scene(dsn: &str, w: &Vw, leaf: u8) -> Removal {
             // b's vouch is held good (Kernel 0.7.4: a removal disowns the
             // removed device's acts it does not name), so a Commit that
             // seated b before the removal still stands.
-            trusted_through: &[mb.id.0],
+            trusted_through: if the_vouch { &held_good } else { &[] },
             asserted_at_ms: 3_000,
         },
     )
@@ -1418,6 +1443,83 @@ async fn removal_scene(dsn: &str, w: &Vw, leaf: u8) -> Removal {
         vouch: mb.id,
     }
 }
+
+/// **A removed device leaves its room's group a head, also where the removal names none of its acts**
+/// (CC 2.7.10, CC 3.3.6.4; Kernel 0.16.0). The Commit that seated it was made while it was on the
+/// list, and stands. Whoever goes on makes the next one without it, and that one stands, too.
+async fn a_removal_leaves_the_group_a_head(dsn: &str) {
+    for (the_vouch, leaf) in [(true, 0x75), (false, 0x76)] {
+        let w = world(dsn).await;
+        let l = |b: u8| [b; 32];
+        let chat = MlsGroup::Chat { gen: 0 };
+        let me = w.p.pen.iss.clone();
+        let vp = vouch(
+            &w,
+            l(leaf + 4),
+            500,
+            500 + 10 * DAY,
+            2_000,
+            RoomVoice::Public,
+        )
+        .await;
+        let r = removal_that_names(dsn, &w, leaf, the_vouch).await;
+        let pen_h = Pen {
+            kid: r.h.pen.kid,
+            iss: me.clone(),
+        };
+        let mh = make_vouch(
+            &r.h,
+            &pen_h,
+            &[&w.p.engine],
+            &[],
+            l(leaf + 8),
+            &[&w.group],
+            (500, 500 + 10 * DAY, 2_100),
+            RoomVoice::Public,
+        )
+        .await;
+        w.pres.borrow_mut().extend(mh.creds.clone());
+        let with_b = commit_naming(&w, &[r.add_b, r.add_h, r.yes_row], 6_000).await;
+        let mut st = MlsState {
+            trees: [(
+                with_b,
+                vec![me.clone(), r.b.pen.iss.clone(), r.h.pen.iss.clone()],
+            )]
+            .into_iter()
+            .collect(),
+            vouches: [vp, r.vouch, mh.id].into_iter().collect(),
+        };
+        let e = &w.p.engine;
+        let what = format!("the removal names the vouch: {the_vouch}");
+        let head = e
+            .mls_commit_head(&w.gid, &[], chat, Trees::Stated(&st))
+            .await
+            .expect("read");
+        assert_eq!(head.head, CommitHead::One(with_b), "{what}");
+        let ended = e
+            .mls_uncited_key_endings(&w.gid, &[], chat, Trees::Stated(&st))
+            .await
+            .expect("read");
+        let ended: Vec<_> = ended
+            .into_iter()
+            .filter(|x| x.device == r.b.pen.iss)
+            .collect();
+        assert_eq!(ended.len(), 1, "{what}: {ended:?}");
+        let without_b = commit_after(&w, &with_b, &ended[0].cite, 6_110).await;
+        st.trees
+            .insert(without_b, vec![me.clone(), r.h.pen.iss.clone()]);
+        let head = e
+            .mls_commit_head(&w.gid, &[], chat, Trees::Stated(&st))
+            .await
+            .expect("read");
+        assert_eq!(head.head, CommitHead::One(without_b), "{what}");
+    }
+}
+
+both!(
+    a_removed_device_leaves_its_group_a_head,
+    a_removal_leaves_the_group_a_head
+);
 
 /// A vouch whose SIGNING KEY was ended is at its end: `VouchEndHow::KeyEnded`,
 /// where the ending is in the anchor's causal past (CC M11''), whether the key
@@ -1649,9 +1751,11 @@ async fn added_back(dsn: &str) {
     );
     // A Commit whose past holds the removal and its answer, but neither the
     // add back nor h's answer that landed it. The vouch names the add back;
-    // the answer is held here and in neither past. The Kernel's Commit
-    // reading (`mls::vouches_for_commit`, Kernel 0.8.0) reads the return over
-    // everything held: it stands, and the vouch naming it counts.
+    // the answer is held here and in neither past. Kernel 0.8.0 to 0.12.3 read
+    // the return over everything held. Since 0.16.0 it is read over the two
+    // pasts, so that every node reads alike, and the return has not landed
+    // there: the vouch does not count at this Commit. (What a vouch or a Commit
+    // is to name of such a return is before the Kernel and the Constitution.)
     let at2 = commit_naming(
         &w,
         &[r.add_b, r.add_h, r.yes_row, r.ev_row, r.vote_row],
@@ -1661,8 +1765,8 @@ async fn added_back(dsn: &str) {
     let e2 = ends_at(&w, &at2).await;
     assert_eq!(
         end_of(&e2, named.id),
-        None,
-        "the return's landing answer is held, in neither past: the vouch is not at an end: {e2:?}"
+        Some(VouchEndHow::KeyEnded),
+        "the return's landing answer is in neither past: {e2:?}"
     );
     assert_eq!(
         end_of(&e2, unnamed.id),
@@ -1678,8 +1782,8 @@ async fn added_back(dsn: &str) {
         &read_at(&w, l(0x45), &at2).await,
         named.id,
         &r.b.pen.iss,
-        VouchStatus::Live,
-        "the vouch naming the new place counts at a Commit that names no answer of it",
+        VouchStatus::NotLive,
+        "nor does the vouch count at a Commit that names no answer of it",
     );
 }
 
