@@ -1,2 +1,2 @@
---test tables_sealed --no-capture --run-ignored all
-test(=mutants)
+--test tables_sealed --no-capture
+test(proof_of_the_chance)

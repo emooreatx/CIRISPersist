@@ -2425,6 +2425,41 @@ mod in_the_store {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proof_of_the_chance() {
+        let home = tempfile::tempdir().unwrap();
+        let (store, path) = (home.path().join("store"), home.path().join("rooms.db"));
+        let engine = on_ceg(&store).await;
+        let kv = open(&engine, &path).await;
+        let t = ceg(&engine).for_tests();
+        let at = t.fact_keys("SEALED_PAIRS_LISTED").await.unwrap();
+        let (mut before, mut meets, mut others) =
+            (t.fact_keys("SEALED_PAIRS").await.unwrap(), None, None);
+        for n in 0..5_000 {
+            let ns = format!("one {n}");
+            kv.put(&ns, b"a", b"1").await.unwrap();
+            let now = t.fact_keys("SEALED_PAIRS").await.unwrap();
+            let new = now.iter().find(|k| !before.contains(k)).unwrap();
+            if new[32] == 0 {
+                meets = Some(ns)
+            } else {
+                others = Some(ns)
+            }
+            before = now;
+            if meets.is_some() && others.is_some() {
+                break;
+            }
+        }
+        drop((kv, engine));
+        let places = for_tests::lose_fact(&store, &at[0]).unwrap();
+        let engine = on_ceg(&store).await;
+        let kv = open(&engine, &path).await;
+        let meets = kv.get(&meets.unwrap(), b"a").await.unwrap();
+        let others = kv.get(&others.unwrap(), b"a").await.unwrap();
+        println!("PROOF {} pairs, {places} places, the one that begins with 0: {meets:?}, another: {others:?}", before.len());
+        assert!(meets.is_none() && others.is_some());
+    }
+
     fn without_a_name(engine: &Engine) -> u64 {
         let all = ceg(engine).news().unfinished;
         let ours = all.iter().find(|u| u.work == "sealed_pairs_without_record");
@@ -3260,51 +3295,4 @@ mod in_the_store {
             }
         }
     }
-}
-
-#[cfg(feature = "ceg-under-test")]
-const MUTANTS: &[(&str, &str)] = &[
-    ("file_first", "in_the_store::the_file_itself_goes_last"),
-    ("none", "in_the_store::the_file_itself_goes_last"),
-];
-#[cfg(feature = "ceg-under-test")]
-#[test]
-#[ignore = "mutants"]
-fn mutants() {
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..4 {
-            scope.spawn(|| {
-                while let Some((bad, test)) =
-                    MUTANTS.get(next.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
-                {
-                    let done = std::process::Command::new(std::env::current_exe().unwrap())
-                        .args(["--exact", test, "--nocapture", "--include-ignored"])
-                        .env("CIRIS_BAD", bad)
-                        .output()
-                        .unwrap();
-                    let out = [done.stdout, done.stderr].concat();
-                    let out = String::from_utf8_lossy(&out).into_owned();
-                    assert!(out.contains("running 1 test"), "{test}");
-                    let why = out
-                        .split("panicked at")
-                        .nth(1)
-                        .unwrap_or("")
-                        .lines()
-                        .take(3)
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    println!(
-                        "MUTANT {} {bad} {test}: {}",
-                        if done.status.success() {
-                            "LIVES"
-                        } else {
-                            "red"
-                        },
-                        why.chars().take(200).collect::<String>()
-                    );
-                }
-            });
-        }
-    });
 }

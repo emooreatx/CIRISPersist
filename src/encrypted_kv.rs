@@ -937,16 +937,11 @@ impl ItsFile {
     /// or has nothing in it, is let be with all that is beside it.
     pub(crate) fn goes(&self, is_known: bool) -> Result<bool, KVError> {
         match self.what {
-            What::Empty if crate::encrypted_kv::bad("empty_goes") => Ok(true),
             What::NotThere if !is_known && self.link.is_some() => {
                 Err(unread("its path is a link to a file that is not there"))
             }
-            What::Empty if !is_known && crate::encrypted_kv::bad("empty_refused") => {
-                Err(unread("nothing is in it"))
-            }
             What::NotThere | What::Empty => Ok(is_known),
             What::Ours => Ok(true),
-            What::Zeros if crate::encrypted_kv::bad("zeros_ours") => Ok(true),
             What::Zeros | What::Unknown if !is_known => {
                 let why = "no store is known for this path, and nothing in the file says that it is one. It was not touched";
                 Err(unread(why))
@@ -960,11 +955,7 @@ impl ItsFile {
     #[cfg(feature = "ceg")]
     pub(crate) fn goes_on(&self, began: &str) -> Result<bool, KVError> {
         match self.what {
-            What::Unknown
-                if !crate::encrypted_kv::bad("any_goes_on") && !self.is_the_one(began) =>
-            {
-                Ok(false)
-            }
+            What::Unknown if !self.is_the_one(began) => Ok(false),
             _ => self.goes(true),
         }
     }
@@ -973,9 +964,6 @@ impl ItsFile {
     #[cfg(feature = "ceg")]
     pub(crate) fn is_the_one(&self, began: &str) -> bool {
         let len = self.begins.0.to_string();
-        if crate::encrypted_kv::bad("none_goes_on") {
-            return false;
-        }
         self.begins_with() == began
             || self.what == What::Zeros && began.split(' ').next() == Some(&len)
     }
@@ -1005,16 +993,10 @@ impl ItsFile {
     /// elsewhere they can miss the old bytes, which are sealed.
     pub(crate) fn wipe(&self) -> Result<bool, KVError> {
         let mut some = false;
-        let mut all = self.all();
-        if crate::encrypted_kv::bad("file_first") {
-            all.reverse();
-        }
-        for file in all {
+        for file in self.all() {
             some |= wiped(&file).map_err(not_deleted)?;
         }
-        if !crate::encrypted_kv::bad("no_folder_sync") {
-            folder_synced(&self.file);
-        }
+        folder_synced(&self.file);
         Ok(some)
     }
 
@@ -1028,9 +1010,7 @@ impl ItsFile {
             Err(e) => return Err(unread(e)),
         }
         match tables_as_they_lie(path) {
-            Ok(there) => Ok(!crate::encrypted_kv::bad("copy_unseen")
-                && there.mark.is_some()
-                && there.mark == self.mark),
+            Ok(there) => Ok(there.mark.is_some() && there.mark == self.mark),
             Err(e) => is_damage(e).map(|()| false),
         }
     }
@@ -1069,10 +1049,7 @@ pub(crate) fn is_somebodys(file: &Path) -> std::io::Result<bool> {
         (What::Ours, Err(_)) => return Ok(false),
         (_, tables) => tables.map_or(0, |t| t.others),
     };
-    Ok(
-        (!crate::encrypted_kv::bad("journal_unseen") && is_played_back(file)?)
-            || others > 0 && !crate::store::moving::look::has_wal(file)?,
-    )
+    Ok(is_played_back(file)? || others > 0 && !crate::store::moving::look::has_wal(file)?)
 }
 
 fn says(name: &str, why: impl std::fmt::Display) -> KVError {
@@ -1275,16 +1252,8 @@ fn wiped(file: &Path) -> std::io::Result<bool> {
     let (first, head) = (FIRST.min(len), (HEAD.len() as u64).min(len));
     for (from, to) in [(first, len), (head, first), (0, head)] {
         if from < to {
-            if crate::encrypted_kv::bad("zeros_late") {
-                synced(&open)?;
-            }
             zeros(&mut open, from, to)?;
-            if crate::encrypted_kv::bad("zeros_late") {
-                continue;
-            }
-            if !crate::encrypted_kv::bad("no_file_sync") {
-                synced(&open)?;
-            }
+            synced(&open)?;
         }
     }
     drop(open);
@@ -1731,10 +1700,6 @@ impl ciris_keyring::SecureBlobStorage for SoftwareRootAsSeed {
     fn diagnostics(&self) -> String {
         "persisted software content master (in-process, read-only)".into()
     }
-}
-
-pub(crate) fn bad(name: &str) -> bool {
-    std::env::var("CIRIS_BAD").is_ok_and(|v| v == name)
 }
 
 #[cfg(test)]

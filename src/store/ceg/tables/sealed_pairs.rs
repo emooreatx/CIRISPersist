@@ -358,12 +358,10 @@ fn unsure(
     let absence = store.absence();
     let is_judged = all.values().flatten().any(|kept| {
         // more was lost since, or may have been where the count is at its end
-        kept.judged.is_some_and(|n| {
-            (n >= absence.facts_counted() as u64 || crate::encrypted_kv::bad("judged_for_ever"))
-                && n < LOSSES
-        })
+        kept.judged
+            .is_some_and(|n| n >= absence.facts_counted() as u64 && n < LOSSES)
     });
-    let lost = !absence.sure() && (!is_judged || crate::encrypted_kv::bad("not_judged"));
+    let lost = !absence.sure() && !is_judged;
     Ok(lost.then_some("records of this store were lost, and that of this path may be among them"))
 }
 
@@ -630,7 +628,7 @@ impl CegBackend {
             let left = go_on_with_all(&s, &folder, Some(&path))?;
             let opened = open(&s, &folder, &path, row, hardware, older, left);
             let (id, keys, custody, is_left) = opened?;
-            if nobodys > 0 && !crate::encrypted_kv::bad("not_recounted") {
+            if nobodys > 0 {
                 // this one may have been among them, and has its record again
                 count_without_record(s.store, without_record(s.store)?.len());
             }
@@ -659,7 +657,7 @@ impl CegBackend {
             let store = s.store;
             let names = names(&folder, &path);
             let mut before = go_on_with_all(&s, &folder, Some(&path))?;
-            if let Some(e) = before.of(|d| !crate::encrypted_kv::bad("delete_goes_by") && d.is_of(&names)) {
+            if let Some(e) = before.of(|d| d.is_of(&names)) {
                 return Err(e.into());
             }
             let file = ItsFile::look(&path)?;
@@ -667,9 +665,9 @@ impl CegBackend {
             if let (Known::Copying(kept) | Known::InUse(kept), Some((_, number))) =
                 (&known, &file.mark)
             {
-                let is_by_mark = crate::encrypted_kv::bad("by_mark_always") || kept.names.at != names.at && kept.names.way != names.way;
+                let is_by_mark = kept.names.at != names.at && kept.names.way != names.way;
                 let own = is_by_mark.then(|| place_of(kept, number)).flatten();
-                for at in own.iter().flat_map(|own| own.both(&folder)).take(if crate::encrypted_kv::bad("copy_only_at") { 1 } else { 2 }) {
+                for at in own.iter().flat_map(|own| own.both(&folder)) {
                     if file.is_a_copy_of(&at)? {
                         let why = "this file is a copy of what is left of another path's store. Delete that store by its own path. Nothing was touched";
                         return Err(says("sealed_file_copied", why).into());
@@ -685,14 +683,14 @@ impl CegBackend {
                 (names_of(&folder, &link), place(&folder, &link))
             });
             let deletes = Deletes {
-                store: found.or(without_record(store)?.pop().filter(|_| crate::encrypted_kv::bad("lone_taken"))).map(hex::encode),
+                store: found.map(hex::encode),
                 place: place(&folder, &whole(&file_at(&path))),
                 path: names,
                 link,
                 began: file.begins_with(),
             };
             let mut id = None;
-            if !crate::encrypted_kv::bad("not_written_down") && goes && file.has_something() {
+            if goes && file.has_something() {
                 let new = random()?;
                 let mut batch = Batch::default();
                 let mut kept = Kept::that(Is::Deleting);
@@ -706,7 +704,7 @@ impl CegBackend {
             let was_there = ends(&s, id, &deletes, &file, link.as_deref(), goes)?;
 
             let left = without_record(store)?.len();
-            count_without_record(store, if crate::encrypted_kv::bad("not_counted") { 0 } else { left });
+            count_without_record(store, left);
             if left > 0 {
                 tracing::warn!(
                     left,
@@ -737,20 +735,12 @@ impl CegBackend {
                 done.stores += 1;
                 for at in under(store, PAIRS, &id)? {
                     done.pairs += 1;
-                    if crate::encrypted_kv::bad("door_leaves_pairs") {
-                        continue;
-                    }
                     batch.delete(PAIRS, at);
                 }
             }
             for (id, kept) in records(store)? {
                 // and the word about an earlier loss, for there is a new one
-                if crate::encrypted_kv::bad("door_leaves_records") && kept.is_none() {
-                    continue;
-                }
-                if kept.is_none_or(|kept| {
-                    kept.is == Is::Judged || crate::encrypted_kv::bad("door_takes_all")
-                }) {
+                if kept.is_none_or(|kept| kept.is == Is::Judged) {
                     without(&s, &mut batch, &id)?;
                 }
             }
@@ -801,7 +791,7 @@ fn ends(
     if goes {
         was_there |= file.wipe()?;
         step("its file is deleted");
-        if let Some(link) = link.filter(|_| !crate::encrypted_kv::bad("link_stays")) {
+        if let Some(link) = link {
             was_there |= delete_link(link)?;
             step("its link is deleted");
         }
@@ -816,13 +806,7 @@ fn ends_here(s: &Statements, id: Option<Id>, deletes: &Deletes) -> Result<bool, 
     let store = s.store;
     // the host has named the one or the other
     let link = deletes.link.as_ref().map(|(names, _)| names);
-    let named: Vec<&Names> = [
-        Some(&deletes.path),
-        link.filter(|_| !crate::encrypted_kv::bad("link_unsaid")),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let named: Vec<&Names> = [Some(&deletes.path), link].into_iter().flatten().collect();
     let is_named = |at: &String| named.iter().any(|names| names.at == *at);
     let mut was_there = false;
     let mut batch = Batch::default();
@@ -830,10 +814,6 @@ fn ends_here(s: &Statements, id: Option<Id>, deletes: &Deletes) -> Result<bool, 
         without(s, &mut batch, &id)?;
     }
     let found = deletes.store();
-    if let (Some(id), true) = (&found, crate::encrypted_kv::bad("records_first")) {
-        without(s, &mut batch, id)?;
-        committed_alone(s, std::mem::take(&mut batch))?;
-    }
     if let Some(id) = &found {
         let kept = records(store)?.remove(id).flatten();
         was_there = has_some(store, id)?;
@@ -841,16 +821,13 @@ fn ends_here(s: &Statements, id: Option<Id>, deletes: &Deletes) -> Result<bool, 
             batch.delete(PAIRS, at);
         }
         without(s, &mut batch, id)?;
-        if crate::encrypted_kv::bad("two_commits") {
-            committed_alone(s, std::mem::take(&mut batch))?;
-        }
         // the other paths that this store had: an open there is not to begin empty in silence
         if let Some(kept) = kept.filter(|kept| matches!(kept.is, Is::Copying | Is::InUse)) {
             was_there = true;
             let mut had = kept.was;
             had.push(kept.names.at);
             had.retain(|at| !is_named(at));
-            if !had.is_empty() && !crate::encrypted_kv::bad("not_gone_told") {
+            if !had.is_empty() {
                 let mut gone = Kept::that(Is::Gone);
                 gone.gone = Some(crate::host::clock::now().to_rfc3339());
                 gone.was = had;
@@ -874,8 +851,7 @@ fn ends_here(s: &Statements, id: Option<Id>, deletes: &Deletes) -> Result<bool, 
     }
     // where the next open could not tell, the host has told it now
     for names in named {
-        if !crate::encrypted_kv::bad("no_ended") && unsure(store, names, found.as_ref())?.is_some()
-        {
+        if unsure(store, names, found.as_ref())?.is_some() {
             let mut ended = Kept::that(Is::Ended);
             ended.names = names.clone();
             put_record(&mut batch, &random()?, &ended)?;
@@ -908,12 +884,10 @@ impl Deletes {
             (None, Some(place)) if self.is_here(folder) => Path::new(&place.at),
             (None, Some(Place { at, way })) => {
                 let file = ItsFile::look(&folder.join(way))?;
-                if crate::encrypted_kv::bad("way_is_enough") || file.is_the_one(&self.began) {
+                if file.is_the_one(&self.began) {
                     return Ok((file, true));
                 }
-                if !crate::encrypted_kv::bad("old_place_untold")
-                    && Path::new(at).symlink_metadata().is_ok()
-                {
+                if Path::new(at).symlink_metadata().is_ok() {
                     let why = "a store is being deleted, and this store's folder has moved since without its file. Engine::delete_mls_state for the path that was named goes on";
                     return Err(says("sealed_file_not_deleted", why));
                 }
@@ -972,15 +946,7 @@ fn go_on_with_all(s: &Statements, folder: &Path, path: Option<&Path>) -> Result<
     }
     let first = left.first().map(|(_, e)| e.to_string());
     let many = left.len() as u64;
-    s.store.absence().unfinished(
-        DELETIONS,
-        if crate::encrypted_kv::bad("untold") {
-            0
-        } else {
-            many
-        },
-        first,
-    );
+    s.store.absence().unfinished(DELETIONS, many, first);
     Ok(Left { left, ended })
 }
 
@@ -1004,9 +970,6 @@ fn go_on(
 
 /// **At the open of the store**: what was cut off goes on. No fault of it keeps the store shut.
 pub(in crate::store::ceg) fn at_open(s: &Statements, folder: &Path) {
-    if crate::encrypted_kv::bad("not_at_open") {
-        return;
-    }
     let _one = ONE.lock();
     if let Err(e) = go_on_with_all(s, folder, None) {
         tracing::warn!(error = %e, "whether deletions of sealed pairs were cut off is not known");
@@ -1025,9 +988,6 @@ fn key_of_place(number: &[u8; 32]) -> [u8; 32] {
 
 /// The place of the file of this move, for its store's record.
 fn placed(number: &[u8; 32], place: &Place) -> Option<String> {
-    if crate::encrypted_kv::bad("not_sealed") {
-        return serde_json::to_string(place).ok();
-    }
     let (nonce, sealed) = seal(&key_of_place(number), &encode(place).ok()?).ok()?;
     Some(format!("{}{}", hex::encode(nonce), hex::encode(sealed)))
 }
@@ -1144,7 +1104,7 @@ fn open(
 ) -> Done<Opened> {
     let store = s.store;
     let names = names(folder, path);
-    if let Some(e) = left.of(|d| !crate::encrypted_kv::bad("open_goes_by") && d.is_of(&names)) {
+    if let Some(e) = left.of(|d| d.is_of(&names)) {
         return Err(e.into());
     }
     let file = KeyFile::take(path).and_then(|file| {
@@ -1157,9 +1117,7 @@ fn open(
     };
     let (id, known) = find(store, &names, mark.map(|m| m.store))?;
     // the host has ordered its end, by another path
-    if let Some(e) =
-        left.of(|d| !crate::encrypted_kv::bad("open_by_store") && id.is_some() && d.store() == id)
-    {
+    if let Some(e) = left.of(|d| id.is_some() && d.store() == id) {
         return Err(e.into());
     }
     let is_here = matches!(known, Known::InUse(_) | Known::Unread);
@@ -1355,7 +1313,7 @@ fn is_of_this(
         // it goes with the first ones
         None => !matches!(stage, Stage::Marked(_)) || !file.has_pairs()?,
     };
-    Ok((same_number || crate::encrypted_kv::bad("number_clear_cmp")) && same_key)
+    Ok(same_number && same_key)
 }
 
 /// The pair by which a key is known, of a store that is in use here. Without it no key can be told from another, and to seal a new one would be to begin anew.

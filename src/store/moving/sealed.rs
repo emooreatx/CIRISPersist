@@ -136,9 +136,7 @@ impl KeyFile {
                 let somebodys = || {
                     Refused::Unclear("nothing in the file at its path says that it is one of sealed pairs. It was not touched")
                 };
-                if !crate::encrypted_kv::bad("opens_somebodys")
-                    && is_somebodys(&file).map_err(super::look::Error::Io)?
-                {
+                if is_somebodys(&file).map_err(super::look::Error::Io)? {
                     return Err(somebodys());
                 }
                 let file = Old::take_within(&file, millis)?;
@@ -146,10 +144,7 @@ impl KeyFile {
                 file.with(|c| c.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true))?;
                 // with what is in its write-ahead file
                 let tables = file.with(Tables::of)?;
-                if !crate::encrypted_kv::bad("no_second_look")
-                    && tables.ours == 0
-                    && tables.others > 0
-                {
+                if tables.ours == 0 && tables.others > 0 {
                     return Err(somebodys());
                 }
                 Ok(Some(Self(file)))
