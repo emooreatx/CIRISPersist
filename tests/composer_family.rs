@@ -174,13 +174,14 @@ async fn room(e: &Engine, a: &Person, b: &Person) -> (String, Vec<u8>) {
         key: k.clone(),
         role: None,
     });
+    let holder = [a.pen.iss.as_str()];
     let f = found_room(
         &a.pen,
         &Founding {
             kind: GroupKind::Community,
             name: "room",
             founders: &founders,
-            duty_holders: &[],
+            duty_holders: &[("moderate", &holder)],
             consensus_protocol: "majority",
             founded_at_ms: 1_000,
             nonce: &nonce,
@@ -341,6 +342,7 @@ async fn target(e: &Engine, kind: Kind, a: &Person, b: &Person, c: &Person) -> T
                 &row(&prop).0,
                 None,
                 &RoomVoice::Public,
+                &[],
                 2_010,
             )
             .expect("acceptance");
@@ -354,6 +356,7 @@ async fn target(e: &Engine, kind: Kind, a: &Person, b: &Person, c: &Person) -> T
                     group: &group,
                     member: &b.pen.iss,
                     head: &head,
+                    further_heads: &[],
                     effective_at_ms: 2_020,
                     asserted_at_ms: 2_020,
                     voice: RoomVoice::Public,
@@ -550,12 +553,10 @@ async fn table(dsn: &str) {
             let w = withdrawn(e, &row(&t.st)).await;
             let case = format!("{kind:?} | {by:?} | {form:?} | {door} | {before} -> {after} | {w}");
             eprintln!("{case}");
-            // A record of a counted family takes no authored withdrawal.
-            if kind == Kind::Roster && own {
-                assert!(door.contains("author_column"), "{case}");
-            } else {
-                assert!(!door.starts_with("refused"), "{case}");
-            }
+            // A room's record too (CC 2.4: `verb=withdraw & act=own` is authored): a holder
+            // it seated lays a duty down so. One that states no duty ends nothing of the
+            // room (CC 4.5.13).
+            assert!(!door.starts_with("refused"), "{case}");
             let ends = own
                 && form != Form::Supersedes
                 && match kind {

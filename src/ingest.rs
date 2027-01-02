@@ -64,7 +64,8 @@ pub struct BatchSummary {
     /// CompleteTrace with N components).
     pub envelopes_processed: usize,
     /// Count of `trace_events` rows that landed (excluding ON
-    /// CONFLICT skips).
+    /// CONFLICT skips). **0 for a trace that the CEG store keeps as a
+    /// statement**: see [`traces_kept_as_statements`](Self::traces_kept_as_statements).
     pub trace_events_inserted: usize,
     /// Count of `trace_events` ON CONFLICT skips.
     pub trace_events_conflicted: usize,
@@ -74,6 +75,11 @@ pub struct BatchSummary {
     pub scrubbed_fields: usize,
     /// Number of CompleteTrace envelopes whose signature verified.
     pub signatures_verified: usize,
+    /// How many traces of the batch were kept as their signed statement and their bytes, and no trace row of them
+    /// (`trace_events_inserted` and `trace_events_conflicted` are 0 for them): what the CEG store does with a trace that a
+    /// signature vouches for. Always 0 on SQLite and Postgres, which keep the rows.
+    #[serde(default)]
+    pub traces_kept_as_statements: usize,
 }
 
 /// Errors the ingest pipeline can return.
@@ -864,6 +870,17 @@ where
             .await
             .map_err(IngestError::Store)?;
 
+        // rows that a signature vouches for and that the store kept no row of: the trace is the statement and its bytes
+        let traces_kept_as_statements = if event_report.inserted + event_report.conflicted == 0 {
+            events_to_insert
+                .iter()
+                .filter(|r| r.signature_verified)
+                .map(|r| r.trace_id.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        } else {
+            0
+        };
         Ok(BatchSummary {
             envelopes_processed: env.events.len(),
             trace_events_inserted: event_report.inserted,
@@ -871,6 +888,7 @@ where
             trace_llm_calls_inserted: llm_inserted,
             scrubbed_fields,
             signatures_verified,
+            traces_kept_as_statements,
         })
     }
 
