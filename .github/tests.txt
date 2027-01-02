@@ -1,0 +1,2 @@
+--lib --test rev_wiped --success-output immediate
+test(tables::secrets::tests::rev::) | binary(rev_wiped)
