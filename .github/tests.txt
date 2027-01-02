@@ -1,0 +1,2 @@
+--test rev_sealed --no-capture
+test(::r4h) + test(::r4l) + test(::r4m)
